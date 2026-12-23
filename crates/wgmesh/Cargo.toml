@@ -13,6 +13,10 @@ workspace = true
 wgmesh-core.workspace = true
 wgmesh-cpu.workspace = true
 wgmesh-gpu.workspace = true
+wgmesh-io.workspace = true
+
+[dev-dependencies]
+wgpu.workspace = true
 
 [features]
 default = []

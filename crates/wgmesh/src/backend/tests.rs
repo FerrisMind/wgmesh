@@ -25,7 +25,7 @@ fn cpu_request_resolves_to_cpu() {
 }
 
 #[test]
-fn auto_request_resolves_to_cpu_in_m1() {
+fn auto_request_resolves_to_gpu_only_with_gpu_context() {
     assert_eq!(
         resolved(resolve_mesh_backend(Backend::Auto, Backend::Cpu)),
         Backend::Cpu
@@ -35,19 +35,18 @@ fn auto_request_resolves_to_cpu_in_m1() {
             Backend::Auto,
             Backend::Gpu(AdapterPreference::HighPerformance)
         )),
-        Backend::Cpu
+        Backend::Gpu(AdapterPreference::HighPerformance)
     );
 }
 
 #[test]
-fn gpu_request_errors_when_unavailable_or_unsupported() {
-    let unsupported = resolve_mesh_backend(
-        Backend::Gpu(AdapterPreference::Auto),
-        Backend::Gpu(AdapterPreference::Auto),
-    );
-    assert!(
-        matches!(unsupported, Err(WgMeshError::BackendUnsupported(_))),
-        "expected BackendUnsupported, got {unsupported:?}"
+fn gpu_request_requires_gpu_context_and_never_falls_back() {
+    assert_eq!(
+        resolved(resolve_mesh_backend(
+            Backend::Gpu(AdapterPreference::Auto),
+            Backend::Gpu(AdapterPreference::Auto)
+        )),
+        Backend::Gpu(AdapterPreference::Auto)
     );
 
     let no_adapter = resolve_mesh_backend(Backend::Gpu(AdapterPreference::LowPower), Backend::Cpu);
@@ -55,4 +54,22 @@ fn gpu_request_errors_when_unavailable_or_unsupported() {
         matches!(no_adapter, Err(WgMeshError::NoAdapter(_))),
         "expected NoAdapter, got {no_adapter:?}"
     );
+}
+
+#[test]
+fn auto_fallback_only_covers_preflight_errors() {
+    let unsupported = WgMeshError::BackendUnsupported("unsupported".into());
+    let limit = WgMeshError::LimitExceeded("limit".into());
+    let invalid = WgMeshError::InvalidInput("invalid".into());
+    let internal = WgMeshError::InternalError("internal".into());
+
+    assert!(should_fallback_to_cpu(Backend::Auto, &unsupported));
+    assert!(should_fallback_to_cpu(Backend::Auto, &limit));
+    assert!(!should_fallback_to_cpu(Backend::Auto, &invalid));
+    assert!(!should_fallback_to_cpu(Backend::Auto, &internal));
+
+    let gpu = Backend::Gpu(AdapterPreference::Auto);
+    assert!(!should_fallback_to_cpu(gpu, &unsupported));
+    assert!(!should_fallback_to_cpu(gpu, &limit));
+    assert!(!should_fallback_to_cpu(Backend::Cpu, &limit));
 }

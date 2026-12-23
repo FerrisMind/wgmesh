@@ -544,12 +544,12 @@ fn cleanup_ops_update_mesh_and_clear_caches() {
 }
 
 #[test]
-fn auto_and_gpu_backend_behavior_in_m1() {
+fn auto_and_gpu_backend_behavior() {
     let vertices = [0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0];
     let faces = [0, 1, 2];
 
-    // Auto always succeeds: CPU context on machines without a GPU, GPU context
-    // otherwise; in M1 mesh operations still resolve to CPU.
+    // Auto always succeeds: CPU storage on a CPU context, GPU storage when the
+    // context selected a GPU adapter and uploaded the mesh.
     let auto_ctx = match GpuContext::new(Backend::Auto) {
         Ok(ctx) => ctx,
         Err(err) => panic!("auto context creation failed: {err}"),
@@ -559,26 +559,40 @@ fn auto_and_gpu_backend_behavior_in_m1() {
         Ok(mesh) => mesh,
         Err(err) => panic!("auto mesh creation failed: {err}"),
     };
-    assert_eq!(auto_mesh.backend(), Backend::Cpu);
+    assert_eq!(auto_mesh.backend(), auto_ctx.backend());
     assert_eq!(auto_mesh.requested_backend(), Backend::Auto);
 
-    // Explicit GPU requests fail cleanly: no adapter, or BackendUnsupported in
-    // M1 when a GPU adapter is available.
+    // Explicit GPU requests construct and execute on a GPU adapter. When no
+    // adapter is available, context creation itself fails with NoAdapter or
+    // BackendUnsupported.
     match GpuContext::new(Backend::Gpu(AdapterPreference::Auto)) {
         Ok(gpu_ctx) => {
             assert!(matches!(gpu_ctx.backend(), Backend::Gpu(_)));
-            assert!(matches!(
-                Mesh::from_cpu(&gpu_ctx, &vertices, &faces),
-                Err(WgMeshError::BackendUnsupported(_))
-            ));
+            let mut gpu_mesh = match Mesh::from_cpu(&gpu_ctx, &vertices, &faces) {
+                Ok(mesh) => mesh,
+                Err(err) => panic!("GPU mesh creation failed: {err}"),
+            };
+            assert_eq!(gpu_mesh.backend(), gpu_ctx.backend());
+            assert_eq!(
+                gpu_mesh.requested_backend(),
+                Backend::Gpu(AdapterPreference::Auto)
+            );
+            let stats = match gpu_mesh.remove_unreferenced_vertices() {
+                Ok(stats) => stats,
+                Err(err) => panic!("GPU operation failed: {err}"),
+            };
+            assert!(matches!(stats.backend(), Backend::Gpu(_)));
+            assert!(stats.adapter_name().is_some());
+
             let data = match MeshData::from_flat(&vertices, &faces) {
                 Ok(data) => data,
                 Err(err) => panic!("from_flat failed: {err}"),
             };
-            assert!(matches!(
-                Mesh::from_mesh_data(&gpu_ctx, data),
-                Err(WgMeshError::BackendUnsupported(_))
-            ));
+            let owned = match Mesh::from_mesh_data(&gpu_ctx, data) {
+                Ok(mesh) => mesh,
+                Err(err) => panic!("GPU mesh from data failed: {err}"),
+            };
+            assert_eq!(owned.backend(), gpu_ctx.backend());
         }
         Err(err) => {
             assert!(
@@ -603,7 +617,8 @@ fn op_stats_reports_effective_backend_and_counts() {
     assert_op_stats(&stats);
     assert!(stats.elapsed() <= std::time::Duration::from_secs(60));
 
-    // Even an Auto-requested context reports the effective CPU backend.
+    // An Auto-requested context reports the backend actually selected: CPU on
+    // a CPU context and GPU when a GPU adapter was uploaded and used.
     let auto_ctx = match GpuContext::new(Backend::Auto) {
         Ok(ctx) => ctx,
         Err(err) => panic!("auto context creation failed: {err}"),
@@ -613,7 +628,21 @@ fn op_stats_reports_effective_backend_and_counts() {
         Ok(stats) => stats,
         Err(err) => panic!("simplify failed: {err}"),
     };
-    assert_op_stats(&stats);
-    assert_eq!(auto_mesh.backend(), Backend::Cpu);
+    match auto_ctx.backend() {
+        Backend::Cpu => {
+            assert_op_stats(&stats);
+            assert_eq!(auto_mesh.backend(), Backend::Cpu);
+        }
+        Backend::Gpu(_) => {
+            assert_eq!(auto_mesh.backend(), auto_ctx.backend());
+            assert!(matches!(stats.backend(), Backend::Gpu(_)));
+            let adapter = match auto_ctx.adapter_info() {
+                Ok(info) => info,
+                Err(err) => panic!("adapter info failed: {err}"),
+            };
+            assert_eq!(stats.adapter_name(), Some(adapter.name.as_str()));
+        }
+        Backend::Auto => panic!("context reported unresolved Auto backend"),
+    }
     assert_eq!(auto_mesh.requested_backend(), Backend::Auto);
 }

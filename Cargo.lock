@@ -1356,6 +1356,8 @@ dependencies = [
  "wgmesh-core",
  "wgmesh-cpu",
  "wgmesh-gpu",
+ "wgmesh-io",
+ "wgpu",
 ]
 
 [[package]]
