@@ -7,22 +7,12 @@
 use bytemuck::{Pod, Zeroable};
 use wgmesh_core::{Result, WgMeshError};
 
-use super::scan::{ScanScratch, encode_scan};
+use super::scan::{ScanParams, ScanScratch, encode_scan};
 use super::{validate_len, workgroup_count};
 use crate::error::capture_gpu_errors;
 use crate::{BindingSpec, BufferKind, BufferPool, GpuContext, PipelineCache};
 
 const COMPACT_SCATTER_WGSL: &str = include_str!("../../shaders/compact_scatter.wgsl");
-
-/// Uniform control block matching the scan shader's `ScanParams`.
-#[repr(C)]
-#[derive(Debug, Clone, Copy, Pod, Zeroable)]
-struct ScanParams {
-    n: u32,
-    blocks: u32,
-    inclusive: u32,
-    _pad: u32,
-}
 
 /// Uniform control block matching the scatter shader's `CompactParams`.
 #[repr(C)]
@@ -75,12 +65,7 @@ pub fn compact_u32(
     }
 
     let flags = flags(mask);
-    let scan_params = ScanParams {
-        n,
-        blocks,
-        inclusive: 0,
-        _pad: 0,
-    };
+    let scan_params = ScanParams::new(n, false);
     let compact_params = CompactParams { n, _pad: [0; 3] };
 
     let device = ctx.device()?;
@@ -144,7 +129,6 @@ pub fn compact_u32(
             &flags_buf,
             &prefix_buf,
             n,
-            false,
             &scan_params_buf,
             &scratch,
         )?;
