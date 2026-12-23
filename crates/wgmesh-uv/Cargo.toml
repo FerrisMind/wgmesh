@@ -4,9 +4,13 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
-description = "WgMesh wgmesh-uv crate"
+description = "Charts and UV unwrap for WgMesh"
 
 [lints]
 workspace = true
 
 [dependencies]
+wgmesh-core.workspace = true
+wgmesh-cpu.workspace = true
+rustc-hash.workspace = true
+xatlas-rs-v2.workspace = true
