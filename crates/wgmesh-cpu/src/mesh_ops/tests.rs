@@ -128,8 +128,8 @@ fn compact_mesh_drops_out_of_range_faces_and_handles_empty() {
     broken.extend_from_slice(&[0, 1, 999]);
     let result = compact_mesh(&vertices, &broken);
     assert_eq!(result.faces.len(), 36);
-    // All 8 vertices are referenced; compact relabels them into
-    // first-use order, so positions must be compared through the remap.
+    // All 8 vertices are referenced; compact keeps ascending old-index
+    // order, so positions must be compared through the remap.
     let mut sorted_remap = result.vertex_remap.clone();
     sorted_remap.sort_unstable();
     assert_eq!(sorted_remap, (0..8).collect::<Vec<u32>>());
@@ -201,8 +201,8 @@ fn fill_holes_closes_quad_hole_with_centroid_fan() {
     assert!(edge_incidence(&filled).values().all(|&count| count == 2));
     assert_eq!(
         &filled[30..],
-        &[4, 5, 8, 4, 7, 8, 5, 6, 8, 6, 7, 8],
-        "fan uses sorted packed edges and {{min, max, centroid}} winding"
+        &[5, 4, 8, 7, 4, 8, 6, 5, 8, 7, 6, 8],
+        "fan uses sorted packed edges and CuMesh {{max, min, centroid}} winding"
     );
 
     let not_filled = fill_holes(&vertices, &holey, 3.999);
@@ -237,7 +237,7 @@ fn fill_holes_skips_open_chains_and_closed_meshes() {
         f3,
         [
             0, 1, 5, 0, 4, 5, // original faces
-            0, 1, 8, 0, 4, 8, 1, 5, 8, 4, 5, 8, // sorted boundary fan
+            1, 0, 8, 4, 0, 8, 5, 1, 8, 5, 4, 8, // reference {max, min, centroid} fan
         ]
         .to_vec()
     );
@@ -611,22 +611,16 @@ fn simplify_reduces_subdivided_grid_and_stays_valid() {
 }
 
 #[test]
-fn simplify_above_target_returns_compacted_input() {
+fn simplify_above_target_returns_input_unchanged() {
     let (vertices, faces) = cube();
     let result = simplify_mesh(&vertices, &faces, 600);
     assert_eq!(result.faces.len() / 3, 12);
     assert_eq!(result.vertex_remap.len(), 8);
-    // Compact relabels vertices into first-use order; the mesh itself
-    // must be unchanged (positions transfer via remap, volume intact).
-    let mut sorted_remap = result.vertex_remap.clone();
-    sorted_remap.sort_unstable();
-    assert_eq!(sorted_remap, (0..8).collect::<Vec<u32>>());
-    for (new, &old) in result.vertex_remap.iter().enumerate() {
-        assert_eq!(
-            &result.vertices[new * 3..new * 3 + 3],
-            &vertices[old as usize * 3..old as usize * 3 + 3]
-        );
-    }
+    // Reference early return: the mesh is returned unchanged (original vertex
+    // buffer, face order, identity remap), not compacted or reordered.
+    assert_eq!(result.vertices, vertices);
+    assert_eq!(result.faces, faces);
+    assert_eq!(result.vertex_remap, (0..8).collect::<Vec<u32>>());
     assert!((signed_volume(&result.vertices, &result.faces) - 1.0).abs() < 1e-6);
 }
 
@@ -650,8 +644,8 @@ fn simplify_zero_target_and_malformed_faces() {
 #[test]
 fn postprocess_restores_holey_cube_without_decimation() {
     let (vertices, faces) = cube();
-    // One top triangle removed -> postprocess restores a closed cube
-    // (the triangular hole closes with a single triangle, no new vertex).
+    // One top triangle removed -> postprocess restores a closed cube with a
+    // centroid fan (the reference adds a centroid vertex per filled loop).
     let holey: Vec<u32> = faces[..6]
         .iter()
         .chain(faces[9..].iter())
@@ -694,8 +688,9 @@ fn postprocess_decimates_grid_and_is_deterministic() {
     assert!(!result.faces.is_empty());
     let vertex_count = result.vertices.len() / 3;
     assert!(result.faces.iter().all(|&i| (i as usize) < vertex_count));
-    // Aggressive decimation may open the surface (zero volume), but
-    // unify_face_orientations never leaves a component negative.
+    // Aggressive decimation may open the surface (zero volume). The default
+    // unify_face_orientations anchors face 0 (still outward from the cube),
+    // so the surviving consistent surface stays nonnegative.
     assert!(signed_volume(&result.vertices, &result.faces) >= 0.0);
 }
 
@@ -863,7 +858,9 @@ fn t04_fill_holes_three_edge_loop_gets_centroid_fan() {
     let (new_vertices, new_faces) = fill_holes_with_centroids(&vertices, &faces, 10.0);
     assert_eq!(new_vertices.len() / 3, 4);
     assert_eq!(&new_vertices[9..12], &[1.0 / 3.0, 1.0 / 3.0, 0.0]);
-    assert_eq!(new_faces, vec![0u32, 1, 2, 0, 1, 3, 0, 2, 3, 1, 2, 3]);
+    // Sorted packed edges [0,1], [0,2], [1,2], each emitting
+    // {max, min, centroid} = {1,0,3}, {2,0,3}, {2,1,3}.
+    assert_eq!(new_faces, vec![0u32, 1, 2, 1, 0, 3, 2, 0, 3, 2, 1, 3]);
 }
 
 #[test]
@@ -879,9 +876,11 @@ fn t05_square_hole_fan_order_and_winding() {
     let (new_vertices, new_faces) = fill_holes_with_centroids(&vertices, &faces, 10.0);
     assert_eq!(new_vertices.len() / 3, 5);
     assert_eq!(&new_vertices[12..15], &[0.5, 0.5, 0.0]);
+    // Sorted packed edges [0,1], [0,3], [1,2], [2,3], each emitting
+    // {max, min, centroid} = {1,0,4}, {3,0,4}, {2,1,4}, {3,2,4}.
     assert_eq!(
         new_faces,
-        vec![0u32, 1, 2, 0, 2, 3, 0, 1, 4, 0, 3, 4, 1, 2, 4, 2, 3, 4]
+        vec![0u32, 1, 2, 0, 2, 3, 1, 0, 4, 3, 0, 4, 2, 1, 4, 3, 2, 4]
     );
 }
 
@@ -898,9 +897,12 @@ fn t06_non_directed_two_sided_loop_is_filled_by_cumesh() {
     let (new_vertices, new_faces) = fill_holes_with_centroids(&vertices, &faces, 10.0);
     assert_eq!(new_vertices.len() / 3, 5);
     assert_eq!(&new_vertices[12..15], &[0.5, 0.0, 0.0]);
+    // Non-directed loops are still filled; sorted packed edges [0,2], [0,3],
+    // [1,2], [1,3] each emit {max, min, centroid} = {2,0,4}, {3,0,4},
+    // {2,1,4}, {3,1,4}.
     assert_eq!(
         new_faces,
-        vec![0u32, 1, 2, 0, 1, 3, 0, 2, 4, 0, 3, 4, 1, 2, 4, 1, 3, 4]
+        vec![0u32, 1, 2, 0, 1, 3, 2, 0, 4, 3, 0, 4, 2, 1, 4, 3, 1, 4]
     );
 }
 

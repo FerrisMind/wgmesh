@@ -17,8 +17,10 @@
 //!   ignored).
 //! - Faces are triangles of zero-based `u32` vertex indices, 3 per face.
 //! - Every function validates index bounds and never panics on malformed
-//!   input: out-of-range faces are skipped (or yield an empty result), and
-//!   faces with repeated indices are treated as degenerate.
+//!   input: out-of-range faces are skipped (or yield an empty result).
+//!   Repeated-index faces are preserved by [`remove_duplicate_faces`] (which
+//!   only drops duplicate canonical unordered triples); operations that need
+//!   real triangles skip them explicitly.
 //! - All operations are deterministic: results depend only on the input
 //!   buffers (no FxHashMap iteration order leaks into any output, and the
 //!   simplifier is the deterministic the reference QEM port in `geometry::qem`).
@@ -118,17 +120,24 @@ pub fn remove_duplicate_faces(vertices_len: usize, faces: &[u32]) -> Vec<u32> {
 /// boundary edges are joined into components through manifold boundary
 /// vertices, matching the reference `get_boundary_loops`. Each component whose edges
 /// all have a same-component peer at both endpoints and whose total edge
-/// length fits the threshold `< max_hole_perimeter` is closed: directed
-/// 3-edge loops become one reversed triangle, other holes get a centroid
-/// vertex (mean of boundary-edge midpoints) and a reversed fan.
+/// length fits the threshold `< max_hole_perimeter` is closed with a centroid
+/// vertex (mean of boundary-edge midpoints) and a centroid fan: one triangle
+/// per loop edge, emitted in sorted packed-edge order `(min << 32) | max` as
+/// `{max, min, centroid}`, matching the reference `fill_holes` exactly. Every
+/// selected loop is covered, including 3-edge loops (which become three
+/// triangles, not one) and non-directed loops; winding direction does not
+/// suppress a fill. Only the reference default pass runs here — no
+/// position-welded closure (that extension is in [`fill_holes_robust`]).
 ///
 /// **Virtual vertices:** this function's return type carries faces only. Any
 /// newly added centroid vertex is referred to by an index `>=` the input
 /// vertex count: centroid `k` (loops are filled in boundary-discovery order)
 /// sits at index `vertex_count + k`, and its position is the mean of that
-/// loop's vertices. Use [`fill_holes_with_centroids`] when you need the
-/// extended vertex buffer, or run the result through [`compact_mesh`] /
-/// [`postprocess_mesh`], which materialize the centroids.
+/// loop's boundary vertices. Use [`fill_holes_with_centroids`] (or
+/// [`postprocess_mesh`]) when you need the extended vertex buffer;
+/// [`compact_mesh`] only sees the buffer it is given, so passing it the
+/// original vertices drops faces that reference out-of-range centroid
+/// indices.
 pub fn fill_holes(vertices: &[f32], faces: &[u32], max_hole_perimeter: f32) -> Vec<u32> {
     fill_holes_with_centroids(vertices, faces, max_hole_perimeter).1
 }
@@ -153,11 +162,11 @@ pub fn fill_holes_robust(vertices: &[f32], faces: &[u32], max_hole_perimeter: f3
 /// a loop when every one of its boundary edges has another boundary edge of
 /// the same component at each endpoint. Loops with perimeter (strictly) below
 /// `max_hole_perimeter` are closed with one centroid vertex (the mean of the
-/// boundary edge midpoints) and a `{min, max, centroid}` fan emitted in sorted
-/// packed boundary-edge order, matching the reference `fill_holes` exactly (including
-/// 3-edge loops and non-directed loops). After that, the welded geometric pass
-/// closes remaining position-welded pinholes (this API is an extension; see
-/// [`fill_holes_with_centroids_robust`] for clarity).
+/// boundary edge midpoints) and a `{max, min, centroid}` fan emitted in sorted
+/// packed boundary-edge order `(min << 32) | max`, matching the reference `fill_holes`
+/// exactly (including 3-edge loops and non-directed loops). No position-welded
+/// pass runs here; welded pinhole closure is the separate extension in
+/// [`fill_holes_with_centroids_robust`].
 pub fn fill_holes_with_centroids(
     vertices: &[f32],
     faces: &[u32],
@@ -167,6 +176,13 @@ pub fn fill_holes_with_centroids(
 }
 
 /// Extension: the reference hole filling plus welded-geometric pinhole closure.
+///
+/// The first pass is identical to [`fill_holes_with_centroids`]. The second
+/// (welded) pass has its own extension semantics: it walks cycles in
+/// position-welded topology and emits fills oriented against the owning face
+/// direction (a single triangle for a 3-cycle, otherwise `{next, cur,
+/// centroid}` in walk order), rather than the reference sorted `{max, min,
+/// centroid}` fan.
 pub fn fill_holes_with_centroids_robust(
     vertices: &[f32],
     faces: &[u32],
@@ -335,8 +351,11 @@ fn fill_holes_with_centroids_impl(
             let centroid_index = (new_vertices.len() / 3) as u32;
             new_vertices.extend_from_slice(&centroid);
             for &ei in edges_idx {
+                // the reference packs `(min << 32) | max`, then decodes
+                // `e0 = e & 0xFFFFFFFF` (max) and `e1 = e >> 32` (min),
+                // emitting `{max, min, centroid}`.
                 let edge = &boundary_edges[ei as usize];
-                new_faces.extend_from_slice(&[edge[0], edge[1], centroid_index]);
+                new_faces.extend_from_slice(&[edge[1], edge[0], centroid_index]);
             }
         }
     }
@@ -646,7 +665,7 @@ fn fill_welded_boundary_cycles(
     }
 }
 
-/// Drop connected components whose total triangle area is `<= min_area`.
+/// Drop connected components whose total triangle area is `< min_area`.
 ///
 /// Faces are connected through manifold face adjacency: two faces are
 /// neighbours only when they share an edge used by exactly two faces (not by
