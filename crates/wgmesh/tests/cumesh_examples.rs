@@ -6,12 +6,13 @@ use std::ffi::{OsStr, OsString};
 use std::fs;
 
 use parity_common::{
-    CLEANUP_OPS, FIXTURE_NAMES, Json, TempDir, apply_cleanup, assert_cleanup_matches_golden,
-    assert_cpu_stats, assert_golden_provenance, assert_gpu_stats, assert_mesh_parity,
-    assert_positions_close, assert_simplified_valid, assert_summary_json_shape,
-    assert_topology_matches_golden, assert_valid_mesh, cli_binary, cpu_context, fixture_path,
-    golden_cleanup, golden_fixture, golden_params, golden_simplify, gpu_context, load_bunny,
-    load_fixture, load_fixture_mesh, load_goldens, mesh_from, orientation_conflicts, run_cli,
+    CLEANUP_OPS, FIXTURE_NAMES, Json, TempDir, apply_cleanup, assert_appended_face_set_parity,
+    assert_clean_summary_json, assert_cleanup_matches_golden, assert_cpu_stats,
+    assert_golden_provenance, assert_gpu_stats, assert_mesh_parity, assert_simplified_valid,
+    assert_simplify_summary_json, assert_topology_matches_golden, assert_valid_mesh, cli_binary,
+    cpu_context, fixture_path, golden_cleanup, golden_fixture, golden_params, golden_simplify,
+    gpu_context, load_bunny, load_fixture, load_fixture_mesh, load_goldens, mesh_from,
+    orientation_conflicts, run_cli,
 };
 use wgmesh::{
     Backend, FillHolesOptions, GpuContext, Mesh, MeshData, OpStats, RemoveDegenerateOptions,
@@ -600,6 +601,7 @@ fn bunny_cleanup_metric_gates_cpu_and_gpu() {
     assert_eq!(bunny.num_faces(), 69_451, "bunny face count");
     let cpu_ctx = cpu_context();
     let initial_loops = boundary_loop_count(&cpu_ctx, &bunny, "bunny input");
+    assert_eq!(initial_loops, 5, "bunny input boundary loops");
     let gpu = gpu_context();
 
     type OpCase = (&'static str, fn(&mut Mesh) -> wgmesh::Result<OpStats>);
@@ -630,22 +632,26 @@ fn bunny_cleanup_metric_gates_cpu_and_gpu() {
         );
         match label {
             "remove_duplicate_faces" | "remove_degenerate_faces" => {
-                // Healthy bunny has no duplicates or degenerate faces; allow
-                // up to 1000 dropped faces as the documented tolerance.
-                assert!(
-                    dropped <= 1_000,
-                    "bunny {label}: unexpected drop count {dropped} above documented tolerance 1000"
+                // Healthy bunny has no duplicates or degenerate faces.
+                assert_eq!(
+                    dropped, 0,
+                    "bunny {label}: healthy input must drop exactly zero faces"
                 );
             }
             "fill_holes" => {
-                assert!(
-                    cpu_data.num_faces() > bunny.num_faces(),
-                    "bunny fill_holes: expected added faces, got {}",
-                    cpu_data.num_faces()
+                assert_eq!(
+                    cpu_data.num_vertices(),
+                    bunny.num_vertices() + 4,
+                    "bunny fill_holes expected one appended centroid per eligible loop"
                 );
-                assert!(
-                    cpu_loops < initial_loops,
-                    "bunny fill_holes: expected boundary loop decrease from {initial_loops}, got {cpu_loops}"
+                assert_eq!(
+                    cpu_data.num_faces(),
+                    bunny.num_faces() + 143,
+                    "bunny fill_holes expected 143 added fan faces"
+                );
+                assert_eq!(
+                    cpu_loops, 1,
+                    "bunny fill_holes expected boundary loops to drop from {initial_loops} to 1"
                 );
             }
             "unify_face_orientations" => {
@@ -676,23 +682,22 @@ fn bunny_cleanup_metric_gates_cpu_and_gpu() {
                 .unwrap_or_else(|err| panic!("bunny GPU {label}: readback invalid: {err}"));
             if label == "fill_holes" {
                 // Multi-loop fill appends one centroid per eligible loop; the
-                // appended vertex/face order may differ between backends on the
-                // bunny loops, so gate on counts, original vertex preservation
-                // and the boundary-loop decrease. Small fixtures cover exact
-                // fan ordering.
+                // appended vertex/face order currently differs between backends
+                // on bunny, so gate on exact counts, order-insensitive centroid
+                // and face-set parity, original vertex preservation and the
+                // boundary-loop decrease. Exact fan ordering is covered by the
+                // small two-loop fixture and will be tightened on bunny after
+                // the large-mesh connectivity fix lands.
                 assert_eq!(gpu_data.num_vertices(), cpu_data.num_vertices());
                 assert_eq!(gpu_data.num_faces(), cpu_data.num_faces());
-                assert_eq!(
-                    boundary_loop_count(&cpu_ctx, &gpu_data, "bunny filled GPU"),
-                    cpu_loops
-                );
-                assert!(
-                    boundary_loop_count(&cpu_ctx, &gpu_data, "bunny filled GPU") < initial_loops
-                );
-                assert_positions_close(
-                    "bunny fill_holes original vertices",
-                    &gpu_data.positions()[..bunny.num_vertices()],
-                    bunny.positions(),
+                let gpu_loops = boundary_loop_count(&cpu_ctx, &gpu_data, "bunny filled GPU");
+                assert_eq!(gpu_loops, cpu_loops);
+                assert!(gpu_loops < initial_loops);
+                assert_appended_face_set_parity(
+                    "bunny fill_holes GPU/CPU",
+                    &gpu_data,
+                    &cpu_data,
+                    bunny.num_vertices(),
                 );
             } else {
                 assert_mesh_parity(&format!("bunny {label}"), &gpu_data, &cpu_data);
@@ -741,10 +746,12 @@ fn bunny_simplify_face_target_gate_cpu_and_gpu() {
         .validate()
         .unwrap_or_else(|err| panic!("bunny GPU simplify: readback invalid: {err}"));
     assert_simplified_valid(&gpu_data, target, "bunny GPU simplify");
-    // Simplify exact reduced counts are not part of the reference contract and
-    // floating QEM cost tie ordering may differ across backends; allow CPU/GPU
-    // face counts to differ by at most 5% of the target while both stay within
-    // the target bound and validity checks above.
+    // Observed deterministic backend results on the committed bunny input:
+    // CPU 4,699 vertices / 9,327 faces, GPU 4,802 vertices / 9,540 faces
+    // (face difference 213). Simplify exact reduced counts are not part of the
+    // Reference contract and floating QEM cost tie ordering may differ across
+    // backends; allow CPU/GPU face counts to differ by at most 5% of the target
+    // while both stay within the target bound and validity checks above.
     let tolerance = target / 20;
     let difference = cpu_data.num_faces().abs_diff(gpu_data.num_faces());
     assert!(
@@ -894,7 +901,6 @@ fn cli_clean_outputs_loadable_mesh_and_matches_cpu_reference() {
     );
     output.assert_success("cli clean cpu");
     let json = output.json_object("cli clean cpu");
-    assert_summary_json_shape(&json, "cpu", "cli clean cpu");
     assert!(output_path.is_file(), "cli clean did not write output");
 
     let loaded = wgmesh::io::load_mesh(&output_path)
@@ -916,6 +922,18 @@ fn cli_clean_outputs_loadable_mesh_and_matches_cpu_reference() {
     assert_mesh_parity("cli clean cpu", &loaded, &reference);
     assert_eq!(loaded.num_vertices(), 9);
     assert_eq!(loaded.num_faces(), 12);
+    assert_clean_summary_json(
+        &json,
+        "cpu",
+        (8, 8),
+        (loaded.num_vertices(), loaded.num_faces()),
+        &[
+            "fill_holes",
+            "unify_face_orientations",
+            "remove_unreferenced_vertices",
+        ],
+        "cli clean cpu",
+    );
 }
 
 #[test]
@@ -939,11 +957,18 @@ fn cli_clean_no_flags_copies_mesh() {
     );
     output.assert_success("cli clean no flags");
     let json = output.json_object("cli clean no flags");
-    assert_summary_json_shape(&json, "cpu", "cli clean no flags");
     let loaded = wgmesh::io::load_mesh(&output_path)
         .unwrap_or_else(|err| panic!("cli clean no-flags output failed to load: {err}"));
     let source = load_fixture("cube.obj");
     assert_mesh_parity("cli clean no flags", &loaded, &source);
+    assert_clean_summary_json(
+        &json,
+        "cpu",
+        (source.num_vertices(), source.num_faces()),
+        (loaded.num_vertices(), loaded.num_faces()),
+        &[],
+        "cli clean no flags",
+    );
 }
 
 #[test]
@@ -969,12 +994,21 @@ fn cli_simplify_outputs_loadable_mesh_and_matches_cpu_reference() {
     );
     output.assert_success("cli simplify cpu");
     let json = output.json_object("cli simplify cpu");
-    assert_summary_json_shape(&json, "cpu", "cli simplify cpu");
     assert!(output_path.is_file(), "cli simplify did not write output");
 
     let loaded = wgmesh::io::load_mesh(&output_path)
         .unwrap_or_else(|err| panic!("cli simplify output failed to load: {err}"));
     assert_simplified_valid(&loaded, 6, "cli simplify cpu");
+    let source = load_fixture("cube.obj");
+    assert_simplify_summary_json(
+        &json,
+        "cpu",
+        source.num_vertices(),
+        source.num_faces(),
+        &loaded,
+        6,
+        "cli simplify cpu",
+    );
     let cpu_ctx = cpu_context();
     let mut reference = load_fixture_mesh(&cpu_ctx, "cube.obj");
     reference
@@ -1086,9 +1120,17 @@ fn cli_gpu_backend_runs_or_reports_no_adapter() {
     );
     clean.assert_success("cli clean gpu");
     let clean_json = clean.json_object("cli clean gpu");
-    assert_summary_json_shape(&clean_json, "gpu", "cli clean gpu");
     let loaded = wgmesh::io::load_mesh(&clean_output)
         .unwrap_or_else(|err| panic!("cli clean gpu output failed to load: {err}"));
+    let source = load_fixture("cube.obj");
+    assert_clean_summary_json(
+        &clean_json,
+        "gpu",
+        (source.num_vertices(), source.num_faces()),
+        (loaded.num_vertices(), loaded.num_faces()),
+        &["remove_duplicate_faces", "unify_face_orientations"],
+        "cli clean gpu",
+    );
     let cpu_ctx = cpu_context();
     let mut reference = load_fixture_mesh(&cpu_ctx, "cube.obj");
     reference
@@ -1118,10 +1160,26 @@ fn cli_gpu_backend_runs_or_reports_no_adapter() {
     );
     simplify.assert_success("cli simplify gpu");
     let simplify_json = simplify.json_object("cli simplify gpu");
-    assert_summary_json_shape(&simplify_json, "gpu", "cli simplify gpu");
     let loaded = wgmesh::io::load_mesh(&simplify_output)
         .unwrap_or_else(|err| panic!("cli simplify gpu output failed to load: {err}"));
     assert_simplified_valid(&loaded, 6, "cli simplify gpu");
+    assert_simplify_summary_json(
+        &simplify_json,
+        "gpu",
+        source.num_vertices(),
+        source.num_faces(),
+        &loaded,
+        6,
+        "cli simplify gpu",
+    );
+    let mut simplify_reference = load_fixture_mesh(&cpu_ctx, "cube.obj");
+    simplify_reference
+        .simplify(SimplifyOptions::default().with_target_faces(6))
+        .unwrap_or_else(|err| panic!("GPU CLI simplify reference failed: {err}"));
+    let simplify_reference = simplify_reference
+        .to_cpu()
+        .unwrap_or_else(|err| panic!("GPU CLI simplify reference to_cpu failed: {err}"));
+    assert_mesh_parity("cli simplify gpu", &loaded, &simplify_reference);
 }
 
 #[test]

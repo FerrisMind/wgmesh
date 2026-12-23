@@ -3,13 +3,13 @@
 mod parity_common;
 
 use parity_common::{
-    CLEANUP_OPS, FIXTURE_NAMES, Json, apply_cleanup, assert_caches, assert_cleanup_matches_golden,
+    FIXTURE_NAMES, Json, apply_cleanup, assert_caches, assert_cleanup_matches_golden,
     assert_cpu_stats, assert_gpu_stats, assert_mesh_parity, assert_orientation_consistent,
-    assert_simplified_valid, assert_valid_mesh, cpu_context, golden_cleanup, golden_simplify,
-    gpu_context, load_fixture, load_fixture_mesh, load_goldens, mesh_from, populate_caches,
-    remove_small_components, square,
+    assert_positions_close, assert_simplified_valid, assert_valid_mesh, cpu_context,
+    golden_cleanup, golden_simplify, gpu_context, load_fixture, load_fixture_mesh, load_goldens,
+    mesh_from, populate_caches, remove_small_components, square,
 };
-use wgmesh::{Backend, GpuContext, Mesh, OpStats, SimplifyOptions};
+use wgmesh::{Backend, FillHolesOptions, GpuContext, Mesh, OpStats, SimplifyOptions};
 
 fn compare_cleanup_cpu_gpu(
     ctx: &GpuContext,
@@ -123,6 +123,112 @@ fn gpu_fill_holes_matches_cpu_and_goldens() {
     for fixture in FIXTURE_NAMES {
         let _ = compare_cleanup_cpu_gpu(&ctx, &goldens, fixture, "fill_holes");
     }
+}
+
+#[test]
+fn gpu_fill_holes_two_loop_exact_order_matches_cpu() {
+    let side = 0.01f32;
+    let vertices = [
+        0.0f32,
+        0.0,
+        0.0, // 0
+        side,
+        0.0,
+        0.0, // 1
+        side,
+        side,
+        0.0, // 2
+        0.0,
+        side,
+        0.0, // 3
+        1.0,
+        0.0,
+        0.0, // 4
+        1.0 + side,
+        0.0,
+        0.0, // 5
+        1.0 + side,
+        side,
+        0.0, // 6
+        1.0,
+        side,
+        0.0, // 7
+    ];
+    let faces = [0u32, 1, 2, 0, 2, 3, 4, 5, 6, 4, 6, 7];
+    let expected_faces = [
+        [0u32, 1, 2],
+        [0, 2, 3],
+        [4, 5, 6],
+        [4, 6, 7],
+        [1, 0, 8],
+        [3, 0, 8],
+        [2, 1, 8],
+        [3, 2, 8],
+        [5, 4, 9],
+        [7, 4, 9],
+        [6, 5, 9],
+        [7, 6, 9],
+    ];
+    let expected_centroids = [
+        [side * 0.5, side * 0.5, 0.0],
+        [1.0 + side * 0.5, side * 0.5, 0.0],
+    ];
+    let options = FillHolesOptions::default().with_max_hole_perimeter(0.1);
+
+    let cpu_ctx = cpu_context();
+    let mut cpu_mesh = mesh_from(&cpu_ctx, &vertices, &faces);
+    let cpu_stats = match cpu_mesh.fill_holes(options) {
+        Ok(stats) => stats,
+        Err(err) => panic!("two-loop fill CPU failed: {err}"),
+    };
+    assert_cpu_stats(&cpu_stats, "two-loop fill CPU");
+    let cpu_data = assert_valid_mesh(&mut cpu_mesh);
+    assert_eq!(
+        cpu_data.num_vertices(),
+        10,
+        "two-loop fill CPU vertex count"
+    );
+    assert_eq!(
+        cpu_data.faces(),
+        &expected_faces,
+        "two-loop fill CPU exact appended centroid/fan ordering"
+    );
+    assert_positions_close(
+        "two-loop fill CPU centroids",
+        &cpu_data.positions()[8..],
+        &expected_centroids,
+    );
+
+    let Some(ctx) = gpu_context() else {
+        return;
+    };
+    let mut gpu_mesh = mesh_from(&ctx, &vertices, &faces);
+    assert!(
+        matches!(gpu_mesh.backend(), Backend::Gpu(_)),
+        "two-loop fill: expected GPU storage"
+    );
+    let gpu_stats = match gpu_mesh.fill_holes(options) {
+        Ok(stats) => stats,
+        Err(err) => panic!("two-loop fill GPU failed: {err}"),
+    };
+    assert_gpu_stats(&ctx, &gpu_stats, "two-loop fill GPU", true);
+    let gpu_data = assert_valid_mesh(&mut gpu_mesh);
+    assert_eq!(
+        gpu_data.num_vertices(),
+        10,
+        "two-loop fill GPU vertex count"
+    );
+    assert_eq!(
+        gpu_data.faces(),
+        &expected_faces,
+        "two-loop fill GPU exact appended centroid/fan ordering"
+    );
+    assert_positions_close(
+        "two-loop fill GPU centroids",
+        &gpu_data.positions()[8..],
+        &expected_centroids,
+    );
+    assert_mesh_parity("two-loop fill GPU/CPU", &gpu_data, &cpu_data);
 }
 
 #[test]
@@ -275,41 +381,42 @@ fn gpu_repeated_runs_are_bitwise_deterministic() {
     };
     let goldens = load_goldens();
 
-    for op in CLEANUP_OPS {
-        let fixture = "torus.obj";
+    // Every cleanup operation exercises a fixture that actually mutates so
+    // repeated runs test changed outputs rather than no-op identity.
+    let cases = [
+        ("remove_duplicate_faces", "duplicate_faces.obj"),
+        ("remove_degenerate_faces", "xatlas/zero_length_edge.obj"),
+        ("fill_holes", "square_with_hole.obj"),
+        ("remove_non_manifold_faces", "non_manifold.obj"),
+        ("unify_face_orientations", "flipped_orientation.obj"),
+    ];
+    for (op, fixture) in cases {
+        let input = load_fixture(fixture);
         let mut first = load_fixture_mesh(&ctx, fixture);
         let first_stats = apply_cleanup(&mut first, op, &goldens);
         let first_data = assert_valid_mesh(&mut first);
+        assert!(
+            first_data.faces() != input.faces()
+                || first_data.num_vertices() != input.num_vertices(),
+            "{fixture}/{op}: cleanup fixture must mutate the mesh"
+        );
 
         let mut second = load_fixture_mesh(&ctx, fixture);
         let second_stats = apply_cleanup(&mut second, op, &goldens);
         let second_data = assert_valid_mesh(&mut second);
 
-        assert_bitwise_equal(&format!("torus/{op} repeat"), &first_data, &second_data);
+        assert_bitwise_equal(&format!("{fixture}/{op} repeat"), &first_data, &second_data);
         assert_eq!(
             first_stats.stages(),
             second_stats.stages(),
-            "torus/{op}: stages repeat"
+            "{fixture}/{op}: stages repeat"
         );
         assert_eq!(
             first_stats.dispatches(),
             second_stats.dispatches(),
-            "torus/{op}: dispatches repeat"
+            "{fixture}/{op}: dispatches repeat"
         );
     }
-
-    // Fill holes adds a computed centroid; repeated runs must match bitwise.
-    let mut fill_first = load_fixture_mesh(&ctx, "square_with_hole.obj");
-    apply_cleanup(&mut fill_first, "fill_holes", &goldens);
-    let fill_first_data = assert_valid_mesh(&mut fill_first);
-    let mut fill_second = load_fixture_mesh(&ctx, "square_with_hole.obj");
-    apply_cleanup(&mut fill_second, "fill_holes", &goldens);
-    let fill_second_data = assert_valid_mesh(&mut fill_second);
-    assert_bitwise_equal(
-        "square_with_hole fill repeat",
-        &fill_first_data,
-        &fill_second_data,
-    );
 
     // Simplify repeated runs must match bitwise and dispatch the same stages.
     let options = SimplifyOptions::default().with_target_faces(6);

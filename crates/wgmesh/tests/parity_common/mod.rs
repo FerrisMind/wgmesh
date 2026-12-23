@@ -442,6 +442,20 @@ pub fn assert_golden_provenance(goldens: &Json) {
             .is_some(),
         "provenance xatlas commit"
     );
+    assert!(
+        provenance
+            .get("derivation")
+            .and_then(Json::as_str)
+            .is_some_and(|derivation| !derivation.is_empty()),
+        "provenance derivation method"
+    );
+    assert!(
+        provenance
+            .get("notes")
+            .and_then(Json::as_array)
+            .is_some_and(|notes| !notes.is_empty()),
+        "provenance notes"
+    );
 
     let params = golden_params(goldens);
     let fill_perimeter = params
@@ -766,6 +780,75 @@ pub fn assert_positions_close(label: &str, actual: &[[f32; 3]], expected: &[[f32
     }
 }
 
+fn positions_within_tolerance(actual: [f32; 3], expected: [f32; 3]) -> bool {
+    (0..3).all(|axis| {
+        let tolerance = 1e-4 + expected[axis].abs() * 1e-4;
+        (actual[axis] - expected[axis]).abs() <= tolerance
+    })
+}
+
+/// Compares face sets order-insensitively after matching vertices at or above
+/// `original_vertices` by position, keeping original indices fixed.
+pub fn assert_appended_face_set_parity(
+    label: &str,
+    actual: &MeshData,
+    expected: &MeshData,
+    original_vertices: usize,
+) {
+    assert_eq!(
+        actual.num_vertices(),
+        expected.num_vertices(),
+        "{label}: vertex count"
+    );
+    assert_eq!(
+        actual.num_faces(),
+        expected.num_faces(),
+        "{label}: face count"
+    );
+    assert_positions_close(
+        &format!("{label} original vertices"),
+        &actual.positions()[..original_vertices],
+        &expected.positions()[..original_vertices],
+    );
+    let mut remap: Vec<u32> = (0..original_vertices as u32).collect();
+    let mut used = vec![false; expected.num_vertices() - original_vertices];
+    for (offset, got) in actual.positions()[original_vertices..].iter().enumerate() {
+        let expected_appended = &expected.positions()[original_vertices..];
+        let matched = expected_appended
+            .iter()
+            .enumerate()
+            .position(|(candidate, want)| {
+                !used[candidate] && positions_within_tolerance(*got, *want)
+            })
+            .unwrap_or_else(|| {
+                panic!(
+                    "{label}: appended vertex {} at {got:?} has no matching expected vertex",
+                    original_vertices + offset
+                )
+            });
+        used[matched] = true;
+        remap.push((original_vertices + matched) as u32);
+    }
+    let mut actual_faces: Vec<[u32; 3]> = actual
+        .faces()
+        .iter()
+        .map(|face| {
+            face.map(|index| {
+                *remap
+                    .get(index as usize)
+                    .unwrap_or_else(|| panic!("{label}: face index {index} out of range"))
+            })
+        })
+        .collect();
+    let mut expected_faces = expected.faces().to_vec();
+    actual_faces.sort_unstable();
+    expected_faces.sort_unstable();
+    assert_eq!(
+        actual_faces, expected_faces,
+        "{label}: face set mismatch after matching appended vertices by position"
+    );
+}
+
 /// Counts two-face manifold edges whose incident faces wind the edge the same way.
 pub fn orientation_conflicts(data: &MeshData, connectivity: &Connectivity) -> usize {
     let mut conflicts = 0;
@@ -1006,7 +1089,7 @@ fn cli_missing(message: &str) -> Option<PathBuf> {
 /// Discovers the `wgmesh` CLI binary without a crate dependency.
 ///
 /// Order: `WGMESH_CLI_BIN`, `CARGO_BIN_EXE_wgmesh`, then `wgmesh`/`wgmesh.exe`
-/// in the profile directory two levels above the test executable. Missing
+/// in every ancestor directory of the test executable (nearest first). Missing
 /// binaries skip with a printed message unless `WGMESH_REQUIRE_CLI` is set.
 pub fn cli_binary() -> Option<PathBuf> {
     if let Some(path) = std::env::var_os("WGMESH_CLI_BIN") {
@@ -1202,6 +1285,131 @@ pub fn assert_summary_json_shape(json: &Json, expected_backend: &str, label: &st
             "{label}: {key} reports {reported:?}, expected {expected_backend:?}"
         );
     }
+}
+
+fn summary_usize(json: &Json, key: &str, label: &str) -> usize {
+    json.get(key)
+        .and_then(Json::as_usize)
+        .unwrap_or_else(|| panic!("{label}: summary missing numeric field {key}: {json:?}"))
+}
+
+fn summary_non_negative_ms(json: &Json, label: &str) -> f64 {
+    let value = json
+        .get("elapsed_ms")
+        .and_then(Json::as_f64)
+        .unwrap_or_else(|| panic!("{label}: summary missing numeric elapsed_ms: {json:?}"));
+    assert!(value >= 0.0, "{label}: elapsed_ms {value}");
+    value
+}
+
+/// Asserts exact `clean` JSON counts, stage ordering and per-stage count chain.
+///
+/// Count pairs are `(vertices, faces)`.
+pub fn assert_clean_summary_json(
+    json: &Json,
+    expected_backend: &str,
+    input_counts: (usize, usize),
+    expected_counts: (usize, usize),
+    expected_stages: &[&str],
+    label: &str,
+) {
+    let (input_vertices, input_faces) = input_counts;
+    let (expected_vertices, expected_faces) = expected_counts;
+    assert_summary_json_shape(json, expected_backend, label);
+    assert_eq!(
+        summary_usize(json, "vertices", label),
+        expected_vertices,
+        "{label}: summary vertices"
+    );
+    assert_eq!(
+        summary_usize(json, "faces", label),
+        expected_faces,
+        "{label}: summary faces"
+    );
+    let stages = json
+        .get("stages")
+        .and_then(Json::as_array)
+        .unwrap_or_else(|| panic!("{label}: summary missing stages array: {json:?}"));
+    assert_eq!(stages.len(), expected_stages.len(), "{label}: stage count");
+    let mut current_vertices = input_vertices;
+    let mut current_faces = input_faces;
+    for (index, (stage, expected_name)) in stages.iter().zip(expected_stages).enumerate() {
+        let stage_label = format!("{label} stage {index}");
+        assert_eq!(
+            stage.get("name").and_then(Json::as_str),
+            Some(*expected_name),
+            "{stage_label}: stage name"
+        );
+        let vertices_before = summary_usize(stage, "vertices_before", &stage_label);
+        let vertices_after = summary_usize(stage, "vertices_after", &stage_label);
+        let faces_before = summary_usize(stage, "faces_before", &stage_label);
+        let faces_after = summary_usize(stage, "faces_after", &stage_label);
+        assert_eq!(
+            vertices_before, current_vertices,
+            "{stage_label}: vertices_before"
+        );
+        assert_eq!(faces_before, current_faces, "{stage_label}: faces_before");
+        assert!(
+            summary_usize(stage, "stages", &stage_label) >= 1,
+            "{stage_label}: reported no execution stages"
+        );
+        summary_usize(stage, "dispatches", &stage_label);
+        summary_non_negative_ms(stage, &stage_label);
+        current_vertices = vertices_after;
+        current_faces = faces_after;
+    }
+    assert_eq!(
+        current_vertices, expected_vertices,
+        "{label}: final stage vertices disagree with summary vertices"
+    );
+    assert_eq!(
+        current_faces, expected_faces,
+        "{label}: final stage faces disagree with summary faces"
+    );
+}
+
+/// Asserts exact `simplify` JSON counts, target, stage stats and loaded mesh agreement.
+pub fn assert_simplify_summary_json(
+    json: &Json,
+    expected_backend: &str,
+    input_vertices: usize,
+    input_faces: usize,
+    loaded: &MeshData,
+    target_faces: usize,
+    label: &str,
+) {
+    assert_summary_json_shape(json, expected_backend, label);
+    assert_eq!(
+        summary_usize(json, "vertices", label),
+        loaded.num_vertices(),
+        "{label}: summary vertices"
+    );
+    assert_eq!(
+        summary_usize(json, "faces", label),
+        loaded.num_faces(),
+        "{label}: summary faces"
+    );
+    assert_eq!(
+        summary_usize(json, "vertices_before", label),
+        input_vertices,
+        "{label}: summary vertices_before"
+    );
+    assert_eq!(
+        summary_usize(json, "faces_before", label),
+        input_faces,
+        "{label}: summary faces_before"
+    );
+    assert_eq!(
+        summary_usize(json, "target_faces", label),
+        target_faces,
+        "{label}: summary target_faces"
+    );
+    assert!(
+        summary_usize(json, "stages", label) >= 1,
+        "{label}: summary reported no execution stages"
+    );
+    summary_usize(json, "dispatches", label);
+    summary_non_negative_ms(json, label);
 }
 
 /// Unique temporary directory removed on drop.
