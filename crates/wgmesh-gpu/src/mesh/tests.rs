@@ -10,10 +10,37 @@ use super::wgsl::{
 use super::*;
 use crate::GpuContext;
 use wgmesh_core::{Backend, MeshData, WgMeshError};
+use wgmesh_gpu_testkit::TestGpu;
 
 fn assert_send_sync<T: Send + Sync>() {}
 
 fn assert_send_sync_debug<T: Send + Sync + std::fmt::Debug>() {}
+
+/// Returns a GPU device or prints an explicit skip when no adapter is available.
+fn gpu_device() -> Option<wgpu::Device> {
+    match TestGpu::new(wgpu::Backends::PRIMARY) {
+        Ok(probe) => Some(probe.device),
+        Err(err) if std::env::var_os("WGMESH_REQUIRE_GPU").is_some() => {
+            panic!("GPU required but testkit initialization failed: {err}");
+        }
+        Err(WgMeshError::NoAdapter(reason)) => {
+            eprintln!("skipping GPU test: no adapter ({reason})");
+            None
+        }
+        Err(other) => panic!("unexpected testkit error: {other}"),
+    }
+}
+
+fn test_buffer(device: &wgpu::Device, label: &str, size: u64) -> wgpu::Buffer {
+    device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some(label),
+        size,
+        usage: wgpu::BufferUsages::STORAGE
+            | wgpu::BufferUsages::COPY_SRC
+            | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    })
+}
 
 #[test]
 fn mesh_wgsl_constants_match_limits() {
@@ -247,4 +274,48 @@ fn public_mesh_types_are_send_sync_and_debug() {
     assert_send_sync::<GpuOpResult>();
     assert_send_sync_debug::<PassStats>();
     assert_send_sync_debug::<GpuOpResult>();
+}
+
+#[test]
+fn from_buffers_validates_canonical_lengths() {
+    let Some(device) = gpu_device() else {
+        return;
+    };
+    let mesh = GpuMeshData::from_buffers(
+        test_buffer(&device, "positions", 48),
+        test_buffer(&device, "faces", 16),
+        3,
+        1,
+    )
+    .expect("matching buffers are accepted");
+    assert_eq!(mesh.vertex_count(), 3);
+    assert_eq!(mesh.face_count(), 1);
+    assert_eq!(mesh.positions().size(), 48);
+    assert_eq!(mesh.faces().size(), 16);
+
+    let empty = GpuMeshData::from_buffers(
+        test_buffer(&device, "positions", 4),
+        test_buffer(&device, "faces", 4),
+        0,
+        0,
+    )
+    .expect("minimal empty buffers are accepted");
+    assert_eq!(empty.vertex_count(), 0);
+    assert_eq!(empty.face_count(), 0);
+
+    for (position_bytes, face_bytes, vertices, faces) in [
+        (32u64, 16u64, 3u32, 1u32),
+        (48, 4, 3, 1),
+        (4, 4, 1, 0),
+        (16, 16, 1, 2),
+    ] {
+        let err = GpuMeshData::from_buffers(
+            test_buffer(&device, "positions-short", position_bytes),
+            test_buffer(&device, "faces-short", face_bytes),
+            vertices,
+            faces,
+        )
+        .expect_err("short buffers must be rejected");
+        assert!(matches!(err, WgMeshError::InvalidInput(_)));
+    }
 }

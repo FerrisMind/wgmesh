@@ -479,6 +479,10 @@ fn lex_sort_validates_inputs() {
     let err = stable_sort_pairs_lex_u32(&cpu_ctx, &mut pool, &mut cache, &keys, &payload)
         .expect_err("CPU context must be rejected");
     assert!(matches!(err, WgMeshError::BackendUnsupported(_)));
+
+    let err = stable_sort_pairs_lex_u32(&cpu_ctx, &mut pool, &mut cache, &[], &[])
+        .expect_err("CPU context must be rejected for empty input");
+    assert!(matches!(err, WgMeshError::BackendUnsupported(_)));
 }
 
 #[test]

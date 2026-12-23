@@ -26,7 +26,8 @@ pub type SortedLexPairs = (Vec<(u32, u32)>, Vec<u32>);
 ///
 /// - `InvalidInput` when `keys.len() != payload.len()` or the length exceeds
 ///   `u32::MAX`.
-/// - `BackendUnsupported` when `ctx` is a CPU context.
+/// - `BackendUnsupported` when `ctx` is a CPU context, including for empty
+///   inputs.
 /// - `LimitExceeded` or validation errors propagated from the radix sort
 ///   primitive.
 pub fn stable_sort_pairs_lex_u32(
@@ -44,6 +45,7 @@ pub fn stable_sort_pairs_lex_u32(
         )));
     }
     let count = validate_len(keys.len())?;
+    let _ = ctx.device()?;
     if count == 0 {
         return Ok((Vec::new(), Vec::new()));
     }

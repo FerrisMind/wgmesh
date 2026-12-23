@@ -519,6 +519,15 @@ fn backend_constructors_roundtrip_computed_connectivity() {
         .expect("parts rebuild connectivity");
 
     assert_eq!(rebuilt, computed);
+
+    let degenerate = mesh(vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]], vec![[0, 0, 1]]);
+    let computed = compute(&degenerate).expect("degenerate face is valid input");
+    let rebuilt = Parts::from_connectivity(&computed)
+        .expect("computed parts satisfy backend constructors")
+        .build()
+        .expect("repeated row entries are allowed");
+
+    assert_eq!(rebuilt, computed);
 }
 
 #[test]
@@ -655,4 +664,18 @@ fn connectivity_constructor_validates_references_and_order() {
         parts.build().expect_err("out-of-range CSR index"),
         WgMeshError::InvalidInput(_)
     ));
+
+    let mut parts = Parts::from_connectivity(&computed).expect("parts");
+    parts.vert2face =
+        Csr::new(vec![0, 2, 4, 4, 4], vec![1, 0, 1, 0]).expect("structurally valid CSR");
+    let err = parts.build().expect_err("descending CSR row");
+    assert!(matches!(err, WgMeshError::InvalidInput(_)));
+    assert!(err.to_string().contains("vert2face row 0"));
+
+    let mut parts = Parts::from_connectivity(&computed).expect("parts");
+    parts.boundary_loops =
+        BoundaryLoops::new(vec![0, 4], vec![0, 2, 4, 3]).expect("structurally valid loops");
+    let err = parts.build().expect_err("descending loop edge ids");
+    assert!(matches!(err, WgMeshError::InvalidInput(_)));
+    assert!(err.to_string().contains("boundary loop 0"));
 }

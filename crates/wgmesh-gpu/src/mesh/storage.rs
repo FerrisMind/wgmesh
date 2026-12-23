@@ -234,6 +234,10 @@ impl GpuMeshData {
 
     /// Constructs canonical GPU mesh data from existing buffers and validated counts.
     ///
+    /// The buffers must use the canonical `[f32; 4]` / `[u32; 4]` layout and be
+    /// created on the same device that later uploads or reads them (see
+    /// [`GpuMeshData::to_mesh_data`]). Only buffer lengths are validated here.
+    ///
     /// # Errors
     ///
     /// Returns [`WgMeshError::InvalidInput`] when either buffer is smaller than
@@ -256,6 +260,10 @@ impl GpuMeshData {
 
     /// Reads the mesh back to CPU [`MeshData`] with one staging readback.
     ///
+    /// `ctx` must be the same GPU context (device) used to create or upload
+    /// these buffers; passing another device's context is rejected by wgpu
+    /// validation.
+    ///
     /// The call validates that `ctx` is a GPU context, copies both buffers into
     /// one staging buffer in a single submit, maps it once, strips the fourth
     /// padding component and validates the result with [`MeshData::new`]. An
@@ -266,8 +274,8 @@ impl GpuMeshData {
     /// - `BackendUnsupported` when `ctx` is a CPU context.
     /// - `BufferMapFailed` when device polling or buffer mapping fails.
     /// - `LimitExceeded` when staging allocation runs out of memory.
-    /// - `InternalError` when wgpu rejects the copy or mapped bytes cannot be
-    ///   read.
+    /// - `InternalError` when wgpu rejects the copy (including buffers created
+    ///   on another device) or mapped bytes cannot be read.
     /// - Propagates [`MeshData::new`] validation errors if the GPU buffers hold
     ///   invalid values.
     pub fn to_mesh_data(&self, ctx: &GpuContext) -> Result<MeshData> {

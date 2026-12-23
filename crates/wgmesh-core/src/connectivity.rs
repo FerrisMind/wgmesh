@@ -37,7 +37,8 @@ impl Csr {
     /// (for example GPU readback). Row `i` spans `indices[offsets[i]..offsets[i + 1]]`;
     /// offsets start at zero, are non-decreasing, and end at `indices.len()`. An empty
     /// `offsets` vector is accepted only with empty `indices` and represents an empty
-    /// table.
+    /// table. Row ordering is not enforced here; [`Connectivity::new`] validates the
+    /// ascending row order promised by connectivity accessors.
     ///
     /// # Errors
     ///
@@ -222,6 +223,8 @@ impl Connectivity {
     ///   agrees with `boundaries`;
     /// - `edges` are canonical `[min, max]` pairs in strictly ascending order;
     /// - `boundaries` are strictly ascending edge ids;
+    /// - CSR rows are in non-decreasing id order and boundary-loop edge ids are
+    ///   strictly ascending within each loop;
     /// - all adjacency, adjacency-pair and boundary-loop references are in range,
     ///   and manifold pairs satisfy the documented `first <= second` order.
     ///
@@ -881,10 +884,10 @@ fn validate_connectivity_parts(
         ));
     }
 
-    validate_indices(vert2face.indices(), face_count, "vert2face")?;
-    validate_indices(vert2edge.indices(), edge_count, "vert2edge")?;
-    validate_indices(edge2face.indices(), face_count, "edge2face")?;
-    validate_indices(vert2bound.indices(), boundary_count, "vert2bound")?;
+    validate_csr_ascending(vert2face, face_count, "vert2face")?;
+    validate_csr_ascending(vert2edge, edge_count, "vert2edge")?;
+    validate_csr_ascending(edge2face, face_count, "edge2face")?;
+    validate_csr_ascending(vert2bound, boundary_count, "vert2bound")?;
     validate_indices(
         bytemuck::cast_slice::<[u32; 3], u32>(face2edge),
         edge_count,
@@ -893,6 +896,25 @@ fn validate_connectivity_parts(
     validate_pairs(manifold_face_adj, face_count, "manifold_face_adj")?;
     validate_pairs(manifold_bound_adj, boundary_count, "manifold_bound_adj")?;
     validate_indices(boundary_loops.edge_ids(), edge_count, "boundary loop")?;
+    for (index, edge_ids) in boundary_loops.iter().enumerate() {
+        if edge_ids.windows(2).any(|pair| pair[0] >= pair[1]) {
+            return Err(WgMeshError::InvalidInput(format!(
+                "boundary loop {index} edge ids are not strictly ascending"
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn validate_csr_ascending(csr: &Csr, limit: usize, what: &str) -> Result<()> {
+    validate_indices(csr.indices(), limit, what)?;
+    for (row, values) in csr.rows().enumerate() {
+        if values.windows(2).any(|pair| pair[0] > pair[1]) {
+            return Err(WgMeshError::InvalidInput(format!(
+                "{what} row {row} is not in ascending order"
+            )));
+        }
+    }
     Ok(())
 }
 
