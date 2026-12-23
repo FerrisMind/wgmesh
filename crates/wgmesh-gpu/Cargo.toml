@@ -1,0 +1,12 @@
+[package]
+name = "wgmesh-gpu"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "WgMesh wgmesh-gpu crate"
+
+[lints]
+workspace = true
+
+[dependencies]
