@@ -23,8 +23,14 @@ fn from_flat(vertices: &[f32], faces: &[u32]) -> Result<MeshData> {
 
 /// Drops faces selected by `face_mask` and compacts the surviving vertices.
 ///
-/// Faces with `face_mask[i] == false` are kept in input order; surviving
-/// vertices are renumbered by ascending old index (the reference `_remove_faces`).
+/// `face_mask[i] == true` removes face `i`; faces with `face_mask[i] == false`
+/// are kept in input order, and surviving vertices are renumbered by ascending
+/// old index (reference `_remove_faces`).
+///
+/// This polarity matches the reference documented behavior ("which faces to
+/// remove"). The reference runtime keeps `true` entries internally, so its
+/// internal masks use `true = keep`; this API intentionally follows the
+/// documented contract rather than that flag polarity.
 ///
 /// # Errors
 ///
@@ -104,8 +110,11 @@ pub fn fill_holes(data: &MeshData, options: &FillHolesOptions) -> Result<MeshDat
     from_flat(&vertices, &faces)
 }
 
-/// Splits vertices to repair non-manifold edges, keeping every face
-/// (the reference `repair_non_manifold_edges`).
+/// Splits vertices to repair non-manifold edges, keeping every non-degenerate
+/// face (the reference `repair_non_manifold_edges`).
+///
+/// Repeated-index faces are dropped by the underlying helper before repair and
+/// do not appear in the output.
 ///
 /// # Errors
 ///
@@ -152,7 +161,8 @@ pub fn remove_small_connected_components(
 /// Makes face winding consistent across manifold adjacency, anchored at each
 /// component's minimum-index face (the reference `unify_face_orientations`).
 ///
-/// Only faces change; vertices are not compacted.
+/// Vertices are not compacted. Repeated-index faces are dropped by the
+/// underlying helper.
 ///
 /// # Errors
 ///
@@ -166,7 +176,9 @@ pub fn unify_face_orientations(data: &MeshData) -> Result<MeshData> {
 /// Runs the reference QEM simplification toward `options.target_faces()`.
 ///
 /// The default target (`usize::MAX`) is a no-op that preserves the original
-/// vertex buffer, unreferenced vertices and face order.
+/// vertex buffer, unreferenced vertices and face order, except that
+/// repeated-index faces are dropped by the underlying helper before the
+/// target check.
 ///
 /// # Errors
 ///

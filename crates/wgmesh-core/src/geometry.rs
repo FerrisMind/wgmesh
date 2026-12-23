@@ -64,12 +64,18 @@ pub fn compute(data: &MeshData) -> Result<Geometry> {
 
 /// Computes geometry for `data` reusing already computed `connectivity`.
 ///
+/// `connectivity` must belong to a mesh with the same vertices and faces as
+/// `data`. Only the dimensions are checked; a connectivity cache built from a
+/// different mesh with the same vertex and face counts produces unrelated
+/// vertex normals.
+///
 /// # Errors
 ///
 /// Returns [`WgMeshError::InvalidInput`] or [`WgMeshError::IndexOutOfBounds`]
-/// if `data` violates the [`MeshData`] contract, and
-/// [`WgMeshError::InternalError`] if `connectivity` dimensions do not match
-/// `data`.
+/// if `data` violates the [`MeshData`] contract,
+/// [`WgMeshError::LimitExceeded`] if a vertex or face count does not fit in
+/// `u32`, and [`WgMeshError::InternalError`] if `connectivity` dimensions do
+/// not match `data` or reference an out-of-range face.
 pub fn compute_with_connectivity(data: &MeshData, connectivity: &Connectivity) -> Result<Geometry> {
     data.validate()?;
 

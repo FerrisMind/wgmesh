@@ -318,8 +318,8 @@ impl Connectivity {
 ///
 /// Returns [`WgMeshError::InvalidInput`] or [`WgMeshError::IndexOutOfBounds`]
 /// if `data` violates the [`MeshData`] contract, and
-/// [`WgMeshError::LimitExceeded`] if an edge count, CSR index count or offset
-/// does not fit in `u32`.
+/// [`WgMeshError::LimitExceeded`] if the vertex count, face count, an edge
+/// count, CSR index count or offset does not fit in `u32`.
 pub fn compute(data: &MeshData) -> Result<Connectivity> {
     data.validate()?;
 
