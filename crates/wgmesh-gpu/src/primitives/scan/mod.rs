@@ -16,11 +16,23 @@ const SCAN_WGSL: &str = include_str!("../../shaders/scan.wgsl");
 /// Uniform control block shared by the scan shader entry points.
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Pod, Zeroable)]
-struct ScanParams {
+pub(crate) struct ScanParams {
     n: u32,
     blocks: u32,
     inclusive: u32,
     _pad: u32,
+}
+
+impl ScanParams {
+    /// Build scan parameters for `n` elements with the requested scan mode.
+    pub(crate) fn new(n: u32, inclusive: bool) -> Self {
+        Self {
+            n,
+            blocks: workgroup_count(n),
+            inclusive: u32::from(inclusive),
+            _pad: 0,
+        }
+    }
 }
 
 /// Scratch buffers for a scan of `n` elements (one `u32` per workgroup per buffer).
@@ -98,13 +110,8 @@ fn scan_u32(
     if n == 0 {
         return Ok(Vec::new());
     }
-    let blocks = validate_blocks(ctx, n)?;
-    let params = ScanParams {
-        n,
-        blocks,
-        inclusive: u32::from(inclusive),
-        _pad: 0,
-    };
+    validate_blocks(ctx, n)?;
+    let params = ScanParams::new(n, inclusive);
 
     let device = ctx.device()?;
     let queue = ctx.queue()?;
@@ -123,7 +130,6 @@ fn scan_u32(
         &input_buf,
         &output_buf,
         n,
-        inclusive,
         &params_buf,
         &scratch,
     )
@@ -156,8 +162,9 @@ fn validate_blocks(ctx: &GpuContext, n: u32) -> Result<u32> {
 
 /// Encode all scan passes into `encoder` (no submit/readback). `output` must have >= n u32 elements.
 ///
-/// `params` must be a uniform buffer holding a `ScanParams` whose `inclusive` field matches
-/// `inclusive`. `n == 0` encodes nothing.
+/// `params` must be a uniform buffer holding a `ScanParams` built with `ScanParams::new(n,
+/// inclusive)` for the same `n`; it carries both the inclusive flag and the matching block count.
+/// `n == 0` encodes nothing.
 ///
 /// # Errors
 /// `LimitExceeded` if the number of workgroups exceeds device limits; GPU errors mapped per
@@ -170,7 +177,6 @@ pub(crate) fn encode_scan(
     input: &wgpu::Buffer,
     output: &wgpu::Buffer,
     n: u32,
-    inclusive: bool,
     params: &wgpu::Buffer,
     scratch: &ScanScratch,
 ) -> Result<()> {
@@ -178,8 +184,6 @@ pub(crate) fn encode_scan(
         return Ok(());
     }
     let blocks = validate_blocks(ctx, n)?;
-    // `inclusive` is encoded into the caller-built `ScanParams` uniform buffer, not into bindings.
-    let _ = inclusive;
     let device = ctx.device()?;
 
     let block_scan_specs = [
