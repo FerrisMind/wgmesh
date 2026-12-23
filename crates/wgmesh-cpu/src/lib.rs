@@ -5,3 +5,4 @@
 pub mod mesh_ops;
 pub mod normal_cones;
 pub mod qem;
+pub mod remesh_dc;
