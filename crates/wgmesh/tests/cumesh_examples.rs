@@ -6,13 +6,13 @@ use std::ffi::{OsStr, OsString};
 use std::fs;
 
 use parity_common::{
-    CLEANUP_OPS, FIXTURE_NAMES, Json, TempDir, apply_cleanup, assert_appended_face_set_parity,
-    assert_clean_summary_json, assert_cleanup_matches_golden, assert_cpu_stats,
-    assert_golden_provenance, assert_gpu_stats, assert_mesh_parity, assert_simplified_valid,
-    assert_simplify_summary_json, assert_topology_matches_golden, assert_valid_mesh, cli_binary,
-    cpu_context, fixture_path, golden_cleanup, golden_fixture, golden_params, golden_simplify,
-    gpu_context, load_bunny, load_fixture, load_fixture_mesh, load_goldens, mesh_from,
-    orientation_conflicts, run_cli,
+    CLEANUP_OPS, FIXTURE_NAMES, Json, TempDir, apply_cleanup, assert_clean_summary_json,
+    assert_cleanup_matches_golden, assert_connectivity_parity, assert_cpu_stats,
+    assert_geometry_parity, assert_golden_provenance, assert_gpu_stats, assert_mesh_parity,
+    assert_positions_close, assert_simplified_valid, assert_simplify_summary_json,
+    assert_topology_matches_golden, assert_valid_mesh, cli_binary, cpu_context, fixture_path,
+    golden_cleanup, golden_fixture, golden_params, golden_simplify, gpu_context, load_bunny,
+    load_fixture, load_fixture_mesh, load_goldens, mesh_from, orientation_conflicts, run_cli,
 };
 use wgmesh::{
     Backend, FillHolesOptions, GpuContext, Mesh, MeshData, OpStats, RemoveDegenerateOptions,
@@ -78,6 +78,28 @@ fn conflicts(ctx: &GpuContext, data: &MeshData, label: &str) -> usize {
         .cloned()
         .unwrap_or_else(|err| panic!("{label}: connectivity failed: {err}"));
     orientation_conflicts(data, &connectivity)
+}
+
+fn assert_gpu_caches_match_cpu(label: &str, gpu_mesh: &mut Mesh, cpu_mesh: &mut Mesh) {
+    let gpu_geometry = gpu_mesh
+        .geometry()
+        .cloned()
+        .unwrap_or_else(|err| panic!("{label}: GPU geometry failed: {err}"));
+    let cpu_geometry = cpu_mesh
+        .geometry()
+        .cloned()
+        .unwrap_or_else(|err| panic!("{label}: CPU geometry failed: {err}"));
+    assert_geometry_parity(label, &gpu_geometry, &cpu_geometry);
+
+    let gpu_connectivity = gpu_mesh
+        .connectivity()
+        .cloned()
+        .unwrap_or_else(|err| panic!("{label}: GPU connectivity failed: {err}"));
+    let cpu_connectivity = cpu_mesh
+        .connectivity()
+        .cloned()
+        .unwrap_or_else(|err| panic!("{label}: CPU connectivity failed: {err}"));
+    assert_connectivity_parity(label, &gpu_connectivity, &cpu_connectivity);
 }
 
 fn compare_basic_op<F>(ctx: &GpuContext, label: &str, vertices: &[f32], faces: &[u32], op: F)
@@ -605,7 +627,7 @@ fn bunny_cleanup_metric_gates_cpu_and_gpu() {
     let gpu = gpu_context();
 
     type OpCase = (&'static str, fn(&mut Mesh) -> wgmesh::Result<OpStats>);
-    let cases: [OpCase; 4] = [
+    let cases: [OpCase; 5] = [
         ("remove_duplicate_faces", Mesh::remove_duplicate_faces),
         ("remove_degenerate_faces", |mesh| {
             mesh.remove_degenerate_faces(RemoveDegenerateOptions::default())
@@ -613,8 +635,17 @@ fn bunny_cleanup_metric_gates_cpu_and_gpu() {
         ("fill_holes", |mesh| {
             mesh.fill_holes(FillHolesOptions::default().with_max_hole_perimeter(0.1))
         }),
+        ("remove_non_manifold_faces", Mesh::remove_non_manifold_faces),
         ("unify_face_orientations", Mesh::unify_face_orientations),
     ];
+
+    if let Some(ctx) = gpu.as_ref() {
+        let mut cpu_direct = mesh_from(&cpu_ctx, bunny.as_flat_vertices(), bunny.as_flat_faces());
+        let _ = assert_valid_mesh(&mut cpu_direct);
+        let mut gpu_direct = mesh_from(ctx, bunny.as_flat_vertices(), bunny.as_flat_faces());
+        let _ = assert_valid_mesh(&mut gpu_direct);
+        assert_gpu_caches_match_cpu("bunny direct", &mut gpu_direct, &mut cpu_direct);
+    }
 
     for (label, op) in cases {
         let mut cpu_mesh = mesh_from(&cpu_ctx, bunny.as_flat_vertices(), bunny.as_flat_faces());
@@ -654,6 +685,12 @@ fn bunny_cleanup_metric_gates_cpu_and_gpu() {
                     "bunny fill_holes expected boundary loops to drop from {initial_loops} to 1"
                 );
             }
+            "remove_non_manifold_faces" => {
+                assert_eq!(
+                    dropped, 0,
+                    "bunny remove_non_manifold_faces: healthy input must drop exactly zero faces"
+                );
+            }
             "unify_face_orientations" => {
                 assert_eq!(
                     conflicts(&cpu_ctx, &cpu_data, "bunny unified CPU"),
@@ -671,34 +708,41 @@ fn bunny_cleanup_metric_gates_cpu_and_gpu() {
                 Err(err) => panic!("bunny GPU {label} failed: {err}"),
             };
             assert_gpu_stats(ctx, &gpu_stats, &format!("bunny GPU {label}"), true);
-            // Bunny-scale outputs are validated through the GPU readback payload
-            // and CPU-side topology metrics; small-fixture tests exercise the
-            // lazy GPU geometry/connectivity pipelines.
-            let gpu_data = gpu_mesh
-                .to_cpu()
-                .unwrap_or_else(|err| panic!("bunny GPU {label}: to_cpu failed: {err}"));
-            gpu_data
-                .validate()
-                .unwrap_or_else(|err| panic!("bunny GPU {label}: readback invalid: {err}"));
+            // Validate the readback payload and exercise lazy GPU geometry and
+            // connectivity directly on bunny-scale output, then compare both
+            // caches against the CPU reference.
+            let gpu_data = assert_valid_mesh(&mut gpu_mesh);
+            assert_gpu_caches_match_cpu(
+                &format!("bunny GPU {label}"),
+                &mut gpu_mesh,
+                &mut cpu_mesh,
+            );
             if label == "fill_holes" {
-                // Multi-loop fill appends one centroid per eligible loop; the
-                // appended vertex/face order currently differs between backends
-                // on bunny, so gate on exact counts, order-insensitive centroid
-                // and face-set parity, original vertex preservation and the
-                // boundary-loop decrease. Exact fan ordering is covered by the
-                // small two-loop fixture and will be tightened on bunny after
-                // the large-mesh connectivity fix lands.
+                // Multi-loop fill appends one centroid per eligible loop. After
+                // the connectivity scratch-lifetime fix, GPU and CPU emit the
+                // same appended centroid order and fan faces, so assert exact
+                // face-order and centroid-position parity alongside counts and
+                // the boundary-loop decrease.
                 assert_eq!(gpu_data.num_vertices(), cpu_data.num_vertices());
                 assert_eq!(gpu_data.num_faces(), cpu_data.num_faces());
+                assert_eq!(
+                    gpu_data.faces(),
+                    cpu_data.faces(),
+                    "bunny fill_holes GPU/CPU exact appended face order"
+                );
+                assert_positions_close(
+                    "bunny fill_holes GPU/CPU appended centroids",
+                    &gpu_data.positions()[bunny.num_vertices()..],
+                    &cpu_data.positions()[bunny.num_vertices()..],
+                );
+                assert_positions_close(
+                    "bunny fill_holes GPU/CPU original vertices",
+                    &gpu_data.positions()[..bunny.num_vertices()],
+                    &cpu_data.positions()[..bunny.num_vertices()],
+                );
                 let gpu_loops = boundary_loop_count(&cpu_ctx, &gpu_data, "bunny filled GPU");
                 assert_eq!(gpu_loops, cpu_loops);
                 assert!(gpu_loops < initial_loops);
-                assert_appended_face_set_parity(
-                    "bunny fill_holes GPU/CPU",
-                    &gpu_data,
-                    &cpu_data,
-                    bunny.num_vertices(),
-                );
             } else {
                 assert_mesh_parity(&format!("bunny {label}"), &gpu_data, &cpu_data);
             }
@@ -739,12 +783,9 @@ fn bunny_simplify_face_target_gate_cpu_and_gpu() {
         Err(err) => panic!("bunny GPU simplify failed: {err}"),
     };
     assert_gpu_stats(&gpu, &gpu_stats, "bunny GPU simplify", true);
-    let gpu_data = gpu_mesh
-        .to_cpu()
-        .unwrap_or_else(|err| panic!("bunny GPU simplify: to_cpu failed: {err}"));
-    gpu_data
-        .validate()
-        .unwrap_or_else(|err| panic!("bunny GPU simplify: readback invalid: {err}"));
+    // Exercise GPU geometry and connectivity directly on simplified bunny
+    // output as well as validating the readback payload.
+    let gpu_data = assert_valid_mesh(&mut gpu_mesh);
     assert_simplified_valid(&gpu_data, target, "bunny GPU simplify");
     // Observed deterministic backend results on the committed bunny input:
     // CPU 4,699 vertices / 9,327 faces, GPU 4,802 vertices / 9,540 faces

@@ -12,8 +12,9 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use wgmesh::{
-    AdapterPreference, Backend, Connectivity, FillHolesOptions, GpuContext, Mesh, MeshData,
-    OpStats, RemoveDegenerateOptions, RemoveSmallComponentsOptions, SimplifyOptions, WgMeshError,
+    AdapterPreference, Backend, Connectivity, FillHolesOptions, Geometry, GpuContext, Mesh,
+    MeshData, OpStats, RemoveDegenerateOptions, RemoveSmallComponentsOptions, SimplifyOptions,
+    WgMeshError,
 };
 
 #[path = "../common/mod.rs"]
@@ -780,72 +781,122 @@ pub fn assert_positions_close(label: &str, actual: &[[f32; 3]], expected: &[[f32
     }
 }
 
-fn positions_within_tolerance(actual: [f32; 3], expected: [f32; 3]) -> bool {
-    (0..3).all(|axis| {
-        let tolerance = 1e-4 + expected[axis].abs() * 1e-4;
-        (actual[axis] - expected[axis]).abs() <= tolerance
-    })
+/// Compares GPU geometry with a CPU reference: exact lengths and `1e-4`
+/// absolute-plus-relative tolerance for face areas, face normals and vertex
+/// normals.
+pub fn assert_geometry_parity(label: &str, actual: &Geometry, expected: &Geometry) {
+    assert_eq!(
+        actual.face_areas().len(),
+        expected.face_areas().len(),
+        "{label}: face area count"
+    );
+    assert_eq!(
+        actual.face_normals().len(),
+        expected.face_normals().len(),
+        "{label}: face normal count"
+    );
+    assert_eq!(
+        actual.vertex_normals().len(),
+        expected.vertex_normals().len(),
+        "{label}: vertex normal count"
+    );
+    for (index, (&got, &want)) in actual
+        .face_areas()
+        .iter()
+        .zip(expected.face_areas())
+        .enumerate()
+    {
+        assert!(got.is_finite(), "{label}: face area {index} is not finite");
+        let tolerance = 1e-4 + want.abs() * 1e-4;
+        assert!(
+            (got - want).abs() <= tolerance,
+            "{label}: face area {index} got {got} expected {want} (tolerance {tolerance})"
+        );
+    }
+    for (index, (got, want)) in actual
+        .face_normals()
+        .iter()
+        .zip(expected.face_normals())
+        .enumerate()
+    {
+        for axis in 0..3 {
+            assert!(
+                got[axis].is_finite(),
+                "{label}: face normal {index}.{axis} is not finite"
+            );
+            let tolerance = 1e-4 + want[axis].abs() * 1e-4;
+            assert!(
+                (got[axis] - want[axis]).abs() <= tolerance,
+                "{label}: face normal {index}.{axis} got {} expected {} (tolerance {tolerance})",
+                got[axis],
+                want[axis]
+            );
+        }
+    }
+    for (index, (got, want)) in actual
+        .vertex_normals()
+        .iter()
+        .zip(expected.vertex_normals())
+        .enumerate()
+    {
+        for axis in 0..3 {
+            assert!(
+                got[axis].is_finite(),
+                "{label}: vertex normal {index}.{axis} is not finite"
+            );
+            let tolerance = 1e-4 + want[axis].abs() * 1e-4;
+            assert!(
+                (got[axis] - want[axis]).abs() <= tolerance,
+                "{label}: vertex normal {index}.{axis} got {} expected {} (tolerance {tolerance})",
+                got[axis],
+                want[axis]
+            );
+        }
+    }
 }
 
-/// Compares face sets order-insensitively after matching vertices at or above
-/// `original_vertices` by position, keeping original indices fixed.
-pub fn assert_appended_face_set_parity(
-    label: &str,
-    actual: &MeshData,
-    expected: &MeshData,
-    original_vertices: usize,
-) {
+/// Compares GPU connectivity with a CPU reference: topology counts, edges,
+/// boundaries and adjacency caches must match exactly.
+pub fn assert_connectivity_parity(label: &str, actual: &Connectivity, expected: &Connectivity) {
     assert_eq!(
-        actual.num_vertices(),
-        expected.num_vertices(),
-        "{label}: vertex count"
+        actual.num_edges(),
+        expected.num_edges(),
+        "{label}: num_edges"
     );
     assert_eq!(
-        actual.num_faces(),
-        expected.num_faces(),
-        "{label}: face count"
+        actual.num_boundaries(),
+        expected.num_boundaries(),
+        "{label}: num_boundaries"
     );
-    assert_positions_close(
-        &format!("{label} original vertices"),
-        &actual.positions()[..original_vertices],
-        &expected.positions()[..original_vertices],
-    );
-    let mut remap: Vec<u32> = (0..original_vertices as u32).collect();
-    let mut used = vec![false; expected.num_vertices() - original_vertices];
-    for (offset, got) in actual.positions()[original_vertices..].iter().enumerate() {
-        let expected_appended = &expected.positions()[original_vertices..];
-        let matched = expected_appended
-            .iter()
-            .enumerate()
-            .position(|(candidate, want)| {
-                !used[candidate] && positions_within_tolerance(*got, *want)
-            })
-            .unwrap_or_else(|| {
-                panic!(
-                    "{label}: appended vertex {} at {got:?} has no matching expected vertex",
-                    original_vertices + offset
-                )
-            });
-        used[matched] = true;
-        remap.push((original_vertices + matched) as u32);
-    }
-    let mut actual_faces: Vec<[u32; 3]> = actual
-        .faces()
-        .iter()
-        .map(|face| {
-            face.map(|index| {
-                *remap
-                    .get(index as usize)
-                    .unwrap_or_else(|| panic!("{label}: face index {index} out of range"))
-            })
-        })
-        .collect();
-    let mut expected_faces = expected.faces().to_vec();
-    actual_faces.sort_unstable();
-    expected_faces.sort_unstable();
     assert_eq!(
-        actual_faces, expected_faces,
-        "{label}: face set mismatch after matching appended vertices by position"
+        actual.num_face_components(),
+        expected.num_face_components(),
+        "{label}: num_face_components"
+    );
+    assert_eq!(
+        actual.num_boundary_loops(),
+        expected.num_boundary_loops(),
+        "{label}: num_boundary_loops"
+    );
+    assert_eq!(actual.edges(), expected.edges(), "{label}: edges");
+    assert_eq!(
+        actual.boundaries(),
+        expected.boundaries(),
+        "{label}: boundaries"
+    );
+    assert_eq!(
+        actual.face2edge(),
+        expected.face2edge(),
+        "{label}: face2edge"
+    );
+    assert_eq!(
+        actual.edge2face(),
+        expected.edge2face(),
+        "{label}: edge2face"
+    );
+    assert!(
+        actual == expected,
+        "{label}: connectivity caches differ from CPU reference"
     );
 }
 
