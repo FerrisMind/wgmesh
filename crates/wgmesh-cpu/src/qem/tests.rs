@@ -24,6 +24,26 @@ fn pack_orders_by_cost_then_edge_id() {
 }
 
 #[test]
+fn noop_target_leaves_mesh_untouched() {
+    // Audit T14 / reference parity: when `num_faces <= target_num_faces` the
+    // mesh must be returned unchanged, including unreferenced vertices and
+    // the original face index order.
+    let vertices = [
+        0.0f32, 0.0, 0.0, // 0
+        1.0, 0.0, 0.0, // 1
+        0.0, 1.0, 0.0, // 2
+        9.0, 9.0, 9.0, // 3 unreferenced
+    ];
+    let faces = [2u32, 1, 0];
+    for target in [10usize, 1usize] {
+        let result = simplify_cumesh(&vertices, &faces, target);
+        assert_eq!(result.vertices, vertices, "target={target}");
+        assert_eq!(result.faces, faces, "target={target}");
+        assert_eq!(result.vertex_remap, vec![0, 1, 2, 3], "target={target}");
+    }
+}
+
+#[test]
 fn degenerate_faces_stay_finite_and_deterministic() {
     let vertices = [
         0.0f32, 0.0, 0.0, // 0

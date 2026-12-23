@@ -1220,14 +1220,17 @@ pub fn remove_degenerate_faces_default(vertices: &[f32], faces: &[u32]) -> MeshE
 /// under 1% of faces). It works on closed manifolds and on the heavily
 /// non-manifold dual-grid sheet soup alike, without panics.
 ///
-/// The result references a compacted vertex buffer; `vertex_remap` maps new
-/// vertex indices back to the input vertex buffer (see [`MeshEditResult`]).
+/// When the mesh is simplified the result references a compacted vertex
+/// buffer; `vertex_remap` maps new vertex indices back to the input vertex
+/// buffer (see [`MeshEditResult`]).
 ///
 /// - Faces with out-of-range or repeated indices are dropped before
 ///   simplification.
 /// - `target_faces == 0` (or a mesh without valid faces) yields an empty
-///   mesh; a target above the current face count leaves the mesh unchanged
-///   (compacted).
+///   mesh.
+/// - When the face count is already at or below `target_faces`, the mesh is
+///   returned unchanged (original vertices and face order, identity
+///   `vertex_remap`), matching the reference's early return.
 /// - The simplifier never grows the mesh and is deterministic.
 pub fn simplify_mesh(vertices: &[f32], faces: &[u32], target_faces: usize) -> MeshEditResult {
     super::qem::simplify_cumesh(vertices, faces, target_faces)

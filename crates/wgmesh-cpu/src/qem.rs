@@ -31,15 +31,9 @@
 //! (an edge may have any number of incident faces); degenerate faces and
 //! non-finite queries never panic and are dropped or rejected.
 
-#![allow(
-    clippy::needless_range_loop,
-    clippy::neg_cmp_op_on_partial_ord,
-    clippy::too_many_arguments
-)]
-
 use rayon::prelude::*;
 
-use super::mesh_ops::{MeshEditResult, compact_mesh};
+use super::mesh_ops::MeshEditResult;
 
 const LAMBDA_EDGE_LENGTH: f32 = 1e-2;
 const LAMBDA_SKINNY: f32 = 1e-3;
@@ -142,49 +136,52 @@ fn face_contains(face: [u32; 3], v: u32) -> bool {
     face[0] == v || face[1] == v || face[2] == v
 }
 
-/// Reference `process_incident_tri`: flip check + skinny term for one incident
-/// triangle that does not contain the removed endpoint.
-#[inline]
-fn process_incident_tri(
-    tri: usize,
-    keep: u32,
-    other: u32,
-    positions: &[[f32; 3]],
-    faces: &[[u32; 3]],
+/// Per-edge incident-triangle evaluator: flip check + skinny term for
+/// triangles that do not contain the removed endpoint.
+struct IncidentEval<'a> {
+    positions: &'a [[f32; 3]],
+    faces: &'a [[u32; 3]],
     v_new: [f32; 3],
-    skinny_cost: &mut f32,
-    num_tri: &mut u32,
-) -> bool {
-    let f = faces[tri];
-    if face_contains(f, other) {
-        // Shared triangle disappears with the collapse.
-        return true;
-    }
-    let a = positions[f[0] as usize];
-    let b = positions[f[1] as usize];
-    let c = positions[f[2] as usize];
-    let old_normal = cross(sub(b, a), sub(c, a));
+    skinny_cost: f32,
+    num_tri: u32,
+}
 
-    let na = if f[0] == keep { v_new } else { a };
-    let nb = if f[1] == keep { v_new } else { b };
-    let nc = if f[2] == keep { v_new } else { c };
-    let new_e1 = sub(nb, na);
-    let new_e2 = sub(nc, na);
-    let new_normal = cross(new_e1, new_e2);
-    if dot(old_normal, new_normal) < 0.0 {
-        return false;
+impl IncidentEval<'_> {
+    /// Reference `process_incident_tri`: flip check + skinny term for one
+    /// incident triangle that does not contain the removed endpoint.
+    #[inline]
+    fn process(&mut self, tri: usize, keep: u32, other: u32) -> bool {
+        let f = self.faces[tri];
+        if face_contains(f, other) {
+            // Shared triangle disappears with the collapse.
+            return true;
+        }
+        let a = self.positions[f[0] as usize];
+        let b = self.positions[f[1] as usize];
+        let c = self.positions[f[2] as usize];
+        let old_normal = cross(sub(b, a), sub(c, a));
+
+        let na = if f[0] == keep { self.v_new } else { a };
+        let nb = if f[1] == keep { self.v_new } else { b };
+        let nc = if f[2] == keep { self.v_new } else { c };
+        let new_e1 = sub(nb, na);
+        let new_e2 = sub(nc, na);
+        let new_normal = cross(new_e1, new_e2);
+        if dot(old_normal, new_normal) < 0.0 {
+            return false;
+        }
+        let new_e0 = sub(nc, nb);
+        let mut denom = norm2(new_e0) + norm2(new_e1) + norm2(new_e2);
+        if denom < 1e-12 {
+            denom = 1e-12;
+        }
+        let new_area = 0.5 * norm2(new_normal).sqrt();
+        let shape = 4.0 * 3.0f32.sqrt() * new_area / denom;
+        let term = 1.0 - shape.clamp(0.0, 1.0);
+        self.skinny_cost += term;
+        self.num_tri += 1;
+        true
     }
-    let new_e0 = sub(nc, nb);
-    let mut denom = norm2(new_e0) + norm2(new_e1) + norm2(new_e2);
-    if denom < 1e-12 {
-        denom = 1e-12;
-    }
-    let new_area = 0.5 * norm2(new_normal).sqrt();
-    let shape = 4.0 * 3.0f32.sqrt() * new_area / denom;
-    let term = 1.0 - shape.clamp(0.0, 1.0);
-    *skinny_cost += term;
-    *num_tri += 1;
-    true
 }
 
 /// Per-pass state after one threshold-limited collapse sweep.
@@ -228,7 +225,14 @@ pub(super) fn simplify_cumesh(
         return MeshEditResult::default();
     }
     if valid_faces.len() / 3 <= target_faces {
-        return compact_mesh(vertices, &valid_faces);
+        // the reference returns immediately when `num_faces <= target_num_faces` and
+        // leaves the mesh untouched: no compaction, vertex reordering, or
+        // dropping of unreferenced vertices.
+        return MeshEditResult {
+            vertices: vertices.to_vec(),
+            faces: valid_faces,
+            vertex_remap: (0..vertex_count as u32).collect(),
+        };
     }
 
     // Keep the input vertex numbering while simplifying: the reference's parallel
@@ -411,9 +415,8 @@ fn simplify_pass(
     qems.par_iter_mut().enumerate().for_each(|(v, qem)| {
         let start = offsets[v] as usize;
         let end = offsets[v + 1] as usize;
-        for idx in start..end {
-            let face_id = vert2face[idx] as usize;
-            qem.add_plane(planes[face_id]);
+        for &face_id in &vert2face[start..end] {
+            qem.add_plane(planes[face_id as usize]);
         }
     });
 
@@ -447,38 +450,23 @@ fn simplify_pass(
             let edge_length2 = norm2(sub(p1, p0));
             cost += LAMBDA_EDGE_LENGTH * edge_length2;
 
-            let mut skinny_cost = 0.0f32;
-            let mut num_tri = 0u32;
+            let mut eval = IncidentEval {
+                positions,
+                faces,
+                v_new,
+                skinny_cost: 0.0,
+                num_tri: 0,
+            };
             let mut ok = true;
-            for idx in offsets[e0i] as usize..offsets[e0i + 1] as usize {
-                let tri = vert2face[idx] as usize;
-                if !process_incident_tri(
-                    tri,
-                    e0,
-                    e1,
-                    positions,
-                    faces,
-                    v_new,
-                    &mut skinny_cost,
-                    &mut num_tri,
-                ) {
+            for &tri in &vert2face[offsets[e0i] as usize..offsets[e0i + 1] as usize] {
+                if !eval.process(tri as usize, e0, e1) {
                     ok = false;
                     break;
                 }
             }
             if ok {
-                for idx in offsets[e1i] as usize..offsets[e1i + 1] as usize {
-                    let tri = vert2face[idx] as usize;
-                    if !process_incident_tri(
-                        tri,
-                        e1,
-                        e0,
-                        positions,
-                        faces,
-                        v_new,
-                        &mut skinny_cost,
-                        &mut num_tri,
-                    ) {
+                for &tri in &vert2face[offsets[e1i] as usize..offsets[e1i + 1] as usize] {
+                    if !eval.process(tri as usize, e1, e0) {
                         ok = false;
                         break;
                     }
@@ -488,9 +476,10 @@ fn simplify_pass(
                 *cost_out = f32::INFINITY;
                 return;
             }
-            if num_tri > 0 {
-                skinny_cost /= num_tri as f32;
+            if eval.num_tri > 0 {
+                eval.skinny_cost /= eval.num_tri as f32;
             }
+            let skinny_cost = eval.skinny_cost;
             cost += LAMBDA_SKINNY * skinny_cost * edge_length2;
             *cost_out = if !cost.is_finite() {
                 f32::INFINITY
@@ -535,7 +524,7 @@ fn simplify_pass(
             let base = chunk_index * EDGE_CHUNK;
             for local in 0..edge_chunk.len() {
                 let cost = cost_chunk[local];
-                if !(cost <= threshold) {
+                if cost.is_nan() || cost > threshold {
                     continue;
                 }
                 let key = edge_chunk[local];
@@ -543,17 +532,19 @@ fn simplify_pass(
                 let e0 = (key >> 32) as u32;
                 let e1 = (key & 0xffff_ffff) as u32;
                 let mut ok = true;
-                for idx in offsets[e0 as usize] as usize..offsets[e0 as usize + 1] as usize {
-                    let face = vert2face[idx] as usize;
-                    if propagated[face] != pack {
+                for &face in
+                    &vert2face[offsets[e0 as usize] as usize..offsets[e0 as usize + 1] as usize]
+                {
+                    if propagated[face as usize] != pack {
                         ok = false;
                         break;
                     }
                 }
                 if ok {
-                    for idx in offsets[e1 as usize] as usize..offsets[e1 as usize + 1] as usize {
-                        let face = vert2face[idx] as usize;
-                        if propagated[face] != pack {
+                    for &face in
+                        &vert2face[offsets[e1 as usize] as usize..offsets[e1 as usize + 1] as usize]
+                    {
+                        if propagated[face as usize] != pack {
                             ok = false;
                             break;
                         }
