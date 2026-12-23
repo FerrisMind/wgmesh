@@ -142,7 +142,7 @@ fn brute_force(vertices: &[f32], faces: &[u32], point: [f32; 3]) -> ClosestPoint
     let mut best_tri_id = u32::MAX;
     let mut best_position = [0.0; 3];
     let mut best_uvw = [0.0; 3];
-    for (tri_id, triangle) in faces.chunks_exact(3).enumerate() {
+    for (tri_id, triangle) in faces.as_chunks::<3>().0.iter().enumerate() {
         let a = vertex(vertices, triangle[0] as usize);
         let b = vertex(vertices, triangle[1] as usize);
         let c = vertex(vertices, triangle[2] as usize);
@@ -238,8 +238,8 @@ fn cube_closest_points_match_expected_geometry() {
 
     let corner_outside = bvh.closest_point([2.0, 2.0, 2.0]);
     assert!((corner_outside.unsigned_distance - 3.0f32.sqrt()).abs() <= 1e-6);
-    for axis in 0..3 {
-        assert!((corner_outside.position[axis] - 1.0).abs() <= 1e-6);
+    for &coordinate in &corner_outside.position {
+        assert!((coordinate - 1.0).abs() <= 1e-6);
     }
 }
 

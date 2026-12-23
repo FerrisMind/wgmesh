@@ -158,7 +158,7 @@ impl<'a> MeshBvh<'a> {
         }
 
         let mut centroids = Vec::with_capacity(triangle_count);
-        for triangle in faces.chunks_exact(3) {
+        for triangle in faces.as_chunks::<3>().0 {
             let a = vertex(vertices, triangle[0] as usize);
             let b = vertex(vertices, triangle[1] as usize);
             let c = vertex(vertices, triangle[2] as usize);
@@ -322,10 +322,10 @@ impl<'a> MeshBvh<'a> {
         if best_tri_id == u32::MAX {
             return None;
         }
-        if let Some(cutoff_sq) = cutoff_sq {
-            if best_distance_sq > cutoff_sq {
-                return None;
-            }
+        if let Some(cutoff_sq) = cutoff_sq
+            && best_distance_sq > cutoff_sq
+        {
+            return None;
         }
         debug_assert_ne!(best_tri_id, u32::MAX, "a built mesh bvh has a hit");
         Some(ClosestPoint {
