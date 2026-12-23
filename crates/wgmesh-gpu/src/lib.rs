@@ -8,8 +8,8 @@
 //!
 //! # fn main() -> wgmesh_core::Result<()> {
 //! let ctx = GpuContext::new(Backend::Auto)?;
-//! let mut pool = BufferPool::from_context(&ctx);
-//! let mut cache = PipelineCache::new(ctx.device());
+//! let mut pool = BufferPool::from_context(&ctx)?;
+//! let mut cache = PipelineCache::new(ctx.device()?);
 //! let prefix = scan_exclusive_u32(&ctx, &mut pool, &mut cache, &[1, 2, 3])?;
 //! assert_eq!(prefix, [0, 1, 3]);
 //! # Ok(())
