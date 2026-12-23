@@ -22,17 +22,35 @@ pub struct Geometry {
 }
 
 impl Geometry {
-    /// Creates geometry from per-face areas/normals and per-vertex normals.
-    pub(crate) fn new(
+    /// Creates geometry from backend-produced per-face areas/normals and per-vertex normals.
+    ///
+    /// This constructor exists for backends that compute geometry outside this module
+    /// (for example GPU readback); public callers normally use [`compute`] or
+    /// [`compute_with_connectivity`]. `face_areas` and `face_normals` must have the
+    /// same length because both are indexed by face id. `vertex_normals` is indexed
+    /// by vertex id.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`WgMeshError::InvalidInput`] when `face_areas.len()` and
+    /// `face_normals.len()` differ.
+    pub fn new(
         face_areas: Vec<f32>,
         face_normals: Vec<[f32; 3]>,
         vertex_normals: Vec<[f32; 3]>,
-    ) -> Self {
-        Self {
+    ) -> Result<Self> {
+        if face_areas.len() != face_normals.len() {
+            return Err(WgMeshError::InvalidInput(format!(
+                "face areas length {} does not match face normals length {}",
+                face_areas.len(),
+                face_normals.len()
+            )));
+        }
+        Ok(Self {
             face_areas,
             face_normals,
             vertex_normals,
-        }
+        })
     }
 
     /// Returns the area of each face in the same order as the mesh faces.
@@ -137,7 +155,7 @@ pub fn compute_with_connectivity(data: &MeshData, connectivity: &Connectivity) -
         vertex_normals.push(normal);
     }
 
-    Ok(Geometry::new(face_areas, face_normals, vertex_normals))
+    Geometry::new(face_areas, face_normals, vertex_normals)
 }
 
 fn face_cross(positions: &[[f32; 3]], face: [u32; 3]) -> [f32; 3] {

@@ -31,9 +31,22 @@ pub struct Csr {
 }
 
 impl Csr {
-    /// Creates a CSR table from offsets and indices.
-    pub(crate) fn new(offsets: Vec<u32>, indices: Vec<u32>) -> Self {
-        Self { offsets, indices }
+    /// Creates a CSR table from backend-produced offsets and indices.
+    ///
+    /// This constructor exists for backends that build adjacency outside this module
+    /// (for example GPU readback). Row `i` spans `indices[offsets[i]..offsets[i + 1]]`;
+    /// offsets start at zero, are non-decreasing, and end at `indices.len()`. An empty
+    /// `offsets` vector is accepted only with empty `indices` and represents an empty
+    /// table. Row ordering is not enforced here; [`Connectivity::new`] validates the
+    /// ascending row order promised by connectivity accessors.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`WgMeshError::InvalidInput`] when the offsets do not describe
+    /// `indices`.
+    pub fn new(offsets: Vec<u32>, indices: Vec<u32>) -> Result<Self> {
+        validate_offsets(&offsets, indices.len(), "CSR")?;
+        Ok(Self { offsets, indices })
     }
 
     /// Returns the row offsets (`rows + 1` values for a non-default table).
@@ -80,9 +93,23 @@ pub struct ComponentIds {
 }
 
 impl ComponentIds {
-    /// Creates compressed component ids.
-    pub(crate) fn new(count: u32, ids: Vec<u32>) -> Self {
-        Self { count, ids }
+    /// Creates compressed component ids from backend-produced data.
+    ///
+    /// This constructor exists for backends that compress components outside this
+    /// module (for example GPU readback). Identifiers are compressed by ascending
+    /// root id, so every value in `ids` must be strictly less than `count`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`WgMeshError::InvalidInput`] when an identifier is not less than
+    /// `count`.
+    pub fn new(count: u32, ids: Vec<u32>) -> Result<Self> {
+        if let Some((index, &id)) = ids.iter().enumerate().find(|&(_, &id)| id >= count) {
+            return Err(WgMeshError::InvalidInput(format!(
+                "component id {id} at index {index} is not less than component count {count}"
+            )));
+        }
+        Ok(Self { count, ids })
     }
 
     /// Returns the number of components.
@@ -114,9 +141,20 @@ pub struct BoundaryLoops {
 }
 
 impl BoundaryLoops {
-    /// Creates boundary loops from run offsets and edge ids.
-    pub(crate) fn new(offsets: Vec<u32>, edges: Vec<u32>) -> Self {
-        Self { offsets, edges }
+    /// Creates boundary loops from backend-produced run offsets and edge ids.
+    ///
+    /// This constructor exists for backends that build loops outside this module
+    /// (for example GPU readback). Offsets start at zero, are non-decreasing, and
+    /// end at `edges.len()`. An empty `offsets` vector is accepted only with empty
+    /// `edges`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`WgMeshError::InvalidInput`] when the offsets do not describe
+    /// `edges`.
+    pub fn new(offsets: Vec<u32>, edges: Vec<u32>) -> Result<Self> {
+        validate_offsets(&offsets, edges.len(), "boundary loop")?;
+        Ok(Self { offsets, edges })
     }
 
     /// Returns the number of boundary loops.
@@ -173,8 +211,29 @@ pub struct Connectivity {
 }
 
 impl Connectivity {
+    /// Creates connectivity caches from backend-produced parts.
+    ///
+    /// This constructor exists for backends that compute connectivity outside this
+    /// module (for example GPU readback); public callers normally use [`compute`].
+    /// It preserves the field semantics documented on each accessor and validates
+    /// the structural invariants the CPU builder guarantees:
+    ///
+    /// - vertex-length arrays agree with `vert_is_boundary`; face-length data agrees
+    ///   with `face2edge`; edge-length data agrees with `edges`; boundary-length data
+    ///   agrees with `boundaries`;
+    /// - `edges` are canonical `[min, max]` pairs in strictly ascending order;
+    /// - `boundaries` are strictly ascending edge ids;
+    /// - CSR rows are in non-decreasing id order and boundary-loop edge ids are
+    ///   strictly ascending within each loop;
+    /// - all adjacency, adjacency-pair and boundary-loop references are in range,
+    ///   and manifold pairs satisfy the documented `first <= second` order.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`WgMeshError::InvalidInput`] when a length, ordering or reference
+    /// invariant is violated.
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn new(
+    pub fn new(
         edges: Vec<[u32; 2]>,
         boundaries: Vec<u32>,
         vert_is_boundary: Vec<bool>,
@@ -189,8 +248,24 @@ impl Connectivity {
         face_components: ComponentIds,
         boundary_components: ComponentIds,
         boundary_loops: BoundaryLoops,
-    ) -> Self {
-        Self {
+    ) -> Result<Self> {
+        validate_connectivity_parts(
+            &edges,
+            &boundaries,
+            &vert_is_boundary,
+            &vert_is_manifold,
+            &vert2face,
+            &vert2edge,
+            &edge2face,
+            &face2edge,
+            &vert2bound,
+            &manifold_face_adj,
+            &manifold_bound_adj,
+            &face_components,
+            &boundary_components,
+            &boundary_loops,
+        )?;
+        Ok(Self {
             edges,
             boundaries,
             vert_is_boundary,
@@ -205,7 +280,7 @@ impl Connectivity {
             face_components,
             boundary_components,
             boundary_loops,
-        }
+        })
     }
 
     /// Returns the sorted, canonically oriented `[min, max]` edges.
@@ -373,7 +448,7 @@ pub fn compute(data: &MeshData) -> Result<Connectivity> {
             edge2face_writer.push(edge_id as usize, face_id as u32);
         }
     }
-    let edge2face = edge2face_writer.finish();
+    let edge2face = edge2face_writer.finish()?;
 
     // vert2face: iterate faces ascending, corners a, b, c (duplicates kept).
     let mut vert_face_counts = vec![0u32; vertex_count];
@@ -388,7 +463,7 @@ pub fn compute(data: &MeshData) -> Result<Connectivity> {
             vert2face_writer.push(vertex as usize, face_id as u32);
         }
     }
-    let vert2face = vert2face_writer.finish();
+    let vert2face = vert2face_writer.finish()?;
 
     // vert2edge: iterate edges ascending, add edge id to both endpoints.
     check_total(edge_count, 2, "vertex-to-edge incidence count")?;
@@ -402,7 +477,7 @@ pub fn compute(data: &MeshData) -> Result<Connectivity> {
         vert2edge_writer.push(start as usize, edge_id as u32);
         vert2edge_writer.push(end as usize, edge_id as u32);
     }
-    let vert2edge = vert2edge_writer.finish();
+    let vert2edge = vert2edge_writer.finish()?;
 
     // boundaries and vert_is_boundary.
     let mut boundaries = Vec::new();
@@ -434,7 +509,7 @@ pub fn compute(data: &MeshData) -> Result<Connectivity> {
         vert2bound_writer.push(start as usize, ordinal as u32);
         vert2bound_writer.push(end as usize, ordinal as u32);
     }
-    let vert2bound = vert2bound_writer.finish();
+    let vert2bound = vert2bound_writer.finish()?;
 
     // vert_is_manifold.
     let mut vert_is_manifold = vec![true; vertex_count];
@@ -500,7 +575,7 @@ pub fn compute(data: &MeshData) -> Result<Connectivity> {
 
     // boundary connected components.
     let boundary_components = if boundary_count == 0 {
-        ComponentIds::new(0, Vec::new())
+        ComponentIds::new(0, Vec::new())?
     } else {
         let mut bound_dsu = DisjointSet::new(boundary_count)?;
         for &[first, second] in &manifold_bound_adj {
@@ -516,9 +591,9 @@ pub fn compute(data: &MeshData) -> Result<Connectivity> {
         &edges,
         &vert2bound,
         &boundary_components,
-    );
+    )?;
 
-    Ok(Connectivity::new(
+    Connectivity::new(
         edges,
         boundaries,
         vert_is_boundary,
@@ -533,7 +608,7 @@ pub fn compute(data: &MeshData) -> Result<Connectivity> {
         face_components,
         boundary_components,
         boundary_loops,
-    ))
+    )
 }
 
 fn compute_boundary_loops(
@@ -542,7 +617,7 @@ fn compute_boundary_loops(
     edges: &[[u32; 2]],
     vert2bound: &Csr,
     boundary_components: &ComponentIds,
-) -> BoundaryLoops {
+) -> Result<BoundaryLoops> {
     let loop_component_count = boundary_components.count();
     if boundary_count == 0 || loop_component_count == 0 {
         return BoundaryLoops::new(vec![0], Vec::new());
@@ -634,6 +709,215 @@ fn check_total(count: usize, multiplier: usize, what: &str) -> Result<()> {
     to_u32(total, what).map(|_| ())
 }
 
+fn validate_offsets(offsets: &[u32], index_count: usize, what: &str) -> Result<()> {
+    if offsets.is_empty() {
+        if index_count == 0 {
+            return Ok(());
+        }
+        return Err(WgMeshError::InvalidInput(format!(
+            "{what} offsets are empty but {index_count} indices are present"
+        )));
+    }
+    if offsets[0] != 0 {
+        return Err(WgMeshError::InvalidInput(format!(
+            "{what} offsets must start at 0, found {}",
+            offsets[0]
+        )));
+    }
+    for (row, &offset) in offsets.iter().enumerate().skip(1) {
+        if offset < offsets[row - 1] {
+            return Err(WgMeshError::InvalidInput(format!(
+                "{what} offsets decrease at row {row}: {} < {}",
+                offset,
+                offsets[row - 1]
+            )));
+        }
+    }
+    let last = offsets[offsets.len() - 1] as usize;
+    if last != index_count {
+        return Err(WgMeshError::InvalidInput(format!(
+            "{what} offsets end at {last}, but {index_count} indices are present"
+        )));
+    }
+    Ok(())
+}
+
+fn validate_indices(indices: &[u32], limit: usize, what: &str) -> Result<()> {
+    if let Some((position, &index)) = indices
+        .iter()
+        .enumerate()
+        .find(|&(_, &index)| index as usize >= limit)
+    {
+        return Err(WgMeshError::InvalidInput(format!(
+            "{what} index {index} at position {position} is outside {limit} entries"
+        )));
+    }
+    Ok(())
+}
+
+fn validate_pairs(pairs: &[[u32; 2]], limit: usize, what: &str) -> Result<()> {
+    for (position, &[first, second]) in pairs.iter().enumerate() {
+        if first > second {
+            return Err(WgMeshError::InvalidInput(format!(
+                "{what} pair {position} is not ordered: [{first}, {second}]"
+            )));
+        }
+        if second as usize >= limit {
+            return Err(WgMeshError::InvalidInput(format!(
+                "{what} pair {position} references {second}, outside {limit} entries"
+            )));
+        }
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn validate_connectivity_parts(
+    edges: &[[u32; 2]],
+    boundaries: &[u32],
+    vert_is_boundary: &[bool],
+    vert_is_manifold: &[bool],
+    vert2face: &Csr,
+    vert2edge: &Csr,
+    edge2face: &Csr,
+    face2edge: &[[u32; 3]],
+    vert2bound: &Csr,
+    manifold_face_adj: &[[u32; 2]],
+    manifold_bound_adj: &[[u32; 2]],
+    face_components: &ComponentIds,
+    boundary_components: &ComponentIds,
+    boundary_loops: &BoundaryLoops,
+) -> Result<()> {
+    let vertex_count = vert_is_boundary.len();
+    let face_count = face2edge.len();
+    let edge_count = edges.len();
+    let boundary_count = boundaries.len();
+
+    if vert_is_manifold.len() != vertex_count {
+        return Err(WgMeshError::InvalidInput(format!(
+            "vert_is_manifold length {} does not match vertex count {vertex_count}",
+            vert_is_manifold.len()
+        )));
+    }
+    if vert2face.len() != vertex_count {
+        return Err(WgMeshError::InvalidInput(format!(
+            "vert2face rows {} do not match vertex count {vertex_count}",
+            vert2face.len()
+        )));
+    }
+    if vert2edge.len() != vertex_count {
+        return Err(WgMeshError::InvalidInput(format!(
+            "vert2edge rows {} do not match vertex count {vertex_count}",
+            vert2edge.len()
+        )));
+    }
+    if vert2bound.len() != vertex_count {
+        return Err(WgMeshError::InvalidInput(format!(
+            "vert2bound rows {} do not match vertex count {vertex_count}",
+            vert2bound.len()
+        )));
+    }
+    if edge2face.len() != edge_count {
+        return Err(WgMeshError::InvalidInput(format!(
+            "edge2face rows {} do not match edge count {edge_count}",
+            edge2face.len()
+        )));
+    }
+    if face_components.ids().len() != face_count {
+        return Err(WgMeshError::InvalidInput(format!(
+            "face component ids {} do not match face count {face_count}",
+            face_components.ids().len()
+        )));
+    }
+    if face_components.count() > face_count {
+        return Err(WgMeshError::InvalidInput(format!(
+            "face component count {} exceeds face count {face_count}",
+            face_components.count()
+        )));
+    }
+    if boundary_components.ids().len() != boundary_count {
+        return Err(WgMeshError::InvalidInput(format!(
+            "boundary component ids {} do not match boundary count {boundary_count}",
+            boundary_components.ids().len()
+        )));
+    }
+    if boundary_components.count() > boundary_count {
+        return Err(WgMeshError::InvalidInput(format!(
+            "boundary component count {} exceeds boundary count {boundary_count}",
+            boundary_components.count()
+        )));
+    }
+
+    for (index, &[start, end]) in edges.iter().enumerate() {
+        if start > end {
+            return Err(WgMeshError::InvalidInput(format!(
+                "edge {index} is not canonical: [{start}, {end}]"
+            )));
+        }
+        if start as usize >= vertex_count || end as usize >= vertex_count {
+            return Err(WgMeshError::InvalidInput(format!(
+                "edge {index} references a vertex outside {vertex_count} vertices"
+            )));
+        }
+        if index > 0 && edges[index - 1] >= [start, end] {
+            return Err(WgMeshError::InvalidInput(format!(
+                "edge {index} is not strictly after edge {}",
+                index - 1
+            )));
+        }
+    }
+    validate_indices(boundaries, edge_count, "boundary")?;
+    if boundaries.windows(2).any(|pair| pair[0] >= pair[1]) {
+        return Err(WgMeshError::InvalidInput(
+            "boundaries are not strictly ascending".to_owned(),
+        ));
+    }
+    let mut expected_boundary = vec![false; vertex_count];
+    for &edge_id in boundaries {
+        let [start, end] = edges[edge_id as usize];
+        expected_boundary[start as usize] = true;
+        expected_boundary[end as usize] = true;
+    }
+    if expected_boundary.as_slice() != vert_is_boundary {
+        return Err(WgMeshError::InvalidInput(
+            "vert_is_boundary does not match boundary edge endpoints".to_owned(),
+        ));
+    }
+
+    validate_csr_ascending(vert2face, face_count, "vert2face")?;
+    validate_csr_ascending(vert2edge, edge_count, "vert2edge")?;
+    validate_csr_ascending(edge2face, face_count, "edge2face")?;
+    validate_csr_ascending(vert2bound, boundary_count, "vert2bound")?;
+    validate_indices(
+        bytemuck::cast_slice::<[u32; 3], u32>(face2edge),
+        edge_count,
+        "face2edge",
+    )?;
+    validate_pairs(manifold_face_adj, face_count, "manifold_face_adj")?;
+    validate_pairs(manifold_bound_adj, boundary_count, "manifold_bound_adj")?;
+    validate_indices(boundary_loops.edge_ids(), edge_count, "boundary loop")?;
+    for (index, edge_ids) in boundary_loops.iter().enumerate() {
+        if edge_ids.windows(2).any(|pair| pair[0] >= pair[1]) {
+            return Err(WgMeshError::InvalidInput(format!(
+                "boundary loop {index} edge ids are not strictly ascending"
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn validate_csr_ascending(csr: &Csr, limit: usize, what: &str) -> Result<()> {
+    validate_indices(csr.indices(), limit, what)?;
+    for (row, values) in csr.rows().enumerate() {
+        if values.windows(2).any(|pair| pair[0] > pair[1]) {
+            return Err(WgMeshError::InvalidInput(format!(
+                "{what} row {row} is not in ascending order"
+            )));
+        }
+    }
+    Ok(())
+}
+
 struct CsrWriter {
     offsets: Vec<u32>,
     indices: Vec<u32>,
@@ -666,7 +950,7 @@ impl CsrWriter {
         self.cursors[row] += 1;
     }
 
-    fn finish(self) -> Csr {
+    fn finish(self) -> Result<Csr> {
         Csr::new(self.offsets, self.indices)
     }
 }
@@ -726,7 +1010,7 @@ fn compress_components(dsu: &mut DisjointSet, element_count: usize) -> Result<Co
         };
         ids.push(id);
     }
-    Ok(ComponentIds::new(next_id, ids))
+    ComponentIds::new(next_id, ids)
 }
 
 #[cfg(test)]

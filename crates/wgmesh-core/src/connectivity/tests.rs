@@ -430,3 +430,252 @@ fn connectivity_is_deterministic() {
 
     assert_eq!(first, second);
 }
+
+#[derive(Debug, Clone)]
+struct Parts {
+    edges: Vec<[u32; 2]>,
+    boundaries: Vec<u32>,
+    vert_is_boundary: Vec<bool>,
+    vert_is_manifold: Vec<bool>,
+    vert2face: Csr,
+    vert2edge: Csr,
+    edge2face: Csr,
+    face2edge: Vec<[u32; 3]>,
+    vert2bound: Csr,
+    manifold_face_adj: Vec<[u32; 2]>,
+    manifold_bound_adj: Vec<[u32; 2]>,
+    face_components: ComponentIds,
+    boundary_components: ComponentIds,
+    boundary_loops: BoundaryLoops,
+}
+
+impl Parts {
+    fn from_connectivity(connectivity: &Connectivity) -> Result<Self> {
+        Ok(Self {
+            edges: connectivity.edges().to_vec(),
+            boundaries: connectivity.boundaries().to_vec(),
+            vert_is_boundary: connectivity.vert_is_boundary().to_vec(),
+            vert_is_manifold: connectivity.vert_is_manifold().to_vec(),
+            vert2face: Csr::new(
+                connectivity.vert2face().offsets().to_vec(),
+                connectivity.vert2face().indices().to_vec(),
+            )?,
+            vert2edge: Csr::new(
+                connectivity.vert2edge().offsets().to_vec(),
+                connectivity.vert2edge().indices().to_vec(),
+            )?,
+            edge2face: Csr::new(
+                connectivity.edge2face().offsets().to_vec(),
+                connectivity.edge2face().indices().to_vec(),
+            )?,
+            face2edge: connectivity.face2edge().to_vec(),
+            vert2bound: Csr::new(
+                connectivity.vert2bound().offsets().to_vec(),
+                connectivity.vert2bound().indices().to_vec(),
+            )?,
+            manifold_face_adj: connectivity.manifold_face_adj().to_vec(),
+            manifold_bound_adj: connectivity.manifold_bound_adj().to_vec(),
+            face_components: ComponentIds::new(
+                connectivity.face_components().count() as u32,
+                connectivity.face_components().ids().to_vec(),
+            )?,
+            boundary_components: ComponentIds::new(
+                connectivity.boundary_components().count() as u32,
+                connectivity.boundary_components().ids().to_vec(),
+            )?,
+            boundary_loops: BoundaryLoops::new(
+                connectivity.boundary_loops().offsets().to_vec(),
+                connectivity.boundary_loops().edge_ids().to_vec(),
+            )?,
+        })
+    }
+
+    fn build(&self) -> Result<Connectivity> {
+        Connectivity::new(
+            self.edges.clone(),
+            self.boundaries.clone(),
+            self.vert_is_boundary.clone(),
+            self.vert_is_manifold.clone(),
+            self.vert2face.clone(),
+            self.vert2edge.clone(),
+            self.edge2face.clone(),
+            self.face2edge.clone(),
+            self.vert2bound.clone(),
+            self.manifold_face_adj.clone(),
+            self.manifold_bound_adj.clone(),
+            self.face_components.clone(),
+            self.boundary_components.clone(),
+            self.boundary_loops.clone(),
+        )
+    }
+}
+
+#[test]
+fn backend_constructors_roundtrip_computed_connectivity() {
+    let computed = compute(&cube()).expect("cube is valid");
+    let rebuilt = Parts::from_connectivity(&computed)
+        .expect("computed parts satisfy backend constructors")
+        .build()
+        .expect("parts rebuild connectivity");
+
+    assert_eq!(rebuilt, computed);
+
+    let degenerate = mesh(vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]], vec![[0, 0, 1]]);
+    let computed = compute(&degenerate).expect("degenerate face is valid input");
+    let rebuilt = Parts::from_connectivity(&computed)
+        .expect("computed parts satisfy backend constructors")
+        .build()
+        .expect("repeated row entries are allowed");
+
+    assert_eq!(rebuilt, computed);
+}
+
+#[test]
+fn csr_constructor_validates_offsets() {
+    let csr = Csr::new(vec![0, 2, 2, 3], vec![4, 1, 9]).expect("valid CSR");
+    assert_eq!(csr.len(), 3);
+    assert_eq!(csr.row(0), Some(&[4u32, 1][..]));
+    assert_eq!(csr.row(1), Some(&[][..]));
+    assert_eq!(csr.row(2), Some(&[9u32][..]));
+    assert_eq!(
+        Csr::new(Vec::new(), Vec::new()).expect("empty CSR").len(),
+        0
+    );
+
+    for (offsets, indices) in [
+        (vec![1, 2], vec![0, 1]),
+        (vec![0, 2, 1], vec![0, 1]),
+        (vec![0, 1], vec![0, 1]),
+        (Vec::new(), vec![0]),
+    ] {
+        let err = Csr::new(offsets, indices).expect_err("invalid CSR offsets must be rejected");
+        assert!(matches!(err, WgMeshError::InvalidInput(_)));
+    }
+}
+
+#[test]
+fn component_ids_constructor_validates_range() {
+    let ids = ComponentIds::new(2, vec![0, 1, 0, 1]).expect("valid component ids");
+    assert_eq!(ids.count(), 2);
+    assert_eq!(ids.ids(), &[0, 1, 0, 1]);
+
+    for (count, values) in [(1, vec![0, 1]), (0, vec![0]), (2, vec![2])] {
+        let err = ComponentIds::new(count, values)
+            .expect_err("out-of-range component id must be rejected");
+        assert!(matches!(err, WgMeshError::InvalidInput(_)));
+    }
+}
+
+#[test]
+fn boundary_loops_constructor_validates_offsets() {
+    let loops = BoundaryLoops::new(vec![0, 2, 2, 3], vec![3, 4, 5]).expect("valid loops");
+    assert_eq!(loops.len(), 3);
+    assert_eq!(loops.offsets(), &[0, 2, 2, 3]);
+    assert_eq!(loops.edge_ids(), &[3, 4, 5]);
+
+    for (offsets, edges) in [
+        (vec![1, 2], vec![3, 4]),
+        (vec![0, 2, 1], vec![3, 4]),
+        (vec![0, 2], vec![3]),
+        (Vec::new(), vec![3]),
+    ] {
+        let err = BoundaryLoops::new(offsets, edges)
+            .expect_err("invalid boundary loop offsets must be rejected");
+        assert!(matches!(err, WgMeshError::InvalidInput(_)));
+    }
+}
+
+#[test]
+fn connectivity_constructor_validates_lengths() {
+    let computed = compute(&cube()).expect("cube is valid");
+    let mut parts = Parts::from_connectivity(&computed).expect("parts");
+    parts.vert_is_manifold.pop();
+    assert!(matches!(
+        parts.build().expect_err("vertex length mismatch"),
+        WgMeshError::InvalidInput(_)
+    ));
+
+    let mut parts = Parts::from_connectivity(&computed).expect("parts");
+    parts.edge2face = Csr::new(vec![0], Vec::new()).expect("empty CSR");
+    assert!(matches!(
+        parts.build().expect_err("edge2face row mismatch"),
+        WgMeshError::InvalidInput(_)
+    ));
+
+    let mut parts = Parts::from_connectivity(&computed).expect("parts");
+    parts.face_components = ComponentIds::new(0, Vec::new()).expect("empty ids");
+    assert!(matches!(
+        parts.build().expect_err("face component length mismatch"),
+        WgMeshError::InvalidInput(_)
+    ));
+}
+
+#[test]
+fn connectivity_constructor_validates_references_and_order() {
+    let computed = compute(&square()).expect("square is valid");
+
+    let mut parts = Parts::from_connectivity(&computed).expect("parts");
+    let [first, second] = parts.edges[0];
+    assert!(first < second, "cube edge must be non-degenerate");
+    parts.edges[0] = [second, first];
+    assert!(matches!(
+        parts.build().expect_err("non-canonical edge"),
+        WgMeshError::InvalidInput(_)
+    ));
+
+    let mut parts = Parts::from_connectivity(&computed).expect("parts");
+    parts.edges.swap(0, 1);
+    assert!(matches!(
+        parts.build().expect_err("unsorted edges"),
+        WgMeshError::InvalidInput(_)
+    ));
+
+    let mut parts = Parts::from_connectivity(&computed).expect("parts");
+    parts.boundaries.reverse();
+    assert!(matches!(
+        parts.build().expect_err("descending boundaries"),
+        WgMeshError::InvalidInput(_)
+    ));
+
+    let mut parts = Parts::from_connectivity(&computed).expect("parts");
+    parts.boundaries[0] = u32::MAX;
+    assert!(matches!(
+        parts.build().expect_err("out-of-range boundary"),
+        WgMeshError::InvalidInput(_)
+    ));
+
+    let mut parts = Parts::from_connectivity(&computed).expect("parts");
+    parts.vert_is_boundary.fill(false);
+    assert!(matches!(
+        parts.build().expect_err("boundary flags mismatch"),
+        WgMeshError::InvalidInput(_)
+    ));
+
+    let mut parts = Parts::from_connectivity(&computed).expect("parts");
+    parts.manifold_face_adj[0] = [1, 0];
+    assert!(matches!(
+        parts.build().expect_err("unordered manifold pair"),
+        WgMeshError::InvalidInput(_)
+    ));
+
+    let mut parts = Parts::from_connectivity(&computed).expect("parts");
+    parts.vert2face = Csr::new(vec![0, 1], vec![99]).expect("structurally valid CSR");
+    assert!(matches!(
+        parts.build().expect_err("out-of-range CSR index"),
+        WgMeshError::InvalidInput(_)
+    ));
+
+    let mut parts = Parts::from_connectivity(&computed).expect("parts");
+    parts.vert2face =
+        Csr::new(vec![0, 2, 4, 4, 4], vec![1, 0, 1, 0]).expect("structurally valid CSR");
+    let err = parts.build().expect_err("descending CSR row");
+    assert!(matches!(err, WgMeshError::InvalidInput(_)));
+    assert!(err.to_string().contains("vert2face row 0"));
+
+    let mut parts = Parts::from_connectivity(&computed).expect("parts");
+    parts.boundary_loops =
+        BoundaryLoops::new(vec![0, 4], vec![0, 2, 4, 3]).expect("structurally valid loops");
+    let err = parts.build().expect_err("descending loop edge ids");
+    assert!(matches!(err, WgMeshError::InvalidInput(_)));
+    assert!(err.to_string().contains("boundary loop 0"));
+}

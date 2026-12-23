@@ -1,4 +1,5 @@
-//! GPU foundation for WgMesh: wgpu context, buffer pool, pipeline cache and WGSL primitives.
+//! GPU foundation for WgMesh: wgpu context, buffer pool, pipeline cache, WGSL primitives and
+//! GPU-resident mesh storage and execution scaffolding.
 //!
 //! # Example
 //!
@@ -22,6 +23,7 @@ mod error;
 
 pub mod buffer_pool;
 pub mod context;
+pub mod mesh;
 pub mod pipeline_cache;
 pub mod primitives;
 
