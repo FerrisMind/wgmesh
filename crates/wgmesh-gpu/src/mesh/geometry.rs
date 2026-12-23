@@ -7,8 +7,8 @@
 //! crosses and isolated vertices yield zero normals; canceling vertex-normal
 //! sums fall back to the normalized first incident cross.
 //!
-//! The reusable stages [`build_face_geometry`], [`build_vertex_normals`] and
-//! [`build_geometry`] keep their outputs GPU-resident for Tasks 3-5.
+//! The reusable stages `build_face_geometry`, `build_vertex_normals` and
+//! `build_geometry` keep their outputs GPU-resident for Tasks 3-5.
 
 use bytemuck::{Pod, Zeroable};
 use wgmesh_core::{Geometry, Result, WgMeshError};

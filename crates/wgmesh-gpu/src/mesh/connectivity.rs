@@ -1,8 +1,9 @@
 //! GPU connectivity pipelines and reusable GPU-resident stages.
 //!
-//! [GpuConnectivity] owns every GPU buffer produced by the full connectivity
+//! `GpuConnectivity` owns every GPU buffer produced by the full connectivity
 //! pipeline; Tasks 3-5 compose these buffers directly without round-tripping the
-//! mesh through the CPU. The public [GpuExecutor::connectivity] entry point
+//! mesh through the CPU. The public [`GpuExecutor::connectivity`](crate::mesh::GpuExecutor::connectivity)
+//! entry point
 //! builds the pipeline and performs one validated readback into the CPU
 //! `Connectivity` reference value.
 //!

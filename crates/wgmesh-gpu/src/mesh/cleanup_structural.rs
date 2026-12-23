@@ -6,16 +6,19 @@
 //! the Task 2 connectivity stages instead of round-tripping topology through
 //! the CPU:
 //!
-//! - [`GpuExecutor::fill_holes`] builds connectivity on the compacted mesh,
+//! - [`GpuExecutor::fill_holes`](crate::mesh::GpuExecutor::fill_holes) builds
+//!   connectivity on the compacted mesh,
 //!   reads the boundary-loop run offsets/edges through the boundary-loop stage,
 //!   runs deterministic per-loop perimeter/centroid reductions and emits
 //!   centroid fans in reference order (`{max, min, centroid}` per sorted boundary
 //!   edge).
-//! - [`GpuExecutor::repair_non_manifold_edges`] derives corner-union pairs from
+//! - [`GpuExecutor::repair_non_manifold_edges`](crate::mesh::GpuExecutor::repair_non_manifold_edges)
+//!   derives corner-union pairs from
 //!   the manifold edge adjacency, resolves them with the shared GPU
 //!   `build_components` union-find (roots are minimum corner indices) and
 //!   gathers new vertices and remapped faces on the GPU.
-//! - [`GpuExecutor::unify_face_orientations`] derives the manifold-edge
+//! - [`GpuExecutor::unify_face_orientations`](crate::mesh::GpuExecutor::unify_face_orientations)
+//!   derives the manifold-edge
 //!   direction constraints and resolves per-face flip parity with bounded
 //!   synchronous hook + compress rounds anchored at each component's minimum
 //!   face id. Orientable components match CPU parity; non-orientable
