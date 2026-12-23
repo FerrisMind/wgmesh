@@ -100,52 +100,11 @@ fn shader_directory_matches_guard_list() {
 #[test]
 fn all_wgsl_shaders_meet_constraints() {
     for &(file, source) in SHADERS {
-        assert!(!source.contains("u64"), "{file}: u64 is not allowed");
-        assert!(!source.contains("f64"), "{file}: f64 is not allowed");
+        let errors = shader_guard_errors(source);
         assert!(
-            !source.contains("atomic<f32>"),
-            "{file}: atomic<f32> is not allowed"
+            errors.is_empty(),
+            "{file}: shader guard violations: {errors:?}"
         );
-
-        let cleaned = strip_comments(source);
-        let workgroup_sizes = parse_workgroup_sizes(&cleaned);
-        assert!(
-            !workgroup_sizes.is_empty(),
-            "{file}: no @workgroup_size attribute found"
-        );
-        for size in workgroup_sizes {
-            assert_eq!(size, "64", "{file}: every @workgroup_size must be 64");
-        }
-
-        let bindings = parse_module_bindings(&cleaned);
-        let functions = parse_functions(&cleaned);
-        let entry_points = parse_entry_points(&cleaned, &functions);
-        assert!(
-            !entry_points.is_empty(),
-            "{file}: no compute entry point found"
-        );
-
-        for entry in entry_points {
-            let body = reachable_body(&entry, &functions);
-            let storage = count_referenced(&body, &bindings.storage);
-            let uniform = count_referenced(&body, &bindings.uniform);
-            assert!(
-                storage <= 8,
-                "{file}::{}: {storage} storage bindings exceed 8",
-                entry.name
-            );
-            assert!(
-                uniform <= 1,
-                "{file}::{}: {uniform} uniform bindings exceed 1",
-                entry.name
-            );
-            assert!(
-                storage + uniform <= 12,
-                "{file}::{}: {} total bindings exceed 12",
-                entry.name,
-                storage + uniform
-            );
-        }
     }
 }
 
@@ -243,160 +202,157 @@ fn root_reexports_resolve() {
     };
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Token {
+    Ident(String),
+    Number(String),
+    Punct(char),
+}
+
+#[derive(Debug, Clone)]
+struct Attribute {
+    name: String,
+    args: Option<Vec<Token>>,
+}
+
+struct FunctionDef {
+    name: String,
+    body: Vec<Token>,
+    attributes: Vec<Attribute>,
+}
+
 struct Bindings {
     storage: Vec<String>,
     uniform: Vec<String>,
 }
 
-struct FunctionDef {
-    name: String,
-    body: String,
-    start: usize,
+struct ParsedShader {
+    tokens: Vec<Token>,
+    bindings: Bindings,
+    functions: Vec<FunctionDef>,
 }
 
-struct EntryPoint {
-    name: String,
-    body: String,
-}
-
-/// Remove WGSL line and block comments while preserving the surrounding code.
-fn strip_comments(source: &str) -> String {
-    let bytes = source.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
+/// Tokenize WGSL after removing line and block comments. Comments terminate the preceding
+/// token and start a boundary before the next one, so `fn/*c*/helper` stays two identifiers.
+fn tokenize(source: &str) -> Vec<Token> {
+    let chars: Vec<char> = source.chars().collect();
+    let mut tokens = Vec::new();
     let mut i = 0;
-    let mut block_depth = 0usize;
-    while i < bytes.len() {
-        if block_depth > 0 {
-            if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
-                block_depth += 1;
-                i += 2;
-            } else if i + 1 < bytes.len() && bytes[i] == b'*' && bytes[i + 1] == b'/' {
-                block_depth -= 1;
-                i += 2;
-            } else {
-                if bytes[i] == b'\n' {
-                    out.push(b'\n');
-                }
-                i += 1;
-            }
-        } else if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'/' {
-            while i < bytes.len() && bytes[i] != b'\n' {
-                i += 1;
-            }
-        } else if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
-            block_depth = 1;
+    while i < chars.len() {
+        let ch = chars[i];
+        if ch == '/' && i + 1 < chars.len() && chars[i + 1] == '/' {
             i += 2;
-        } else {
-            out.push(bytes[i]);
-            i += 1;
+            while i < chars.len() && chars[i] != '\n' {
+                i += 1;
+            }
+            continue;
         }
-    }
-    String::from_utf8(out).expect("shader source must remain valid UTF-8")
-}
-
-fn is_ident_byte(byte: u8) -> bool {
-    byte.is_ascii_alphanumeric() || byte == b'_'
-}
-
-fn parse_module_bindings(source: &str) -> Bindings {
-    let mut bindings = Bindings {
-        storage: Vec::new(),
-        uniform: Vec::new(),
-    };
-    for (needle, storage) in [("var<storage", true), ("var<uniform", false)] {
-        for (idx, _) in source.match_indices(needle) {
-            let after_kind = &source[idx + needle.len()..];
-            let Some(close) = after_kind.find('>') else {
-                continue;
-            };
-            if let Some(name) = first_identifier(&after_kind[close + 1..]) {
-                if storage {
-                    bindings.storage.push(name);
+        if ch == '/' && i + 1 < chars.len() && chars[i + 1] == '*' {
+            let mut depth = 1usize;
+            i += 2;
+            while i < chars.len() && depth > 0 {
+                if chars[i] == '/' && i + 1 < chars.len() && chars[i + 1] == '*' {
+                    depth += 1;
+                    i += 2;
+                } else if chars[i] == '*' && i + 1 < chars.len() && chars[i + 1] == '/' {
+                    depth -= 1;
+                    i += 2;
                 } else {
-                    bindings.uniform.push(name);
+                    i += 1;
                 }
             }
+            continue;
         }
-    }
-    bindings
-}
-
-fn first_identifier(text: &str) -> Option<String> {
-    let bytes = text.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() && bytes[i].is_ascii_whitespace() {
-        i += 1;
-    }
-    let start = i;
-    while i < bytes.len() && is_ident_byte(bytes[i]) {
-        i += 1;
-    }
-    (i > start).then(|| text[start..i].to_owned())
-}
-
-fn parse_workgroup_sizes(source: &str) -> Vec<String> {
-    let mut sizes = Vec::new();
-    for (idx, _) in source.match_indices("@workgroup_size") {
-        let rest = source[idx + "@workgroup_size".len()..].trim_start();
-        let Some(inner) = rest.strip_prefix('(') else {
-            continue;
-        };
-        let Some(close) = inner.find(')') else {
-            continue;
-        };
-        sizes.push(inner[..close].trim().to_owned());
-    }
-    sizes
-}
-
-fn parse_functions(source: &str) -> Vec<FunctionDef> {
-    let bytes = source.as_bytes();
-    let mut functions = Vec::new();
-    let mut i = 0;
-    while i + 2 <= bytes.len() {
-        let is_fn = &bytes[i..i + 2] == b"fn"
-            && (i == 0 || !is_ident_byte(bytes[i - 1]))
-            && (i + 2 >= bytes.len() || !is_ident_byte(bytes[i + 2]));
-        if !is_fn {
+        if ch.is_whitespace() {
             i += 1;
             continue;
         }
-        let mut j = i + 2;
-        while j < bytes.len() && bytes[j].is_ascii_whitespace() {
-            j += 1;
-        }
-        let name_start = j;
-        while j < bytes.len() && is_ident_byte(bytes[j]) {
-            j += 1;
-        }
-        if j == name_start {
-            i += 2;
+        if ch.is_ascii_alphabetic() || ch == '_' {
+            let start = i;
+            i += 1;
+            while i < chars.len() && (chars[i].is_ascii_alphanumeric() || chars[i] == '_') {
+                i += 1;
+            }
+            tokens.push(Token::Ident(chars[start..i].iter().collect()));
             continue;
         }
-        let name = source[name_start..j].to_owned();
-        let Some(open_rel) = source[j..].find('{') else {
-            break;
-        };
-        let open = j + open_rel;
-        let Some(close) = find_matching_brace(source, open) else {
-            break;
-        };
-        functions.push(FunctionDef {
-            name,
-            body: source[open + 1..close].to_owned(),
-            start: i,
-        });
-        i = close + 1;
+        if ch.is_ascii_digit() {
+            let start = i;
+            i += 1;
+            while i < chars.len() && (chars[i].is_ascii_alphanumeric() || chars[i] == '_') {
+                i += 1;
+            }
+            tokens.push(Token::Number(chars[start..i].iter().collect()));
+            continue;
+        }
+        tokens.push(Token::Punct(ch));
+        i += 1;
     }
-    functions
+    tokens
 }
 
-fn find_matching_brace(source: &str, open: usize) -> Option<usize> {
+fn is_ident(token: &Token, name: &str) -> bool {
+    matches!(token, Token::Ident(ident) if ident == name)
+}
+
+fn parse_attribute(tokens: &[Token], at: usize) -> Option<(Attribute, usize)> {
+    let Token::Ident(name) = tokens.get(at + 1)? else {
+        return None;
+    };
+    let mut j = at + 2;
+    if matches!(tokens.get(j), Some(Token::Punct('('))) {
+        let mut depth = 1usize;
+        let start = j + 1;
+        j += 1;
+        while j < tokens.len() && depth > 0 {
+            match tokens[j] {
+                Token::Punct('(') => depth += 1,
+                Token::Punct(')') => {
+                    depth -= 1;
+                    if depth == 0 {
+                        break;
+                    }
+                }
+                _ => {}
+            }
+            j += 1;
+        }
+        if depth != 0 {
+            return None;
+        }
+        let args = tokens[start..j].to_vec();
+        Some((
+            Attribute {
+                name: name.clone(),
+                args: Some(args),
+            },
+            j + 1,
+        ))
+    } else {
+        Some((
+            Attribute {
+                name: name.clone(),
+                args: None,
+            },
+            j,
+        ))
+    }
+}
+
+fn find_token(tokens: &[Token], start: usize, needle: &Token) -> Option<usize> {
+    tokens
+        .iter()
+        .enumerate()
+        .skip(start)
+        .find_map(|(idx, token)| (token == needle).then_some(idx))
+}
+
+fn find_matching_brace(tokens: &[Token], open: usize) -> Option<usize> {
     let mut depth = 0usize;
-    for (offset, ch) in source[open..].char_indices() {
-        match ch {
-            '{' => depth += 1,
-            '}' => {
+    for (offset, token) in tokens[open..].iter().enumerate() {
+        match token {
+            Token::Punct('{') => depth += 1,
+            Token::Punct('}') => {
                 depth = depth.checked_sub(1)?;
                 if depth == 0 {
                     return Some(open + offset);
@@ -408,66 +364,362 @@ fn find_matching_brace(source: &str, open: usize) -> Option<usize> {
     None
 }
 
-fn parse_entry_points(source: &str, functions: &[FunctionDef]) -> Vec<EntryPoint> {
-    let mut entry_points = Vec::new();
-    for (compute_idx, _) in source.match_indices("@compute") {
-        if let Some(function) = functions.iter().find(|f| f.start > compute_idx) {
-            entry_points.push(EntryPoint {
-                name: function.name.clone(),
-                body: function.body.clone(),
-            });
-        }
+fn parse_var_binding(tokens: &[Token], at: usize) -> Option<(String, String, usize)> {
+    let mut j = at + 1;
+    if !matches!(tokens.get(j), Some(Token::Punct('<'))) {
+        return None;
     }
-    entry_points
+    j += 1;
+    let Token::Ident(space) = tokens.get(j)? else {
+        return None;
+    };
+    j += 1;
+    let mut close = j;
+    while close < tokens.len() && tokens[close] != Token::Punct('>') {
+        close += 1;
+    }
+    if close >= tokens.len() {
+        return None;
+    }
+    let Token::Ident(name) = tokens.get(close + 1)? else {
+        return None;
+    };
+    Some((space.clone(), name.clone(), close + 2))
 }
 
-fn identifiers(text: &str) -> BTreeSet<String> {
-    let bytes = text.as_bytes();
-    let mut tokens = BTreeSet::new();
+fn parse_shader(source: &str) -> ParsedShader {
+    let tokens = tokenize(source);
+    let mut bindings = Bindings {
+        storage: Vec::new(),
+        uniform: Vec::new(),
+    };
+    let mut functions = Vec::new();
+    let mut pending_attrs = Vec::new();
     let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i].is_ascii_alphabetic() || bytes[i] == b'_' {
-            let start = i;
+    while i < tokens.len() {
+        if tokens[i] == Token::Punct('@') {
+            if let Some((attr, next)) = parse_attribute(&tokens, i) {
+                pending_attrs.push(attr);
+                i = next;
+                continue;
+            }
             i += 1;
-            while i < bytes.len() && is_ident_byte(bytes[i]) {
+            continue;
+        }
+        match &tokens[i] {
+            Token::Ident(keyword) if keyword == "fn" => {
+                let name_idx = i + 1;
+                if let Some(Token::Ident(name)) = tokens.get(name_idx)
+                    && let Some(open) = find_token(&tokens, name_idx + 1, &Token::Punct('{'))
+                    && let Some(close) = find_matching_brace(&tokens, open)
+                {
+                    functions.push(FunctionDef {
+                        name: name.clone(),
+                        body: tokens[open + 1..close].to_vec(),
+                        attributes: std::mem::take(&mut pending_attrs),
+                    });
+                    i = close + 1;
+                } else {
+                    pending_attrs.clear();
+                    i += 1;
+                }
+            }
+            Token::Ident(keyword) if keyword == "var" => {
+                pending_attrs.clear();
+                if let Some((space, name, next)) = parse_var_binding(&tokens, i) {
+                    if space == "storage" {
+                        bindings.storage.push(name);
+                    } else if space == "uniform" {
+                        bindings.uniform.push(name);
+                    }
+                    i = next;
+                } else {
+                    i += 1;
+                }
+            }
+            Token::Punct('{') => {
+                pending_attrs.clear();
+                if let Some(close) = find_matching_brace(&tokens, i) {
+                    i = close + 1;
+                } else {
+                    break;
+                }
+            }
+            _ => {
+                pending_attrs.clear();
                 i += 1;
             }
-            tokens.insert(text[start..i].to_owned());
-        } else {
-            i += 1;
         }
     }
-    tokens
+    ParsedShader {
+        tokens,
+        bindings,
+        functions,
+    }
 }
 
-/// Collect the entry point body plus bodies of all helper functions it calls.
-fn reachable_body(entry: &EntryPoint, functions: &[FunctionDef]) -> String {
+fn identifiers(tokens: &[Token]) -> BTreeSet<String> {
+    tokens
+        .iter()
+        .filter_map(|token| match token {
+            Token::Ident(name) => Some(name.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Collect identifiers in the entry point body plus all transitively called helpers.
+fn reachable_identifiers(entry: &FunctionDef, functions: &[FunctionDef]) -> BTreeSet<String> {
     let mut seen = BTreeSet::new();
     seen.insert(entry.name.clone());
-    let mut bodies = vec![entry.body.clone()];
+    let mut used = identifiers(&entry.body);
     loop {
-        let joined = bodies.join("\n");
-        let tokens = identifiers(&joined);
         let mut added = false;
         for function in functions {
-            if !seen.contains(&function.name) && tokens.contains(&function.name) {
+            if !seen.contains(&function.name) && used.contains(&function.name) {
                 seen.insert(function.name.clone());
-                bodies.push(function.body.clone());
+                used.extend(identifiers(&function.body));
                 added = true;
             }
         }
         if !added {
-            return joined;
+            return used;
         }
     }
 }
 
-fn count_referenced(body: &str, variable_names: &[String]) -> usize {
-    let tokens = identifiers(body);
+fn count_referenced(used: &BTreeSet<String>, variable_names: &[String]) -> usize {
     variable_names
         .iter()
+        .filter(|name| used.contains(name.as_str()))
         .collect::<BTreeSet<_>>()
-        .into_iter()
-        .filter(|name| tokens.contains(*name))
-        .count()
+        .len()
+}
+
+fn is_workgroup_size_64(attr: &Attribute) -> bool {
+    matches!(attr.args.as_deref(), Some([Token::Number(value)]) if value == "64")
+}
+
+/// Check every shader guard constraint and return all violations as readable messages.
+fn shader_guard_errors(source: &str) -> Vec<String> {
+    let parsed = parse_shader(source);
+    let mut errors = Vec::new();
+
+    for token in &parsed.tokens {
+        if let Token::Ident(name) = token
+            && (name == "u64" || name == "f64")
+        {
+            errors.push(format!("{name} is not allowed"));
+        }
+    }
+    for window in parsed.tokens.windows(4) {
+        if is_ident(&window[0], "atomic")
+            && window[1] == Token::Punct('<')
+            && is_ident(&window[2], "f32")
+            && window[3] == Token::Punct('>')
+        {
+            errors.push("atomic<f32> is not allowed".to_owned());
+        }
+    }
+
+    for function in &parsed.functions {
+        for attr in function
+            .attributes
+            .iter()
+            .filter(|attr| attr.name == "workgroup_size")
+        {
+            if !is_workgroup_size_64(attr) {
+                errors.push(format!(
+                    "function {}: @workgroup_size must be exactly 64",
+                    function.name
+                ));
+            }
+        }
+    }
+
+    let entries: Vec<&FunctionDef> = parsed
+        .functions
+        .iter()
+        .filter(|function| {
+            function
+                .attributes
+                .iter()
+                .any(|attr| attr.name == "compute")
+        })
+        .collect();
+    if entries.is_empty() {
+        errors.push("no compute entry point found".to_owned());
+    }
+
+    for entry in entries {
+        let has_workgroup_size = entry
+            .attributes
+            .iter()
+            .any(|attr| attr.name == "workgroup_size");
+        if !has_workgroup_size {
+            errors.push(format!(
+                "entry point {}: missing @workgroup_size",
+                entry.name
+            ));
+        }
+        let used = reachable_identifiers(entry, &parsed.functions);
+        let storage = count_referenced(&used, &parsed.bindings.storage);
+        let uniform = count_referenced(&used, &parsed.bindings.uniform);
+        if storage > 8 {
+            errors.push(format!(
+                "entry point {}: {storage} storage bindings exceed 8",
+                entry.name
+            ));
+        }
+        if uniform > 1 {
+            errors.push(format!(
+                "entry point {}: {uniform} uniform bindings exceed 1",
+                entry.name
+            ));
+        }
+        if storage + uniform > 12 {
+            errors.push(format!(
+                "entry point {}: {} total bindings exceed 12",
+                entry.name,
+                storage + uniform
+            ));
+        }
+    }
+
+    errors
+}
+
+#[test]
+fn shader_guard_handles_comment_separated_tokens() {
+    let mut source = String::new();
+    for i in 0..9u32 {
+        source.push_str(&format!(
+            "@group(0) @binding({i}) var/*c*/</*c*/storage, read> d{i}: array<u32>;\n"
+        ));
+    }
+    source.push_str("fn/*c*/helper() -> u32 {\n");
+    for i in 0..9u32 {
+        source.push_str(&format!("    let v{i} = d{i}[0];\n"));
+    }
+    source.push_str("    return d0[0];\n}\n");
+    source.push_str(
+        "@compute/*c*/@workgroup_size/*c*/( 64 ) fn/*c*/main() {\n    let x = helper();\n}\n",
+    );
+
+    let parsed = parse_shader(&source);
+    let names: Vec<&str> = parsed.functions.iter().map(|f| f.name.as_str()).collect();
+    assert_eq!(names, ["helper", "main"]);
+    assert_eq!(parsed.bindings.storage.len(), 9);
+    assert!(
+        parsed.functions[1]
+            .attributes
+            .iter()
+            .any(|attr| attr.name == "compute")
+    );
+    assert!(reachable_identifiers(&parsed.functions[1], &parsed.functions).contains("d8"));
+
+    let errors = shader_guard_errors(&source);
+    assert!(
+        errors.iter().any(|err| err.contains("9 storage bindings")),
+        "comment-separated helper must still count bindings: {errors:?}"
+    );
+}
+
+#[test]
+fn shader_guard_handles_spaced_bindings_and_attributes() {
+    let source = concat!(
+        "@group(0) @binding(0) var < storage > data: array<u32>;\n",
+        "@group(0) @binding(1) var < uniform > params: Params;\n",
+        "@ compute @ workgroup_size ( 64 )\n",
+        "fn main() {\n    let x = data[0];\n    let p = params;\n}\n",
+    );
+
+    let parsed = parse_shader(source);
+    assert_eq!(parsed.bindings.storage, ["data"]);
+    assert_eq!(parsed.bindings.uniform, ["params"]);
+    assert_eq!(parsed.functions.len(), 1);
+    assert!(
+        parsed.functions[0]
+            .attributes
+            .iter()
+            .any(|attr| attr.name == "compute")
+    );
+    assert!(
+        parsed.functions[0]
+            .attributes
+            .iter()
+            .any(|attr| attr.name == "workgroup_size" && is_workgroup_size_64(attr))
+    );
+    assert!(shader_guard_errors(source).is_empty());
+}
+
+#[test]
+fn shader_guard_detects_spaced_and_commented_atomic_f32() {
+    for atomic_type in ["atomic < f32 >", "atomic</*c*/f32>"] {
+        let source = format!(
+            "@group(0) @binding(0) var<storage, read_write> data: array<{atomic_type}>;\n\
+             @compute @workgroup_size(64)\n\
+             fn main() {{\n    let x = data[0];\n}}\n"
+        );
+        let errors = shader_guard_errors(&source);
+        assert!(
+            errors.iter().any(|err| err.contains("atomic<f32>")),
+            "{atomic_type} must be rejected: {errors:?}"
+        );
+    }
+}
+
+#[test]
+fn shader_guard_ignores_forbidden_text_in_comments() {
+    let source = concat!(
+        "// no u64, f64 or atomic<f32> in this shader\n",
+        "/* nested /* comment */ u64 f64 atomic < f32 > */\n",
+        "@group(0) @binding(0) var<storage, read> data: array<u32>;\n",
+        "fn helper_u64_name() -> u32 {\n    return data[0];\n}\n",
+        "@compute @workgroup_size(64)\n",
+        "fn main() {\n    let x = helper_u64_name();\n}\n",
+    );
+    let errors = shader_guard_errors(source);
+    assert!(
+        errors.is_empty(),
+        "comment text and identifiers must not trigger forbidden checks: {errors:?}"
+    );
+}
+
+#[test]
+fn shader_guard_rejects_missing_or_wrong_workgroup_size() {
+    let missing = "@compute fn main() {\n}\n";
+    let errors = shader_guard_errors(missing);
+    assert!(
+        errors
+            .iter()
+            .any(|err| err.contains("missing @workgroup_size")),
+        "undecorated entry point must be rejected: {errors:?}"
+    );
+
+    let wrong = "@compute @workgroup_size(32) fn main() {\n}\n";
+    let errors = shader_guard_errors(wrong);
+    assert!(
+        errors.iter().any(|err| err.contains("must be exactly 64")),
+        "wrong workgroup size must be rejected: {errors:?}"
+    );
+
+    let multi_dim = "@compute @workgroup_size(64, 1, 1) fn main() {\n}\n";
+    let errors = shader_guard_errors(multi_dim);
+    assert!(
+        errors.iter().any(|err| err.contains("must be exactly 64")),
+        "multi-dimensional workgroup size must be rejected: {errors:?}"
+    );
+
+    let partial = concat!(
+        "@compute @workgroup_size(64) fn decorated() {\n}\n",
+        "@compute fn undecorated() {\n}\n",
+    );
+    let errors = shader_guard_errors(partial);
+    assert!(
+        errors
+            .iter()
+            .any(|err| err.contains("undecorated") && err.contains("missing @workgroup_size")),
+        "every entry point must carry the attribute: {errors:?}"
+    );
 }
