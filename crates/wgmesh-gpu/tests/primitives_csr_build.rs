@@ -128,9 +128,46 @@ fn csr_build_oversized_empty_rows_returns_limit_exceeded() {
         return;
     };
     let (mut pool, mut cache) = setup(&ctx);
-    let err = csr_build_u32(&ctx, &mut pool, &mut cache, u32::MAX - 1, &[], &[])
-        .expect_err("huge row count must be rejected before host allocation");
+    let limits = ctx.limits().expect("GPU limits");
+    let max_bytes = limits
+        .max_buffer_size
+        .min(limits.max_storage_buffer_binding_size);
+    let n_rows = u32::try_from(max_bytes / 4).expect("row limit must fit in u32");
+    assert!(
+        u64::from(n_rows + 1) * 4 > max_bytes,
+        "derived row count must exceed the offsets buffer size limit"
+    );
+    let err = csr_build_u32(&ctx, &mut pool, &mut cache, n_rows, &[], &[])
+        .expect_err("offsets buffer above device limits must be rejected");
     assert!(matches!(err, WgMeshError::LimitExceeded(_)), "got {err:?}");
+    assert!(
+        err.to_string().contains("offsets buffer size"),
+        "error must come from the offsets size check: {err}"
+    );
+}
+
+#[test]
+fn csr_build_large_empty_rows_within_limits_succeeds() {
+    let Some(ctx) = gpu_context() else {
+        return;
+    };
+    let (mut pool, mut cache) = setup(&ctx);
+    let limits = ctx.limits().expect("GPU limits");
+    let max_bytes = limits
+        .max_buffer_size
+        .min(limits.max_storage_buffer_binding_size);
+    let max_blocks = limits.max_compute_workgroups_per_dimension;
+    let n_rows = max_blocks
+        .saturating_add(1)
+        .saturating_mul(wgmesh_gpu::primitives::WORKGROUP_SIZE);
+    assert!(
+        u64::from(n_rows) * 4 <= max_bytes,
+        "test row count must stay within offsets buffer limits"
+    );
+    let result = build(&ctx, &mut pool, &mut cache, n_rows, &[], &[]);
+    assert_eq!(result.offsets().len(), n_rows as usize + 1);
+    assert!(result.offsets().iter().all(|&offset| offset == 0));
+    assert!(result.data().is_empty());
 }
 
 #[test]

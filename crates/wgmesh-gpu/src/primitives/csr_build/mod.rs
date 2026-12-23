@@ -145,7 +145,6 @@ pub fn csr_build_u32(
             data: Vec::new(),
         });
     }
-    validate_blocks(ctx, n_rows, "scan")?;
     validate_offsets_size(ctx, n_rows)?;
     if m == 0 {
         return Ok(CsrResult {
@@ -153,6 +152,7 @@ pub fn csr_build_u32(
             data: Vec::new(),
         });
     }
+    validate_blocks(ctx, n_rows, "scan")?;
     validate_blocks(ctx, m, "count/gather")?;
 
     let count_params = CsrCountParams {
