@@ -1292,6 +1292,10 @@ pub fn remove_degenerate_faces_default(vertices: &[f32], faces: &[u32]) -> MeshE
 ///   remaining valid faces are returned unchanged (original vertices, face
 ///   order and identity `vertex_remap`), matching the reference's early return after
 ///   invalid-face filtering.
+/// - For a positive target the result is non-empty (`1 <= faces <= target`)
+///   whenever a partial final pass can reach that bound instead of deleting
+///   every remaining face. This is a WgMesh contract extension over the reference's
+///   uncapped collapse pass, which can empty an aggressively reduced mesh.
 /// - The simplifier never grows the mesh and is deterministic.
 pub fn simplify_mesh(vertices: &[f32], faces: &[u32], target_faces: usize) -> MeshEditResult {
     super::qem::simplify_cumesh(vertices, faces, target_faces)

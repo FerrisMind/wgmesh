@@ -25,6 +25,14 @@
 //!   removes fewer than 1% of the faces the threshold is multiplied by 10. A
 //!   pass removes every eligible edge whose cost is at most the threshold,
 //!   then compacts vertices and faces in ascending old-index order.
+//! * WgMesh contract extension (stricter than the reference uncapped pass): when
+//!   applying every selected collapse in a pass would delete all remaining
+//!   faces (possible once duplicated faces make a selected edge incident to
+//!   more than two faces), the implementation applies only the deterministic
+//!   prefix of
+//!   selected collapses that lands in `1..=target` when such a prefix exists.
+//!   If no prefix satisfies that bound, the pass is unchanged from the
+//!   reference behavior.
 //!
 //! Unlike the GPU implementation the pass is expressed over dense CPU
 //! adjacency arrays with `rayon` data parallelism. The result is
@@ -131,6 +139,26 @@ fn dot(a: [f32; 3], b: [f32; 3]) -> f32 {
 #[inline]
 fn norm2(a: [f32; 3]) -> f32 {
     dot(a, a)
+}
+
+/// Collapse placement: midpoint, except that when exactly one endpoint is a
+/// boundary vertex the boundary endpoint position is kept. Returns the weight
+/// of the lower-index endpoint (`w0`) and the placement position.
+#[inline]
+fn collapse_placement(p0: [f32; 3], p1: [f32; 3], b0: bool, b1: bool) -> (f32, [f32; 3]) {
+    let w0 = if b0 && !b1 {
+        1.0f32
+    } else if !b0 && b1 {
+        0.0f32
+    } else {
+        0.5f32
+    };
+    let v_new = [
+        p0[0] * w0 + p1[0] * (1.0 - w0),
+        p0[1] * w0 + p1[1] * (1.0 - w0),
+        p0[2] * w0 + p1[2] * (1.0 - w0),
+    ];
+    (w0, v_new)
 }
 
 /// True when face vertex `a` is within a triangle whose vertices are valid.
@@ -291,13 +319,14 @@ pub(super) fn simplify_cumesh_with(
     let mut zero_collapse_streak = 0usize;
     while face_vec.len() > target_faces && passes < MAX_PASSES {
         let before = face_vec.len();
-        let output = simplify_pass(
+        let output = simplify_pass_with_target(
             &positions,
             &origins,
             &face_vec,
             threshold,
             params.lambda_edge_length,
             params.lambda_skinny,
+            Some(target_faces),
         );
         passes += 1;
         let after = output.faces.len();
@@ -360,6 +389,7 @@ pub(super) fn simplify_cumesh_with(
     }
 }
 
+#[cfg(test)]
 fn simplify_pass(
     positions: &[[f32; 3]],
     origins: &[u32],
@@ -367,6 +397,26 @@ fn simplify_pass(
     threshold: f32,
     lambda_edge_length: f32,
     lambda_skinny: f32,
+) -> PassOutput {
+    simplify_pass_with_target(
+        positions,
+        origins,
+        faces,
+        threshold,
+        lambda_edge_length,
+        lambda_skinny,
+        None,
+    )
+}
+
+fn simplify_pass_with_target(
+    positions: &[[f32; 3]],
+    origins: &[u32],
+    faces: &[[u32; 3]],
+    threshold: f32,
+    lambda_edge_length: f32,
+    lambda_skinny: f32,
+    target_faces: Option<usize>,
 ) -> PassOutput {
     let vertex_count = positions.len();
     let face_count = faces.len();
@@ -479,18 +529,7 @@ fn simplify_pass(
             let p1 = positions[e1i];
             let b0 = boundary[e0i];
             let b1 = boundary[e1i];
-            let w0 = if b0 && !b1 {
-                1.0f32
-            } else if !b0 && b1 {
-                0.0f32
-            } else {
-                0.5f32
-            };
-            let v_new = [
-                p0[0] * w0 + p1[0] * (1.0 - w0),
-                p0[1] * w0 + p1[1] * (1.0 - w0),
-                p0[2] * w0 + p1[2] * (1.0 - w0),
-            ];
+            let (_, v_new) = collapse_placement(p0, p1, b0, b1);
             let q = qems[e0i].add(&qems[e1i]);
             let mut cost = q.evaluate(v_new);
             let edge_length2 = norm2(sub(p1, p0));
@@ -602,6 +641,85 @@ fn simplify_pass(
             }
         });
 
+    // ---- decide which selected collapses to apply -------------------------
+    // A pass normally applies every selected collapse. On degenerate
+    // intermediate meshes (duplicated faces left by an earlier collapse that
+    // did not satisfy the link condition) one selected edge can be shared by
+    // more than two faces, so applying the whole selection can delete every
+    // remaining face. WgMesh's positive-target contract (stricter than
+    // the reference's uncapped pass) requires a non-empty result: when the full
+    // selection would empty the mesh, apply only the deterministic prefix of
+    // selected collapses that lands in `1..=target`. If no subset can satisfy
+    // that bound, keep the full selection unchanged.
+    let mut apply_selected = selected.clone();
+    if let Some(target) = target_faces {
+        let mut shared_counts = vec![0usize; edges.len()];
+        let mut total_deleted = 0usize;
+        let mut dry_used = vec![false; vertex_count];
+        for (edge_index, &key) in edges.iter().enumerate() {
+            if !selected[edge_index] {
+                continue;
+            }
+            let e0 = (key >> 32) as u32;
+            let e1 = (key & 0xffff_ffff) as u32;
+            let (e0i, e1i) = (e0 as usize, e1 as usize);
+            if e0 == e1 || dry_used[e0i] || dry_used[e1i] {
+                continue;
+            }
+            let (_, v_new) =
+                collapse_placement(positions[e0i], positions[e1i], boundary[e0i], boundary[e1i]);
+            if !v_new.iter().all(|value| value.is_finite()) {
+                continue;
+            }
+            dry_used[e0i] = true;
+            dry_used[e1i] = true;
+            let shared = vert2face[offsets[e0i] as usize..offsets[e0i + 1] as usize]
+                .iter()
+                .filter(|&&face_id| face_contains(faces[face_id as usize], e1))
+                .count();
+            shared_counts[edge_index] = shared;
+            total_deleted += shared;
+        }
+        if total_deleted >= faces.len() {
+            let mut remaining = faces.len();
+            let mut keep = vec![false; edges.len()];
+            let mut subset_used = vec![false; vertex_count];
+            for (edge_index, &key) in edges.iter().enumerate() {
+                if !selected[edge_index] {
+                    continue;
+                }
+                let e0 = (key >> 32) as u32;
+                let e1 = (key & 0xffff_ffff) as u32;
+                let (e0i, e1i) = (e0 as usize, e1 as usize);
+                if e0 == e1 || subset_used[e0i] || subset_used[e1i] {
+                    continue;
+                }
+                let (_, v_new) = collapse_placement(
+                    positions[e0i],
+                    positions[e1i],
+                    boundary[e0i],
+                    boundary[e1i],
+                );
+                if !v_new.iter().all(|value| value.is_finite()) {
+                    continue;
+                }
+                if remaining <= target {
+                    break;
+                }
+                let shared = shared_counts[edge_index];
+                if shared < remaining {
+                    keep[edge_index] = true;
+                    remaining -= shared;
+                    subset_used[e0i] = true;
+                    subset_used[e1i] = true;
+                }
+            }
+            if (1..=target).contains(&remaining) {
+                apply_selected = keep;
+            }
+        }
+    }
+
     // ---- apply the (vertex-disjoint) collapses ----------------------------
     let mut used = vec![false; vertex_count];
     let mut redirect = vec![u32::MAX; vertex_count];
@@ -612,7 +730,7 @@ fn simplify_pass(
     // Track whether a collapse stole the boundary endpoint's position so the
     // remap keeps pointing at the origin whose position was retained.
     for (edge_index, &key) in edges.iter().enumerate() {
-        if !selected[edge_index] {
+        if !apply_selected[edge_index] {
             continue;
         }
         let e0 = (key >> 32) as u32;
@@ -625,18 +743,7 @@ fn simplify_pass(
         let p1 = positions[e1i];
         let b0 = boundary[e0i];
         let b1 = boundary[e1i];
-        let w0 = if b0 && !b1 {
-            1.0f32
-        } else if !b0 && b1 {
-            0.0f32
-        } else {
-            0.5f32
-        };
-        let v_new = [
-            p0[0] * w0 + p1[0] * (1.0 - w0),
-            p0[1] * w0 + p1[1] * (1.0 - w0),
-            p0[2] * w0 + p1[2] * (1.0 - w0),
-        ];
+        let (w0, v_new) = collapse_placement(p0, p1, b0, b1);
         if !v_new.iter().all(|value| value.is_finite()) {
             continue;
         }
