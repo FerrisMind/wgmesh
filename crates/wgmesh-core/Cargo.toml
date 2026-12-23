@@ -10,8 +10,12 @@ description = "Core types, errors and contracts for WgMesh"
 workspace = true
 
 [dependencies]
+bytemuck.workspace = true
 thiserror.workspace = true
 serde = { workspace = true, optional = true }
+
+[dev-dependencies]
+serde_json.workspace = true
 
 [features]
 default = []
