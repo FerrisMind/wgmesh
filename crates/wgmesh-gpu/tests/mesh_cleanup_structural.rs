@@ -1027,6 +1027,156 @@ fn unify_face_orientations_drops_repeated_faces_and_handles_nonmanifold_edges() 
 }
 
 #[test]
+fn unify_face_orientations_nonorientable_mobius_uses_cumesh_tie_break() {
+    let Some(ctx) = gpu_context() else {
+        return;
+    };
+    // A closed 6-face Möbius strip is a non-orientable manifold with boundary:
+    // conflicting parity constraints make a global orientation impossible.
+    // The reference behavior is authoritative, so the GPU keeps its deterministic
+    // hook/compress atomicMin tie-break (minimum root, then minimum parity).
+    // The CPU reference BFS below uses edge-order first-wins and flips faces
+    // 3, 4 and 5, whereas the reference flips only face 5; orientable inputs still
+    // match the CPU reference exactly.
+    let data = mesh(
+        vec![
+            [0.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [0.5, 0.8, 0.0],
+            [1.5, 0.8, 0.0],
+            [1.0, 1.6, 0.0],
+            [2.0, 1.6, 0.0],
+        ],
+        vec![
+            [0, 2, 1],
+            [1, 2, 3],
+            [2, 4, 3],
+            [3, 4, 5],
+            [4, 1, 5],
+            [5, 1, 0],
+        ],
+    );
+    let mut executor = GpuExecutor::new(&ctx).expect("executor");
+    let gpu_mesh = executor.upload(&data).expect("upload");
+    let first = executor
+        .unify_face_orientations(&gpu_mesh)
+        .expect("first unify");
+    let first_passes = first.passes();
+    let first_data = to_mesh_data(&ctx, &first);
+    let second = executor
+        .unify_face_orientations(&gpu_mesh)
+        .expect("second unify");
+    assert_eq!(first_passes, second.passes());
+    let second_data = to_mesh_data(&ctx, &second);
+
+    let expected = [
+        [0, 2, 1],
+        [1, 2, 3],
+        [2, 4, 3],
+        [3, 4, 5],
+        [4, 1, 5],
+        [5, 0, 1],
+    ];
+    assert_eq!(first_data.num_faces(), 6);
+    assert_eq!(first_data.positions(), data.positions());
+    assert_eq!(
+        first_data.faces(),
+        expected,
+        "CuMesh anchor/tie-break flips only the last face"
+    );
+    assert_eq!(second_data.faces(), expected);
+    assert_eq!(second_data.positions(), data.positions());
+    let cpu = reference_unify(data.as_flat_vertices(), data.as_flat_faces());
+    let cpu_faces: Vec<[u32; 3]> = cpu.as_chunks::<3>().0.to_vec();
+    assert_ne!(
+        cpu_faces, expected,
+        "CPU BFS first-wins diverges on non-orientable input"
+    );
+}
+
+#[test]
+fn cleanup_operations_release_and_reuse_pooled_buffers() {
+    let Some(ctx) = gpu_context() else {
+        return;
+    };
+    let mut executor = GpuExecutor::new(&ctx).expect("executor");
+    let data = without_faces(&cube(), &[2, 3]);
+    let gpu_mesh = executor.upload(&data).expect("upload");
+
+    for invalid in [-1.0_f32, f32::NAN, f32::INFINITY] {
+        let options = FillHolesOptions::default().with_max_hole_perimeter(invalid);
+        let err = executor
+            .fill_holes(&gpu_mesh, &options)
+            .expect_err("invalid perimeter must be rejected");
+        assert!(matches!(err, WgMeshError::InvalidInput(_)), "{err}");
+    }
+    assert_eq!(
+        executor.buffer_pool().free_buffer_count(),
+        0,
+        "option validation happens before any pooling"
+    );
+
+    let options = FillHolesOptions::default().with_max_hole_perimeter(4.001);
+    let first = executor
+        .fill_holes(&gpu_mesh, &options)
+        .expect("fill after rejected options");
+    let first_passes = first.passes();
+    let first_data = to_mesh_data(&ctx, &first);
+    let free_after_first = executor.buffer_pool().free_buffer_count();
+    assert!(free_after_first > 0, "successful fill returns pool buffers");
+
+    let second = executor
+        .fill_holes(&gpu_mesh, &options)
+        .expect("second fill");
+    assert_eq!(first_passes, second.passes());
+    let second_data = to_mesh_data(&ctx, &second);
+    assert_eq!(first_data.as_flat_faces(), second_data.as_flat_faces());
+    assert_eq!(first_data.positions(), second_data.positions());
+    assert_eq!(
+        executor.buffer_pool().free_buffer_count(),
+        free_after_first,
+        "repeated fill reuses the same pooled buffer set"
+    );
+
+    let repair_first = executor
+        .repair_non_manifold_edges(&gpu_mesh)
+        .expect("first repair");
+    let repair_passes = repair_first.passes();
+    let repair_data = to_mesh_data(&ctx, &repair_first);
+    let free_after_repair = executor.buffer_pool().free_buffer_count();
+    let repair_second = executor
+        .repair_non_manifold_edges(&gpu_mesh)
+        .expect("second repair");
+    assert_eq!(repair_passes, repair_second.passes());
+    assert_eq!(repair_data, to_mesh_data(&ctx, &repair_second));
+    assert_eq!(
+        executor.buffer_pool().free_buffer_count(),
+        free_after_repair
+    );
+
+    let unify_first = executor
+        .unify_face_orientations(&gpu_mesh)
+        .expect("first unify");
+    let unify_passes = unify_first.passes();
+    let unify_data = to_mesh_data(&ctx, &unify_first);
+    let free_after_unify = executor.buffer_pool().free_buffer_count();
+    let unify_second = executor
+        .unify_face_orientations(&gpu_mesh)
+        .expect("second unify");
+    assert_eq!(unify_passes, unify_second.passes());
+    assert_eq!(unify_data, to_mesh_data(&ctx, &unify_second));
+    assert_eq!(executor.buffer_pool().free_buffer_count(), free_after_unify);
+
+    executor.buffer_pool_mut().clear();
+    assert_eq!(executor.buffer_pool().free_buffer_count(), 0);
+    let after_clear = executor
+        .fill_holes(&gpu_mesh, &options)
+        .expect("fill after pool clear");
+    assert_eq!(first_passes, after_clear.passes());
+    assert!(executor.buffer_pool().free_buffer_count() > 0);
+}
+
+#[test]
 fn unify_and_repair_empty_face_meshes_drop_malformed_faces() {
     let Some(ctx) = gpu_context() else {
         return;

@@ -18,7 +18,9 @@
 //! - [`GpuExecutor::unify_face_orientations`] derives the manifold-edge
 //!   direction constraints and resolves per-face flip parity with bounded
 //!   synchronous hook + compress rounds anchored at each component's minimum
-//!   face id.
+//!   face id. Orientable components match CPU parity; non-orientable
+//!   components follow the reference deterministic hook/compress tie-break,
+//!   which may diverge from CPU BFS first-wins.
 //!
 //! Host interaction is limited to scalar control reads (valid face count,
 //! connectivity counts, loop selection totals) and output sizing. No
@@ -96,30 +98,63 @@ fn validate_workgroups(ctx: &GpuContext, workgroups: u32, what: &str) -> Result<
     Ok(())
 }
 
-struct Temps {
+/// RAII tracker for pooled buffers acquired during one cleanup operation.
+///
+/// Every tracked buffer is returned to the pool when this guard drops, so
+/// error returns and readback failures release their scratch and intermediate
+/// resources instead of dropping them. Output buffers must be untracked before
+/// they are moved into the result mesh.
+struct Temps<'a> {
+    pool: &'a mut BufferPool,
     items: Vec<(BufferKind, wgpu::Buffer)>,
 }
 
-impl Temps {
-    fn new() -> Self {
-        Self { items: Vec::new() }
+impl<'a> Temps<'a> {
+    fn new(pool: &'a mut BufferPool) -> Self {
+        Self {
+            pool,
+            items: Vec::new(),
+        }
     }
 
-    fn storage(&mut self, pool: &mut BufferPool, bytes: u64) -> Result<wgpu::Buffer> {
-        let buffer = pool.acquire(BufferKind::Storage, bytes)?;
-        self.items.push((BufferKind::Storage, buffer.clone()));
+    fn pool(&mut self) -> &mut BufferPool {
+        self.pool
+    }
+
+    fn track(&mut self, kind: BufferKind, buffer: &wgpu::Buffer) {
+        self.items.push((kind, buffer.clone()));
+    }
+
+    fn untrack(&mut self, buffer: &wgpu::Buffer) {
+        if let Some(index) = self.items.iter().position(|(_, tracked)| tracked == buffer) {
+            self.items.swap_remove(index);
+        }
+    }
+
+    fn storage(&mut self, bytes: u64) -> Result<wgpu::Buffer> {
+        let buffer = self.pool.acquire(BufferKind::Storage, bytes)?;
+        self.track(BufferKind::Storage, &buffer);
         Ok(buffer)
     }
 
-    fn uniform<T: Pod>(&mut self, pool: &mut BufferPool, value: &T) -> Result<wgpu::Buffer> {
-        let buffer = pool.upload_uniform(value)?;
-        self.items.push((BufferKind::Uniform, buffer.clone()));
+    fn uniform<T: Pod>(&mut self, value: &T) -> Result<wgpu::Buffer> {
+        let buffer = self.pool.upload_uniform(value)?;
+        self.track(BufferKind::Uniform, &buffer);
         Ok(buffer)
     }
 
-    fn release(self, pool: &mut BufferPool) {
-        for (kind, buffer) in self.items {
-            pool.release(kind, buffer);
+    fn scratch(&mut self, n: u32) -> Result<ScanScratch> {
+        let scratch = ScanScratch::new(self.pool, n)?;
+        self.track(BufferKind::Storage, &scratch.block_sums);
+        self.track(BufferKind::Storage, &scratch.block_offsets);
+        Ok(scratch)
+    }
+}
+
+impl Drop for Temps<'_> {
+    fn drop(&mut self) {
+        for (kind, buffer) in self.items.drain(..) {
+            self.pool.release(kind, buffer);
         }
     }
 }
@@ -216,20 +251,20 @@ fn compact_valid_faces(
     let blocks = validate_blocks(ctx, face_count, what)?;
     let device = ctx.device()?;
     let queue = ctx.queue()?;
-    let kept = pool.acquire(BufferKind::Storage, u64::from(face_count) * 16)?;
+    let mut temps = Temps::new(pool);
+    let kept = temps.storage(u64::from(face_count) * 16)?;
 
-    let mut temps = Temps::new();
     let result = (|| -> Result<u32> {
-        let flags = temps.storage(pool, u64::from(face_count) * 4)?;
-        let prefix = temps.storage(pool, u64::from(face_count) * 4)?;
-        let ctrl = temps.storage(pool, 4)?;
-        let scratch = ScanScratch::new(pool, face_count)?;
-        let scan_params = temps.uniform(pool, &ScanParams::new(face_count, true))?;
+        let flags = temps.storage(u64::from(face_count) * 4)?;
+        let prefix = temps.storage(u64::from(face_count) * 4)?;
+        let ctrl = temps.storage(4)?;
+        let scratch = temps.scratch(face_count)?;
+        let scan_params = temps.uniform(&ScanParams::new(face_count, true))?;
 
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
             label: Some("wgmesh-valid-face-compaction"),
         });
-        let params = temps.uniform(pool, &CleanupParams::new(face_count, vertex_count, 0))?;
+        let params = temps.uniform(&CleanupParams::new(face_count, vertex_count, 0))?;
         encode_kernel(
             ctx,
             cache,
@@ -255,7 +290,7 @@ fn compact_valid_faces(
         passes.record(3);
         copy_u32(&mut encoder, &prefix, face_count - 1, &ctrl, 0);
 
-        let params = temps.uniform(pool, &CleanupParams::new(face_count, vertex_count, 0))?;
+        let params = temps.uniform(&CleanupParams::new(face_count, vertex_count, 0))?;
         encode_kernel(
             ctx,
             cache,
@@ -275,21 +310,19 @@ fn compact_valid_faces(
         passes.record(1);
 
         let _ = queue.submit([encoder.finish()]);
-        let readback = pool.readback::<u32>(&ctrl, 1)?;
-        scratch.release(pool);
+        let readback = temps.pool().readback::<u32>(&ctrl, 1)?;
         Ok(readback[0])
     })();
-    temps.release(pool);
     match result {
-        Ok(count) => Ok(ValidFaces {
-            faces: kept,
-            count,
-            passes,
-        }),
-        Err(err) => {
-            pool.release(BufferKind::Storage, kept);
-            Err(err)
+        Ok(count) => {
+            temps.untrack(&kept);
+            Ok(ValidFaces {
+                faces: kept,
+                count,
+                passes,
+            })
         }
+        Err(err) => Err(err),
     }
 }
 
@@ -298,6 +331,7 @@ fn release_connectivity(pool: &mut BufferPool, connectivity: GpuConnectivity) {
     pool.release(BufferKind::Storage, connectivity.edges.edge_endpoints);
     pool.release(BufferKind::Storage, connectivity.edges.face2edge);
     pool.release(BufferKind::Storage, connectivity.edges.edge_prefix);
+    pool.release(BufferKind::Storage, connectivity.edge_face_counts);
     pool.release(BufferKind::Storage, connectivity.edge2face.offsets);
     pool.release(BufferKind::Storage, connectivity.edge2face.indices);
     pool.release(BufferKind::Storage, connectivity.boundaries);
@@ -373,46 +407,42 @@ impl super::GpuExecutor {
             return Ok(GpuOpResult::new(out, passes));
         }
 
-        let temp_mesh = GpuMeshData::from_buffers(
-            mesh.positions().clone(),
-            valid.faces.clone(),
-            vertex_count,
-            valid.count,
-        )?;
-        let connectivity = build_connectivity(&ctx, pool, cache, &temp_mesh)?;
-        passes.merge(connectivity.passes);
-        let counts = read_counts(pool, &connectivity.counts)?;
-        let loop_count = counts.boundary_loop_count;
-        let loop_edge_count = counts.boundary_loop_edge_count;
+        let mut temps = Temps::new(pool);
+        temps.track(BufferKind::Storage, &valid.faces);
+        let mut connectivity: Option<GpuConnectivity> = None;
+        let result = (|| -> Result<GpuOpResult> {
+            let temp_mesh = GpuMeshData::from_buffers(
+                mesh.positions().clone(),
+                valid.faces.clone(),
+                vertex_count,
+                valid.count,
+            )?;
+            let conn = build_connectivity(&ctx, temps.pool(), cache, &temp_mesh)?;
+            passes.merge(conn.passes);
+            connectivity = Some(conn);
+            let connectivity = connectivity.as_ref().expect("connectivity initialized");
+            let counts = read_counts(temps.pool(), &connectivity.counts)?;
+            let loop_count = counts.boundary_loop_count;
+            let loop_edge_count = counts.boundary_loop_edge_count;
 
-        let positions_capacity = u64::from(vertex_count) + u64::from(loop_count);
-        let faces_capacity = u64::from(valid.count) + u64::from(loop_edge_count);
-        if positions_capacity > u64::from(u32::MAX) || faces_capacity > u64::from(u32::MAX) {
-            release_connectivity(pool, connectivity);
-            pool.release(BufferKind::Storage, valid.faces);
-            return Err(WgMeshError::LimitExceeded(
-                "hole-filled mesh element count exceeds u32 limits".to_owned(),
-            ));
-        }
-        let loop_validation = if loop_count > 0 {
-            validate_workgroups(&ctx, loop_count, "hole loop reduction")
-                .and_then(|_| validate_blocks(&ctx, loop_count, "hole loop stages").map(|_| ()))
-        } else {
-            Ok(())
-        };
-        if let Err(err) = loop_validation {
-            release_connectivity(pool, connectivity);
-            pool.release(BufferKind::Storage, valid.faces);
-            return Err(err);
-        }
+            let positions_capacity = u64::from(vertex_count) + u64::from(loop_count);
+            let faces_capacity = u64::from(valid.count) + u64::from(loop_edge_count);
+            if positions_capacity > u64::from(u32::MAX) || faces_capacity > u64::from(u32::MAX) {
+                return Err(WgMeshError::LimitExceeded(
+                    "hole-filled mesh element count exceeds u32 limits".to_owned(),
+                ));
+            }
+            if loop_count > 0 {
+                validate_workgroups(&ctx, loop_count, "hole loop reduction").and_then(|_| {
+                    validate_blocks(&ctx, loop_count, "hole loop stages").map(|_| ())
+                })?;
+            }
 
-        let device = ctx.device()?;
-        let queue = ctx.queue()?;
-        let positions_out = pool.acquire(BufferKind::Storage, positions_capacity.max(1) * 16)?;
-        let faces_out = pool.acquire(BufferKind::Storage, faces_capacity.max(1) * 16)?;
-        let loop_edges_active = loop_count > 0 && loop_edge_count > 0;
-        let mut temps = Temps::new();
-        let result = (|| -> Result<(u32, u32)> {
+            let device = ctx.device()?;
+            let queue = ctx.queue()?;
+            let positions_out = temps.storage(positions_capacity.max(1) * 16)?;
+            let faces_out = temps.storage(faces_capacity.max(1) * 16)?;
+            let loop_edges_active = loop_count > 0 && loop_edge_count > 0;
             let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("wgmesh-fill-holes"),
             });
@@ -436,19 +466,17 @@ impl super::GpuExecutor {
             let mut selected_count = 0u32;
             let mut fan_face_count = 0u32;
             if loop_edges_active {
-                let ctrl = temps.storage(pool, 12)?;
-                let loop_perimeter = temps.storage(pool, u64::from(loop_count) * 4)?;
-                let loop_centroid_sum = temps.storage(pool, u64::from(loop_count) * 16)?;
-                let loop_selected = temps.storage(pool, u64::from(loop_count) * 4)?;
-                let loop_contrib = temps.storage(pool, u64::from(loop_count) * 4)?;
-                let loop_selected_prefix = temps.storage(pool, u64::from(loop_count) * 4)?;
-                let loop_face_prefix = temps.storage(pool, u64::from(loop_count) * 4)?;
-                let selected_scratch = ScanScratch::new(pool, loop_count)?;
-                let contrib_scratch = ScanScratch::new(pool, loop_count)?;
-                let selected_scan_params =
-                    temps.uniform(pool, &ScanParams::new(loop_count, true))?;
-                let contrib_scan_params =
-                    temps.uniform(pool, &ScanParams::new(loop_count, true))?;
+                let ctrl = temps.storage(12)?;
+                let loop_perimeter = temps.storage(u64::from(loop_count) * 4)?;
+                let loop_centroid_sum = temps.storage(u64::from(loop_count) * 16)?;
+                let loop_selected = temps.storage(u64::from(loop_count) * 4)?;
+                let loop_contrib = temps.storage(u64::from(loop_count) * 4)?;
+                let loop_selected_prefix = temps.storage(u64::from(loop_count) * 4)?;
+                let loop_face_prefix = temps.storage(u64::from(loop_count) * 4)?;
+                let selected_scratch = temps.scratch(loop_count)?;
+                let contrib_scratch = temps.scratch(loop_count)?;
+                let selected_scan_params = temps.uniform(&ScanParams::new(loop_count, true))?;
+                let contrib_scan_params = temps.uniform(&ScanParams::new(loop_count, true))?;
                 let blocks = validate_blocks(&ctx, loop_count, "hole loop stages")?;
                 let make_params = || CleanupParams {
                     n: loop_count,
@@ -457,7 +485,7 @@ impl super::GpuExecutor {
                     max_perimeter: options.max_hole_perimeter(),
                 };
 
-                let params = temps.uniform(pool, &make_params())?;
+                let params = temps.uniform(&make_params())?;
                 encode_kernel(
                     &ctx,
                     cache,
@@ -486,7 +514,7 @@ impl super::GpuExecutor {
                 )?;
                 passes.record(1);
 
-                let params = temps.uniform(pool, &make_params())?;
+                let params = temps.uniform(&make_params())?;
                 encode_kernel(
                     &ctx,
                     cache,
@@ -542,7 +570,7 @@ impl super::GpuExecutor {
                 );
                 copy_u32(&mut encoder, &loop_face_prefix, loop_count - 1, &ctrl, 1);
 
-                let params = temps.uniform(pool, &make_params())?;
+                let params = temps.uniform(&make_params())?;
                 encode_kernel(
                     &ctx,
                     cache,
@@ -569,7 +597,7 @@ impl super::GpuExecutor {
                 )?;
                 passes.record(1);
 
-                let params = temps.uniform(pool, &make_params())?;
+                let params = temps.uniform(&make_params())?;
                 encode_kernel(
                     &ctx,
                     cache,
@@ -603,40 +631,30 @@ impl super::GpuExecutor {
                 passes.record(1);
 
                 let _ = queue.submit([encoder.finish()]);
-                let ctrl_values = pool.readback::<u32>(&ctrl, 2)?;
+                let ctrl_values = temps.pool().readback::<u32>(&ctrl, 2)?;
                 selected_count = ctrl_values[0];
                 fan_face_count = ctrl_values[1];
-                selected_scratch.release(pool);
-                contrib_scratch.release(pool);
             } else {
                 let _ = queue.submit([encoder.finish()]);
             }
-            Ok((selected_count, fan_face_count))
-        })();
-        temps.release(pool);
-        let (selected_count, fan_face_count) = match result {
-            Ok(counts) => counts,
-            Err(err) => {
-                pool.release(BufferKind::Storage, positions_out);
-                pool.release(BufferKind::Storage, faces_out);
-                release_connectivity(pool, connectivity);
-                pool.release(BufferKind::Storage, valid.faces);
-                return Err(err);
-            }
-        };
-        release_connectivity(pool, connectivity);
-        pool.release(BufferKind::Storage, valid.faces);
 
-        let output_vertices = vertex_count
-            .checked_add(selected_count)
-            .ok_or_else(|| WgMeshError::LimitExceeded("hole vertex count overflow".to_owned()))?;
-        let output_faces = valid
-            .count
-            .checked_add(fan_face_count)
-            .ok_or_else(|| WgMeshError::LimitExceeded("hole face count overflow".to_owned()))?;
-        let out =
-            GpuMeshData::from_buffers(positions_out, faces_out, output_vertices, output_faces)?;
-        Ok(GpuOpResult::new(out, passes))
+            let output_vertices = vertex_count.checked_add(selected_count).ok_or_else(|| {
+                WgMeshError::LimitExceeded("hole vertex count overflow".to_owned())
+            })?;
+            let output_faces = valid
+                .count
+                .checked_add(fan_face_count)
+                .ok_or_else(|| WgMeshError::LimitExceeded("hole face count overflow".to_owned()))?;
+            temps.untrack(&positions_out);
+            temps.untrack(&faces_out);
+            let out =
+                GpuMeshData::from_buffers(positions_out, faces_out, output_vertices, output_faces)?;
+            Ok(GpuOpResult::new(out, passes))
+        })();
+        if let Some(conn) = connectivity.take() {
+            release_connectivity(temps.pool(), conn);
+        }
+        result
     }
 
     /// Splits corner vertices by manifold fans to repair non-manifold edges.
@@ -673,52 +691,55 @@ impl super::GpuExecutor {
             pool.release(BufferKind::Storage, valid.faces);
             return Ok(GpuOpResult::new(out, passes));
         }
+        let mut temps = Temps::new(pool);
+        temps.track(BufferKind::Storage, &valid.faces);
         let corner_count = valid
             .count
             .checked_mul(3)
             .ok_or_else(|| WgMeshError::LimitExceeded("corner count overflow".to_owned()))?;
         if corner_count > u32::MAX / 2 {
-            pool.release(BufferKind::Storage, valid.faces);
             return Err(WgMeshError::LimitExceeded(
                 "corner count exceeds pair packing limits".to_owned(),
             ));
         }
 
-        let temp_mesh = GpuMeshData::from_buffers(
-            mesh.positions().clone(),
-            valid.faces.clone(),
-            vertex_count,
-            valid.count,
-        )?;
-        let connectivity = build_connectivity(&ctx, pool, cache, &temp_mesh)?;
-        passes.merge(connectivity.passes);
-        let counts = read_counts(pool, &connectivity.counts)?;
-        let pair_count = counts
-            .manifold_face_adj_count
-            .checked_mul(2)
-            .ok_or_else(|| WgMeshError::LimitExceeded("corner pair count overflow".to_owned()))?;
-        let pair_blocks = validate_blocks(&ctx, corner_count, "corner pairs")?;
-        let corner_blocks = validate_blocks(&ctx, corner_count, "corner first")?;
-        let valid_blocks = validate_blocks(&ctx, valid.count, "repair faces")?;
-        let device = ctx.device()?;
-        let queue = ctx.queue()?;
-        let pair_bytes = if pair_count == 0 {
-            4
-        } else {
-            u64::from(pair_count) * 8
-        };
-        let pairs = pool.acquire(BufferKind::Storage, pair_bytes)?;
-
-        let mut temps = Temps::new();
+        let mut connectivity: Option<GpuConnectivity> = None;
         let result = (|| -> Result<GpuOpResult> {
+            let temp_mesh = GpuMeshData::from_buffers(
+                mesh.positions().clone(),
+                valid.faces.clone(),
+                vertex_count,
+                valid.count,
+            )?;
+            let conn = build_connectivity(&ctx, temps.pool(), cache, &temp_mesh)?;
+            passes.merge(conn.passes);
+            connectivity = Some(conn);
+            let connectivity = connectivity.as_ref().expect("connectivity initialized");
+            let counts = read_counts(temps.pool(), &connectivity.counts)?;
+            let pair_count = counts
+                .manifold_face_adj_count
+                .checked_mul(2)
+                .ok_or_else(|| {
+                    WgMeshError::LimitExceeded("corner pair count overflow".to_owned())
+                })?;
+            let pair_blocks = validate_blocks(&ctx, corner_count, "corner pairs")?;
+            let corner_blocks = validate_blocks(&ctx, corner_count, "corner first")?;
+            let valid_blocks = validate_blocks(&ctx, valid.count, "repair faces")?;
+            let device = ctx.device()?;
+            let queue = ctx.queue()?;
+            let pair_bytes = if pair_count == 0 {
+                4
+            } else {
+                u64::from(pair_count) * 8
+            };
+            let pairs = temps.storage(pair_bytes)?;
+
             if pair_count > 0 {
                 let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
                     label: Some("wgmesh-repair-corner-pairs"),
                 });
-                let params = temps.uniform(
-                    pool,
-                    &CleanupParams::new(corner_count, vertex_count, valid.count),
-                )?;
+                let params =
+                    temps.uniform(&CleanupParams::new(corner_count, vertex_count, valid.count))?;
                 encode_kernel(
                     &ctx,
                     cache,
@@ -752,10 +773,11 @@ impl super::GpuExecutor {
             let mut host_counts = [0u32; 16];
             host_counts[0] = pair_count;
             host_counts[1] = corner_count;
-            let own_counts = pool.upload(&host_counts)?;
-            let component_result = build_components(
+            let own_counts = temps.pool().upload(&host_counts)?;
+            temps.track(BufferKind::Storage, &own_counts);
+            let (components, comp_passes) = build_components(
                 &ctx,
-                pool,
+                temps.pool(),
                 cache,
                 corner_count,
                 &pairs,
@@ -764,132 +786,103 @@ impl super::GpuExecutor {
                 1,
                 2,
                 &own_counts,
-            );
-            let (components, comp_passes) = match component_result {
-                Ok(result) => result,
-                Err(err) => {
-                    pool.release(BufferKind::Storage, own_counts);
-                    return Err(err);
-                }
-            };
+            )?;
+            temps.track(BufferKind::Storage, &components.ids);
             passes.merge(comp_passes);
-            let new_vertex_count = match pool.readback::<u32>(&own_counts, 3) {
-                Ok(values) => values[2],
-                Err(err) => {
-                    pool.release(BufferKind::Storage, own_counts);
-                    pool.release(BufferKind::Storage, components.ids);
-                    return Err(err);
-                }
-            };
-            pool.release(BufferKind::Storage, own_counts);
+            let new_vertex_count = temps.pool().readback::<u32>(&own_counts, 3)?[2];
             let new_vertex_blocks = validate_blocks(&ctx, new_vertex_count, "repair vertices")?;
-            let out_positions =
-                pool.acquire(BufferKind::Storage, u64::from(new_vertex_count.max(1)) * 16)?;
-            let out_faces = pool.acquire(BufferKind::Storage, u64::from(valid.count) * 16)?;
-            let first_corner = temps.storage(pool, u64::from(corner_count) * 4)?;
+            let out_positions = temps.storage(u64::from(new_vertex_count.max(1)) * 16)?;
+            let out_faces = temps.storage(u64::from(valid.count) * 16)?;
+            let first_corner = temps.storage(u64::from(corner_count) * 4)?;
 
-            let run = (|| -> Result<()> {
-                let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                    label: Some("wgmesh-repair-nonmanifold"),
-                });
-                let params = temps.uniform(
-                    pool,
-                    &CleanupParams::new(corner_count, vertex_count, valid.count),
-                )?;
-                encode_kernel(
-                    &ctx,
-                    cache,
-                    &mut encoder,
-                    REPAIR_WGSL,
-                    "fill_max_first_corner",
-                    &[BindingSpec::uniform(0), BindingSpec::storage(13)],
-                    &[(0, &params), (13, &first_corner)],
-                    corner_blocks,
-                )?;
-                passes.record(1);
-                let params = temps.uniform(
-                    pool,
-                    &CleanupParams::new(corner_count, vertex_count, valid.count),
-                )?;
-                encode_kernel(
-                    &ctx,
-                    cache,
-                    &mut encoder,
-                    REPAIR_WGSL,
-                    "scatter_first_corner",
-                    &[
-                        BindingSpec::uniform(0),
-                        BindingSpec::storage_read_only(12),
-                        BindingSpec::storage(13),
-                    ],
-                    &[(0, &params), (12, &components.ids), (13, &first_corner)],
-                    corner_blocks,
-                )?;
-                passes.record(1);
-                let params = temps.uniform(
-                    pool,
-                    &CleanupParams::new(new_vertex_count, vertex_count, valid.count),
-                )?;
-                encode_kernel(
-                    &ctx,
-                    cache,
-                    &mut encoder,
-                    REPAIR_WGSL,
-                    "gather_repair_vertices",
-                    &[
-                        BindingSpec::uniform(0),
-                        BindingSpec::storage(4),
-                        BindingSpec::storage_read_only(5),
-                        BindingSpec::storage(13),
-                        BindingSpec::storage(14),
-                    ],
-                    &[
-                        (0, &params),
-                        (4, &valid.faces),
-                        (5, mesh.positions()),
-                        (13, &first_corner),
-                        (14, &out_positions),
-                    ],
-                    new_vertex_blocks,
-                )?;
-                passes.record(1);
-                let params = temps.uniform(
-                    pool,
-                    &CleanupParams::new(valid.count, vertex_count, valid.count),
-                )?;
-                encode_kernel(
-                    &ctx,
-                    cache,
-                    &mut encoder,
-                    REPAIR_WGSL,
-                    "remap_faces",
-                    &[
-                        BindingSpec::uniform(0),
-                        BindingSpec::storage_read_only(12),
-                        BindingSpec::storage(15),
-                    ],
-                    &[(0, &params), (12, &components.ids), (15, &out_faces)],
-                    valid_blocks,
-                )?;
-                passes.record(1);
-                let _ = queue.submit([encoder.finish()]);
-                Ok(())
-            })();
-            if let Err(err) = run {
-                pool.release(BufferKind::Storage, out_positions);
-                pool.release(BufferKind::Storage, out_faces);
-                pool.release(BufferKind::Storage, components.ids);
-                return Err(err);
-            }
-            pool.release(BufferKind::Storage, components.ids);
+            let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("wgmesh-repair-nonmanifold"),
+            });
+            let params =
+                temps.uniform(&CleanupParams::new(corner_count, vertex_count, valid.count))?;
+            encode_kernel(
+                &ctx,
+                cache,
+                &mut encoder,
+                REPAIR_WGSL,
+                "fill_max_first_corner",
+                &[BindingSpec::uniform(0), BindingSpec::storage(13)],
+                &[(0, &params), (13, &first_corner)],
+                corner_blocks,
+            )?;
+            passes.record(1);
+            let params =
+                temps.uniform(&CleanupParams::new(corner_count, vertex_count, valid.count))?;
+            encode_kernel(
+                &ctx,
+                cache,
+                &mut encoder,
+                REPAIR_WGSL,
+                "scatter_first_corner",
+                &[
+                    BindingSpec::uniform(0),
+                    BindingSpec::storage_read_only(12),
+                    BindingSpec::storage(13),
+                ],
+                &[(0, &params), (12, &components.ids), (13, &first_corner)],
+                corner_blocks,
+            )?;
+            passes.record(1);
+            let params = temps.uniform(&CleanupParams::new(
+                new_vertex_count,
+                vertex_count,
+                valid.count,
+            ))?;
+            encode_kernel(
+                &ctx,
+                cache,
+                &mut encoder,
+                REPAIR_WGSL,
+                "gather_repair_vertices",
+                &[
+                    BindingSpec::uniform(0),
+                    BindingSpec::storage(4),
+                    BindingSpec::storage_read_only(5),
+                    BindingSpec::storage(13),
+                    BindingSpec::storage(14),
+                ],
+                &[
+                    (0, &params),
+                    (4, &valid.faces),
+                    (5, mesh.positions()),
+                    (13, &first_corner),
+                    (14, &out_positions),
+                ],
+                new_vertex_blocks,
+            )?;
+            passes.record(1);
+            let params =
+                temps.uniform(&CleanupParams::new(valid.count, vertex_count, valid.count))?;
+            encode_kernel(
+                &ctx,
+                cache,
+                &mut encoder,
+                REPAIR_WGSL,
+                "remap_faces",
+                &[
+                    BindingSpec::uniform(0),
+                    BindingSpec::storage_read_only(12),
+                    BindingSpec::storage(15),
+                ],
+                &[(0, &params), (12, &components.ids), (15, &out_faces)],
+                valid_blocks,
+            )?;
+            passes.record(1);
+            let _ = queue.submit([encoder.finish()]);
+            temps.untrack(&out_positions);
+            temps.untrack(&out_faces);
             let out =
                 GpuMeshData::from_buffers(out_positions, out_faces, new_vertex_count, valid.count)?;
             Ok(GpuOpResult::new(out, passes))
         })();
-        temps.release(pool);
-        pool.release(BufferKind::Storage, pairs);
-        pool.release(BufferKind::Storage, valid.faces);
-        release_connectivity(pool, connectivity);
+        if let Some(conn) = connectivity.take() {
+            release_connectivity(temps.pool(), conn);
+        }
         result
     }
 
@@ -899,6 +892,16 @@ impl super::GpuExecutor {
     /// Valid faces (in-range, distinct indices) keep input order; malformed
     /// faces are dropped. Each connected component is anchored at its
     /// minimum-index face (parity zero); vertices are not compacted.
+    ///
+    /// The reference behavior is authoritative: parity is resolved with the
+    /// deterministic hook/compress `atomicMin` algorithm (`(root << 1) |
+    /// parity`, minimum root then minimum parity). Orientable components have a
+    /// unique parity relative to the minimum-index anchor, so they match the
+    /// `wgmesh-cpu` edge-order BFS output exactly. Non-orientable components
+    /// (for example a Möbius strip) admit conflicting constraints; the GPU
+    /// follows the reference deterministic tie-break, which may differ from the CPU
+    /// BFS first-wins assignment. The GPU intentionally does not reproduce CPU
+    /// BFS.
     ///
     /// # Errors
     ///
@@ -933,75 +936,75 @@ impl super::GpuExecutor {
             pool.release(BufferKind::Storage, valid.faces);
             return Ok(GpuOpResult::new(out, passes));
         }
+        let mut temps = Temps::new(pool);
+        temps.track(BufferKind::Storage, &valid.faces);
         let corner_count = valid
             .count
             .checked_mul(3)
             .ok_or_else(|| WgMeshError::LimitExceeded("corner count overflow".to_owned()))?;
         if corner_count > u32::MAX / 2 {
-            pool.release(BufferKind::Storage, valid.faces);
             return Err(WgMeshError::LimitExceeded(
                 "corner count exceeds parity packing limits".to_owned(),
             ));
         }
 
-        let temp_mesh = GpuMeshData::from_buffers(
-            mesh.positions().clone(),
-            valid.faces.clone(),
-            vertex_count,
-            valid.count,
-        )?;
-        let connectivity = build_connectivity(&ctx, pool, cache, &temp_mesh)?;
-        passes.merge(connectivity.passes);
-        let counts = read_counts(pool, &connectivity.counts)?;
-        let manifold_count = counts.manifold_face_adj_count;
-
-        let device = ctx.device()?;
-        let queue = ctx.queue()?;
-        let faces_out = pool.acquire(BufferKind::Storage, u64::from(valid.count) * 16)?;
-        let valid_blocks = validate_blocks(&ctx, valid.count, "unify faces")?;
-        let corner_blocks = validate_blocks(&ctx, corner_count, "unify edge scan")?;
-
-        if manifold_count == 0 || valid.count <= 1 {
-            let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("wgmesh-unify-copy"),
-            });
-            encoder.copy_buffer_to_buffer(
-                &valid.faces,
-                0,
-                &faces_out,
-                0,
-                u64::from(valid.count) * 16,
-            );
-            let _ = queue.submit([encoder.finish()]);
-            release_connectivity(pool, connectivity);
-            pool.release(BufferKind::Storage, valid.faces);
-            let out = GpuMeshData::from_buffers(
+        let mut connectivity: Option<GpuConnectivity> = None;
+        let result = (|| -> Result<GpuOpResult> {
+            let temp_mesh = GpuMeshData::from_buffers(
                 mesh.positions().clone(),
-                faces_out,
+                valid.faces.clone(),
                 vertex_count,
                 valid.count,
             )?;
-            return Ok(GpuOpResult::new(out, passes));
-        }
+            let conn = build_connectivity(&ctx, temps.pool(), cache, &temp_mesh)?;
+            passes.merge(conn.passes);
+            connectivity = Some(conn);
+            let connectivity = connectivity.as_ref().expect("connectivity initialized");
+            let counts = read_counts(temps.pool(), &connectivity.counts)?;
+            let manifold_count = counts.manifold_face_adj_count;
 
-        let rounds = (u32::BITS - (valid.count - 1).leading_zeros()) + 2;
-        let hook_blocks = validate_blocks(&ctx, manifold_count, "unify constraints")?;
-        let mut temps = Temps::new();
-        let result = (|| -> Result<()> {
-            let same_dir = temps.storage(pool, u64::from(manifold_count) * 4)?;
-            let roots_a = temps.storage(pool, u64::from(valid.count) * 4)?;
-            let parity_a = temps.storage(pool, u64::from(valid.count) * 4)?;
-            let roots_b = temps.storage(pool, u64::from(valid.count) * 4)?;
-            let parity_b = temps.storage(pool, u64::from(valid.count) * 4)?;
-            let work_packed = temps.storage(pool, u64::from(valid.count) * 4)?;
+            let device = ctx.device()?;
+            let queue = ctx.queue()?;
+            let faces_out = temps.storage(u64::from(valid.count) * 16)?;
+            let valid_blocks = validate_blocks(&ctx, valid.count, "unify faces")?;
+            let corner_blocks = validate_blocks(&ctx, corner_count, "unify edge scan")?;
+
+            if manifold_count == 0 || valid.count <= 1 {
+                let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("wgmesh-unify-copy"),
+                });
+                encoder.copy_buffer_to_buffer(
+                    &valid.faces,
+                    0,
+                    &faces_out,
+                    0,
+                    u64::from(valid.count) * 16,
+                );
+                let _ = queue.submit([encoder.finish()]);
+                temps.untrack(&faces_out);
+                let out = GpuMeshData::from_buffers(
+                    mesh.positions().clone(),
+                    faces_out,
+                    vertex_count,
+                    valid.count,
+                )?;
+                return Ok(GpuOpResult::new(out, passes));
+            }
+
+            let rounds = (u32::BITS - (valid.count - 1).leading_zeros()) + 2;
+            let hook_blocks = validate_blocks(&ctx, manifold_count, "unify constraints")?;
+            let same_dir = temps.storage(u64::from(manifold_count) * 4)?;
+            let roots_a = temps.storage(u64::from(valid.count) * 4)?;
+            let parity_a = temps.storage(u64::from(valid.count) * 4)?;
+            let roots_b = temps.storage(u64::from(valid.count) * 4)?;
+            let parity_b = temps.storage(u64::from(valid.count) * 4)?;
+            let work_packed = temps.storage(u64::from(valid.count) * 4)?;
 
             let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("wgmesh-unify-orientations"),
             });
-            let params = temps.uniform(
-                pool,
-                &CleanupParams::new(corner_count, vertex_count, valid.count),
-            )?;
+            let params =
+                temps.uniform(&CleanupParams::new(corner_count, vertex_count, valid.count))?;
             encode_kernel(
                 &ctx,
                 cache,
@@ -1030,10 +1033,8 @@ impl super::GpuExecutor {
             )?;
             passes.record(1);
 
-            let params = temps.uniform(
-                pool,
-                &CleanupParams::new(valid.count, vertex_count, valid.count),
-            )?;
+            let params =
+                temps.uniform(&CleanupParams::new(valid.count, vertex_count, valid.count))?;
             encode_kernel(
                 &ctx,
                 cache,
@@ -1057,10 +1058,8 @@ impl super::GpuExecutor {
                 } else {
                     (&roots_b, &parity_b, &roots_a, &parity_a)
                 };
-                let params = temps.uniform(
-                    pool,
-                    &CleanupParams::new(valid.count, vertex_count, valid.count),
-                )?;
+                let params =
+                    temps.uniform(&CleanupParams::new(valid.count, vertex_count, valid.count))?;
                 encode_kernel(
                     &ctx,
                     cache,
@@ -1071,10 +1070,11 @@ impl super::GpuExecutor {
                     &[(0, &params), (14, &work_packed)],
                     valid_blocks,
                 )?;
-                let hook_params = temps.uniform(
-                    pool,
-                    &CleanupParams::new(manifold_count, vertex_count, valid.count),
-                )?;
+                let hook_params = temps.uniform(&CleanupParams::new(
+                    manifold_count,
+                    vertex_count,
+                    valid.count,
+                ))?;
                 encode_kernel(
                     &ctx,
                     cache,
@@ -1127,10 +1127,8 @@ impl super::GpuExecutor {
                 current_is_a = !current_is_a;
             }
             let parity_final = if current_is_a { &parity_a } else { &parity_b };
-            let params = temps.uniform(
-                pool,
-                &CleanupParams::new(valid.count, vertex_count, valid.count),
-            )?;
+            let params =
+                temps.uniform(&CleanupParams::new(valid.count, vertex_count, valid.count))?;
             encode_kernel(
                 &ctx,
                 cache,
@@ -1153,23 +1151,18 @@ impl super::GpuExecutor {
             )?;
             passes.record(1);
             let _ = queue.submit([encoder.finish()]);
-            Ok(())
+            temps.untrack(&faces_out);
+            let out = GpuMeshData::from_buffers(
+                mesh.positions().clone(),
+                faces_out,
+                vertex_count,
+                valid.count,
+            )?;
+            Ok(GpuOpResult::new(out, passes))
         })();
-        temps.release(pool);
-        if let Err(err) = result {
-            pool.release(BufferKind::Storage, faces_out);
-            release_connectivity(pool, connectivity);
-            pool.release(BufferKind::Storage, valid.faces);
-            return Err(err);
+        if let Some(conn) = connectivity.take() {
+            release_connectivity(temps.pool(), conn);
         }
-        release_connectivity(pool, connectivity);
-        pool.release(BufferKind::Storage, valid.faces);
-        let out = GpuMeshData::from_buffers(
-            mesh.positions().clone(),
-            faces_out,
-            vertex_count,
-            valid.count,
-        )?;
-        Ok(GpuOpResult::new(out, passes))
+        result
     }
 }

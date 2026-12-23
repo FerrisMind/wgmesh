@@ -15,7 +15,12 @@
 //
 // On orientable components the parity relative to the minimum-index anchor is
 // unique, so the resulting flip bits match the deterministic CPU BFS parity
-// exactly. Faces keep input order; vertices are not compacted.
+// exactly. Non-orientable components (for example a Möbius strip) admit
+// conflicting constraints: the reference behavior is authoritative, so this
+// shader keeps the reference deterministic hook/compress tie-break (minimum
+// root, then
+// minimum parity) even though it can differ from the CPU BFS first-wins
+// assignment. Faces keep input order; vertices are not compacted.
 
 struct CleanupParams {
     n: u32,
