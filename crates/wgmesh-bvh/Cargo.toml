@@ -4,9 +4,10 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
-description = "WgMesh wgmesh-bvh crate"
+description = "CPU and GPU BVH for WgMesh"
 
 [lints]
 workspace = true
 
 [dependencies]
+wgmesh-core.workspace = true
