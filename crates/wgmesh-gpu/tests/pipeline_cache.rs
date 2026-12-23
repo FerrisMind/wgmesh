@@ -28,7 +28,7 @@ fn cached_pipeline_count_deduplicates_identical_requests() {
     let Some(ctx) = gpu_context() else {
         return;
     };
-    let mut cache = PipelineCache::new(ctx.device());
+    let mut cache = PipelineCache::new(ctx.device().expect("GPU context required"));
     let bindings = test_bindings();
 
     cache
@@ -57,7 +57,7 @@ fn bind_group_layouts_reuse_cached_layout() {
     let Some(ctx) = gpu_context() else {
         return;
     };
-    let mut cache = PipelineCache::new(ctx.device());
+    let mut cache = PipelineCache::new(ctx.device().expect("GPU context required"));
     let bindings = test_bindings();
 
     let first = cache.bind_group_layout(&bindings).expect("first layout");
@@ -74,7 +74,7 @@ fn invalid_wgsl_returns_error_without_panic() {
     let Some(ctx) = gpu_context() else {
         return;
     };
-    let mut cache = PipelineCache::new(ctx.device());
+    let mut cache = PipelineCache::new(ctx.device().expect("GPU context required"));
 
     match cache.compute_pipeline("this is not wgsl", "main", &[BindingSpec::uniform(0)]) {
         Err(WgMeshError::InternalError(_)) => {}
@@ -87,8 +87,8 @@ fn uniform_and_storage_bindings_dispatch_and_readback() {
     let Some(ctx) = gpu_context() else {
         return;
     };
-    let device = ctx.device();
-    let queue = ctx.queue();
+    let device = ctx.device().expect("GPU context required");
+    let queue = ctx.queue().expect("GPU context required");
     let mut cache = PipelineCache::new(device);
     let bindings = test_bindings();
 
