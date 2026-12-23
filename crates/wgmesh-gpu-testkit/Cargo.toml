@@ -4,9 +4,12 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
-description = "WgMesh wgmesh-gpu-testkit crate"
+description = "Headless wgpu test harness for WgMesh"
 
 [lints]
 workspace = true
 
 [dependencies]
+wgmesh-core.workspace = true
+wgpu.workspace = true
+pollster.workspace = true
