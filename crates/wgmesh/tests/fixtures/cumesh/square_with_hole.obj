@@ -1,0 +1,17 @@
+# Unit square with a small square hole of perimeter 0.08.
+v 0 0 0
+v 1 0 0
+v 1 1 0
+v 0 1 0
+v 0.49 0.49 0
+v 0.51 0.49 0
+v 0.51 0.51 0
+v 0.49 0.51 0
+f 1 2 6
+f 1 6 5
+f 2 3 7
+f 2 7 6
+f 3 4 8
+f 3 8 7
+f 4 1 5
+f 4 5 8

@@ -1,0 +1,2212 @@
+{
+  "schema_version": 1,
+  "provenance": {
+    "reference": "CuMesh",
+    "repository": "https://github.com/JeffreyXiang/CuMesh.git",
+    "commit": "12289e1062f0603f2f0d0771b02e1395d247f26f",
+    "examples": [
+      "examples/remove_duplicate_faces.py",
+      "examples/fill_holes.py",
+      "examples/unify_orientations.py",
+      "examples/simplify.py"
+    ],
+    "source_files": [
+      "cumesh/cumesh.py",
+      "src/clean_up.cu",
+      "src/simplify.cu"
+    ],
+    "xatlas": {
+      "repository": "https://github.com/jpcy/xatlas.git",
+      "commit": "f700c7790aaa030e794b52ba7791a05c085faf0c",
+      "source_dir": "xatlas/models",
+      "files": [
+        "cube.obj",
+        "degenerate_edge.obj",
+        "zero_area_face.obj",
+        "double_sided.obj",
+        "duplicate_edge.obj",
+        "zero_length_edge.obj"
+      ]
+    },
+    "params": {
+      "fill_holes_max_hole_perimeter": 0.1,
+      "simplify_target_faces": 10000,
+      "simplify_initial_thresh": 1e-08,
+      "simplify_lambda_edge_length": 0.01,
+      "simplify_lambda_skinny": 0.001,
+      "remove_degenerate_abs_thresh": 1e-24,
+      "remove_degenerate_rel_thresh": 1e-12
+    },
+    "notes": [
+      "Expected cleanup face arrays follow pinned CuMesh semantics: remove_duplicate_faces keeps the first occurrence of each unordered face triple; fill_holes closes loops with perimeter strictly below max_hole_perimeter using one centroid per loop and a sorted packed-edge fan {max, min, centroid}; unify_face_orientations propagates consistency from the minimum face index without volume normalization; remove_non_manifold_faces keeps the first two faces incident to each edge and drops the rest; remove_degenerate_faces drops repeated-index faces and faces below the area threshold with equality kept.",
+      "face arrays are zero-based vertex indices in output face order and are omitted for the 192-face torus, where cleanup preserves vertex and face counts without reordering.",
+      "target_10000_noop reflects the CuMesh simplify early return when face count is at or below the target, after the port repeated-index input filter.",
+      "Simplify target bounds follow existing parity expectations: an initial mesh above target reduces to a nonzero count at or below target. Exact reduced counts are not part of the CuMesh contract and are omitted."
+    ]
+  },
+  "fixtures": {
+    "cube.obj": {
+      "description": "Unit cube, 8 vertices, 12 outward triangles.",
+      "topology": {
+        "vertices": 8,
+        "faces": 12,
+        "edges": 18,
+        "boundary_edges": 0,
+        "boundary_loops": 0,
+        "face_components": 1,
+        "euler_characteristic": 2,
+        "non_manifold_edges": 0
+      },
+      "cleanup": {
+        "remove_duplicate_faces": {
+          "vertex_count": 8,
+          "face_count": 12,
+          "faces": [
+            [
+              0,
+              2,
+              1
+            ],
+            [
+              0,
+              3,
+              2
+            ],
+            [
+              4,
+              5,
+              6
+            ],
+            [
+              4,
+              6,
+              7
+            ],
+            [
+              0,
+              1,
+              5
+            ],
+            [
+              0,
+              5,
+              4
+            ],
+            [
+              2,
+              3,
+              7
+            ],
+            [
+              2,
+              7,
+              6
+            ],
+            [
+              0,
+              4,
+              7
+            ],
+            [
+              0,
+              7,
+              3
+            ],
+            [
+              1,
+              2,
+              6
+            ],
+            [
+              1,
+              6,
+              5
+            ]
+          ]
+        },
+        "fill_holes": {
+          "max_hole_perimeter": 0.1,
+          "vertex_count": 8,
+          "face_count": 12,
+          "faces": [
+            [
+              0,
+              2,
+              1
+            ],
+            [
+              0,
+              3,
+              2
+            ],
+            [
+              4,
+              5,
+              6
+            ],
+            [
+              4,
+              6,
+              7
+            ],
+            [
+              0,
+              1,
+              5
+            ],
+            [
+              0,
+              5,
+              4
+            ],
+            [
+              2,
+              3,
+              7
+            ],
+            [
+              2,
+              7,
+              6
+            ],
+            [
+              0,
+              4,
+              7
+            ],
+            [
+              0,
+              7,
+              3
+            ],
+            [
+              1,
+              2,
+              6
+            ],
+            [
+              1,
+              6,
+              5
+            ]
+          ]
+        },
+        "unify_face_orientations": {
+          "vertex_count": 8,
+          "face_count": 12,
+          "faces": [
+            [
+              0,
+              2,
+              1
+            ],
+            [
+              0,
+              3,
+              2
+            ],
+            [
+              4,
+              5,
+              6
+            ],
+            [
+              4,
+              6,
+              7
+            ],
+            [
+              0,
+              1,
+              5
+            ],
+            [
+              0,
+              5,
+              4
+            ],
+            [
+              2,
+              3,
+              7
+            ],
+            [
+              2,
+              7,
+              6
+            ],
+            [
+              0,
+              4,
+              7
+            ],
+            [
+              0,
+              7,
+              3
+            ],
+            [
+              1,
+              2,
+              6
+            ],
+            [
+              1,
+              6,
+              5
+            ]
+          ]
+        },
+        "remove_non_manifold_faces": {
+          "vertex_count": 8,
+          "face_count": 12,
+          "faces": [
+            [
+              0,
+              2,
+              1
+            ],
+            [
+              0,
+              3,
+              2
+            ],
+            [
+              4,
+              5,
+              6
+            ],
+            [
+              4,
+              6,
+              7
+            ],
+            [
+              0,
+              1,
+              5
+            ],
+            [
+              0,
+              5,
+              4
+            ],
+            [
+              2,
+              3,
+              7
+            ],
+            [
+              2,
+              7,
+              6
+            ],
+            [
+              0,
+              4,
+              7
+            ],
+            [
+              0,
+              7,
+              3
+            ],
+            [
+              1,
+              2,
+              6
+            ],
+            [
+              1,
+              6,
+              5
+            ]
+          ]
+        },
+        "remove_degenerate_faces": {
+          "vertex_count": 8,
+          "face_count": 12,
+          "faces": [
+            [
+              0,
+              2,
+              1
+            ],
+            [
+              0,
+              3,
+              2
+            ],
+            [
+              4,
+              5,
+              6
+            ],
+            [
+              4,
+              6,
+              7
+            ],
+            [
+              0,
+              1,
+              5
+            ],
+            [
+              0,
+              5,
+              4
+            ],
+            [
+              2,
+              3,
+              7
+            ],
+            [
+              2,
+              7,
+              6
+            ],
+            [
+              0,
+              4,
+              7
+            ],
+            [
+              0,
+              7,
+              3
+            ],
+            [
+              1,
+              2,
+              6
+            ],
+            [
+              1,
+              6,
+              5
+            ]
+          ]
+        }
+      },
+      "simplify": {
+        "target_10000_noop": {
+          "target_faces": 10000,
+          "vertex_count": 8,
+          "face_count": 12
+        },
+        "target_6_bounds": {
+          "target_faces": 6,
+          "min_faces": 1,
+          "max_faces": 6
+        }
+      }
+    },
+    "tetra.obj": {
+      "description": "Unit right tetrahedron, 4 outward triangles.",
+      "topology": {
+        "vertices": 4,
+        "faces": 4,
+        "edges": 6,
+        "boundary_edges": 0,
+        "boundary_loops": 0,
+        "face_components": 1,
+        "euler_characteristic": 2,
+        "non_manifold_edges": 0
+      },
+      "cleanup": {
+        "remove_duplicate_faces": {
+          "vertex_count": 4,
+          "face_count": 4,
+          "faces": [
+            [
+              0,
+              2,
+              1
+            ],
+            [
+              0,
+              1,
+              3
+            ],
+            [
+              0,
+              3,
+              2
+            ],
+            [
+              1,
+              2,
+              3
+            ]
+          ]
+        },
+        "fill_holes": {
+          "max_hole_perimeter": 0.1,
+          "vertex_count": 4,
+          "face_count": 4,
+          "faces": [
+            [
+              0,
+              2,
+              1
+            ],
+            [
+              0,
+              1,
+              3
+            ],
+            [
+              0,
+              3,
+              2
+            ],
+            [
+              1,
+              2,
+              3
+            ]
+          ]
+        },
+        "unify_face_orientations": {
+          "vertex_count": 4,
+          "face_count": 4,
+          "faces": [
+            [
+              0,
+              2,
+              1
+            ],
+            [
+              0,
+              1,
+              3
+            ],
+            [
+              0,
+              3,
+              2
+            ],
+            [
+              1,
+              2,
+              3
+            ]
+          ]
+        },
+        "remove_non_manifold_faces": {
+          "vertex_count": 4,
+          "face_count": 4,
+          "faces": [
+            [
+              0,
+              2,
+              1
+            ],
+            [
+              0,
+              1,
+              3
+            ],
+            [
+              0,
+              3,
+              2
+            ],
+            [
+              1,
+              2,
+              3
+            ]
+          ]
+        },
+        "remove_degenerate_faces": {
+          "vertex_count": 4,
+          "face_count": 4,
+          "faces": [
+            [
+              0,
+              2,
+              1
+            ],
+            [
+              0,
+              1,
+              3
+            ],
+            [
+              0,
+              3,
+              2
+            ],
+            [
+              1,
+              2,
+              3
+            ]
+          ]
+        }
+      },
+      "simplify": {
+        "target_10000_noop": {
+          "target_faces": 10000,
+          "vertex_count": 4,
+          "face_count": 4
+        }
+      }
+    },
+    "square_with_hole.obj": {
+      "description": "Open unit square with a small square hole of perimeter 0.08 in the XY plane.",
+      "topology": {
+        "vertices": 8,
+        "faces": 8,
+        "edges": 16,
+        "boundary_edges": 8,
+        "boundary_loops": 2,
+        "face_components": 1,
+        "euler_characteristic": 0,
+        "non_manifold_edges": 0
+      },
+      "cleanup": {
+        "remove_duplicate_faces": {
+          "vertex_count": 8,
+          "face_count": 8,
+          "faces": [
+            [
+              0,
+              1,
+              5
+            ],
+            [
+              0,
+              5,
+              4
+            ],
+            [
+              1,
+              2,
+              6
+            ],
+            [
+              1,
+              6,
+              5
+            ],
+            [
+              2,
+              3,
+              7
+            ],
+            [
+              2,
+              7,
+              6
+            ],
+            [
+              3,
+              0,
+              4
+            ],
+            [
+              3,
+              4,
+              7
+            ]
+          ]
+        },
+        "fill_holes": {
+          "max_hole_perimeter": 0.1,
+          "vertex_count": 9,
+          "face_count": 12,
+          "faces": [
+            [
+              0,
+              1,
+              5
+            ],
+            [
+              0,
+              5,
+              4
+            ],
+            [
+              1,
+              2,
+              6
+            ],
+            [
+              1,
+              6,
+              5
+            ],
+            [
+              2,
+              3,
+              7
+            ],
+            [
+              2,
+              7,
+              6
+            ],
+            [
+              3,
+              0,
+              4
+            ],
+            [
+              3,
+              4,
+              7
+            ],
+            [
+              5,
+              4,
+              8
+            ],
+            [
+              7,
+              4,
+              8
+            ],
+            [
+              6,
+              5,
+              8
+            ],
+            [
+              7,
+              6,
+              8
+            ]
+          ],
+          "added_vertices": [
+            [
+              0.5,
+              0.5,
+              0.0
+            ]
+          ]
+        },
+        "unify_face_orientations": {
+          "vertex_count": 8,
+          "face_count": 8,
+          "faces": [
+            [
+              0,
+              1,
+              5
+            ],
+            [
+              0,
+              5,
+              4
+            ],
+            [
+              1,
+              2,
+              6
+            ],
+            [
+              1,
+              6,
+              5
+            ],
+            [
+              2,
+              3,
+              7
+            ],
+            [
+              2,
+              7,
+              6
+            ],
+            [
+              3,
+              0,
+              4
+            ],
+            [
+              3,
+              4,
+              7
+            ]
+          ]
+        },
+        "remove_non_manifold_faces": {
+          "vertex_count": 8,
+          "face_count": 8,
+          "faces": [
+            [
+              0,
+              1,
+              5
+            ],
+            [
+              0,
+              5,
+              4
+            ],
+            [
+              1,
+              2,
+              6
+            ],
+            [
+              1,
+              6,
+              5
+            ],
+            [
+              2,
+              3,
+              7
+            ],
+            [
+              2,
+              7,
+              6
+            ],
+            [
+              3,
+              0,
+              4
+            ],
+            [
+              3,
+              4,
+              7
+            ]
+          ]
+        },
+        "remove_degenerate_faces": {
+          "vertex_count": 8,
+          "face_count": 8,
+          "faces": [
+            [
+              0,
+              1,
+              5
+            ],
+            [
+              0,
+              5,
+              4
+            ],
+            [
+              1,
+              2,
+              6
+            ],
+            [
+              1,
+              6,
+              5
+            ],
+            [
+              2,
+              3,
+              7
+            ],
+            [
+              2,
+              7,
+              6
+            ],
+            [
+              3,
+              0,
+              4
+            ],
+            [
+              3,
+              4,
+              7
+            ]
+          ]
+        }
+      },
+      "simplify": {
+        "target_10000_noop": {
+          "target_faces": 10000,
+          "vertex_count": 8,
+          "face_count": 8
+        },
+        "target_6_bounds": {
+          "target_faces": 6,
+          "min_faces": 1,
+          "max_faces": 6
+        }
+      }
+    },
+    "duplicate_faces.obj": {
+      "description": "Square whose faces include reversed, rotated and repeated duplicates.",
+      "topology": {
+        "vertices": 4,
+        "faces": 6,
+        "edges": 5,
+        "boundary_edges": 0,
+        "boundary_loops": 0,
+        "face_components": 6,
+        "euler_characteristic": 5,
+        "non_manifold_edges": 5
+      },
+      "cleanup": {
+        "remove_duplicate_faces": {
+          "vertex_count": 4,
+          "face_count": 2,
+          "faces": [
+            [
+              0,
+              1,
+              2
+            ],
+            [
+              0,
+              2,
+              3
+            ]
+          ]
+        },
+        "fill_holes": {
+          "max_hole_perimeter": 0.1,
+          "vertex_count": 4,
+          "face_count": 6,
+          "faces": [
+            [
+              0,
+              1,
+              2
+            ],
+            [
+              0,
+              2,
+              3
+            ],
+            [
+              2,
+              1,
+              0
+            ],
+            [
+              0,
+              2,
+              1
+            ],
+            [
+              2,
+              3,
+              0
+            ],
+            [
+              3,
+              0,
+              2
+            ]
+          ]
+        },
+        "unify_face_orientations": {
+          "vertex_count": 4,
+          "face_count": 6,
+          "faces": [
+            [
+              0,
+              1,
+              2
+            ],
+            [
+              0,
+              2,
+              3
+            ],
+            [
+              2,
+              1,
+              0
+            ],
+            [
+              0,
+              2,
+              1
+            ],
+            [
+              2,
+              3,
+              0
+            ],
+            [
+              3,
+              0,
+              2
+            ]
+          ]
+        },
+        "remove_non_manifold_faces": {
+          "vertex_count": 4,
+          "face_count": 2,
+          "faces": [
+            [
+              0,
+              1,
+              2
+            ],
+            [
+              0,
+              2,
+              3
+            ]
+          ]
+        },
+        "remove_degenerate_faces": {
+          "vertex_count": 4,
+          "face_count": 6,
+          "faces": [
+            [
+              0,
+              1,
+              2
+            ],
+            [
+              0,
+              2,
+              3
+            ],
+            [
+              2,
+              1,
+              0
+            ],
+            [
+              0,
+              2,
+              1
+            ],
+            [
+              2,
+              3,
+              0
+            ],
+            [
+              3,
+              0,
+              2
+            ]
+          ]
+        }
+      },
+      "simplify": {
+        "target_10000_noop": {
+          "target_faces": 10000,
+          "vertex_count": 4,
+          "face_count": 6
+        }
+      }
+    },
+    "flipped_orientation.obj": {
+      "description": "Tetrahedron with two faces reversed relative to the first face.",
+      "topology": {
+        "vertices": 4,
+        "faces": 4,
+        "edges": 6,
+        "boundary_edges": 0,
+        "boundary_loops": 0,
+        "face_components": 1,
+        "euler_characteristic": 2,
+        "non_manifold_edges": 0
+      },
+      "cleanup": {
+        "remove_duplicate_faces": {
+          "vertex_count": 4,
+          "face_count": 4,
+          "faces": [
+            [
+              0,
+              2,
+              1
+            ],
+            [
+              1,
+              0,
+              3
+            ],
+            [
+              0,
+              3,
+              2
+            ],
+            [
+              2,
+              1,
+              3
+            ]
+          ]
+        },
+        "fill_holes": {
+          "max_hole_perimeter": 0.1,
+          "vertex_count": 4,
+          "face_count": 4,
+          "faces": [
+            [
+              0,
+              2,
+              1
+            ],
+            [
+              1,
+              0,
+              3
+            ],
+            [
+              0,
+              3,
+              2
+            ],
+            [
+              2,
+              1,
+              3
+            ]
+          ]
+        },
+        "unify_face_orientations": {
+          "vertex_count": 4,
+          "face_count": 4,
+          "faces": [
+            [
+              0,
+              2,
+              1
+            ],
+            [
+              1,
+              3,
+              0
+            ],
+            [
+              0,
+              3,
+              2
+            ],
+            [
+              2,
+              3,
+              1
+            ]
+          ]
+        },
+        "remove_non_manifold_faces": {
+          "vertex_count": 4,
+          "face_count": 4,
+          "faces": [
+            [
+              0,
+              2,
+              1
+            ],
+            [
+              1,
+              0,
+              3
+            ],
+            [
+              0,
+              3,
+              2
+            ],
+            [
+              2,
+              1,
+              3
+            ]
+          ]
+        },
+        "remove_degenerate_faces": {
+          "vertex_count": 4,
+          "face_count": 4,
+          "faces": [
+            [
+              0,
+              2,
+              1
+            ],
+            [
+              1,
+              0,
+              3
+            ],
+            [
+              0,
+              3,
+              2
+            ],
+            [
+              2,
+              1,
+              3
+            ]
+          ]
+        }
+      },
+      "simplify": {
+        "target_10000_noop": {
+          "target_faces": 10000,
+          "vertex_count": 4,
+          "face_count": 4
+        }
+      }
+    },
+    "non_manifold.obj": {
+      "description": "Three triangles sharing edge 1-2, a non-manifold edge.",
+      "topology": {
+        "vertices": 5,
+        "faces": 3,
+        "edges": 7,
+        "boundary_edges": 6,
+        "boundary_loops": 0,
+        "face_components": 3,
+        "euler_characteristic": 1,
+        "non_manifold_edges": 1
+      },
+      "cleanup": {
+        "remove_duplicate_faces": {
+          "vertex_count": 5,
+          "face_count": 3,
+          "faces": [
+            [
+              0,
+              1,
+              2
+            ],
+            [
+              0,
+              1,
+              3
+            ],
+            [
+              0,
+              1,
+              4
+            ]
+          ]
+        },
+        "fill_holes": {
+          "max_hole_perimeter": 0.1,
+          "vertex_count": 5,
+          "face_count": 3,
+          "faces": [
+            [
+              0,
+              1,
+              2
+            ],
+            [
+              0,
+              1,
+              3
+            ],
+            [
+              0,
+              1,
+              4
+            ]
+          ]
+        },
+        "unify_face_orientations": {
+          "vertex_count": 5,
+          "face_count": 3,
+          "faces": [
+            [
+              0,
+              1,
+              2
+            ],
+            [
+              0,
+              1,
+              3
+            ],
+            [
+              0,
+              1,
+              4
+            ]
+          ]
+        },
+        "remove_non_manifold_faces": {
+          "vertex_count": 4,
+          "face_count": 2,
+          "faces": [
+            [
+              0,
+              1,
+              2
+            ],
+            [
+              0,
+              1,
+              3
+            ]
+          ]
+        },
+        "remove_degenerate_faces": {
+          "vertex_count": 5,
+          "face_count": 3,
+          "faces": [
+            [
+              0,
+              1,
+              2
+            ],
+            [
+              0,
+              1,
+              3
+            ],
+            [
+              0,
+              1,
+              4
+            ]
+          ]
+        }
+      },
+      "simplify": {
+        "target_10000_noop": {
+          "target_faces": 10000,
+          "vertex_count": 5,
+          "face_count": 3
+        }
+      }
+    },
+    "torus.obj": {
+      "description": "Closed triangulated torus, 12 by 8 grid (96 vertices, 192 triangles).",
+      "topology": {
+        "vertices": 96,
+        "faces": 192,
+        "edges": 288,
+        "boundary_edges": 0,
+        "boundary_loops": 0,
+        "face_components": 1,
+        "euler_characteristic": 0,
+        "non_manifold_edges": 0
+      },
+      "cleanup": {
+        "remove_duplicate_faces": {
+          "vertex_count": 96,
+          "face_count": 192
+        },
+        "fill_holes": {
+          "max_hole_perimeter": 0.1,
+          "vertex_count": 96,
+          "face_count": 192
+        },
+        "unify_face_orientations": {
+          "vertex_count": 96,
+          "face_count": 192
+        },
+        "remove_non_manifold_faces": {
+          "vertex_count": 96,
+          "face_count": 192
+        },
+        "remove_degenerate_faces": {
+          "vertex_count": 96,
+          "face_count": 192
+        }
+      },
+      "simplify": {
+        "target_10000_noop": {
+          "target_faces": 10000,
+          "vertex_count": 96,
+          "face_count": 192
+        }
+      }
+    },
+    "xatlas/cube.obj": {
+      "description": "xatlas cube model (OBJ with UV and normal indices).",
+      "provenance": {
+        "source": "xatlas/models/cube.obj"
+      },
+      "topology": {
+        "vertices": 8,
+        "faces": 12,
+        "edges": 18,
+        "boundary_edges": 0,
+        "boundary_loops": 0,
+        "face_components": 1,
+        "euler_characteristic": 2,
+        "non_manifold_edges": 0
+      },
+      "cleanup": {
+        "remove_duplicate_faces": {
+          "vertex_count": 8,
+          "face_count": 12,
+          "faces": [
+            [
+              1,
+              3,
+              0
+            ],
+            [
+              7,
+              5,
+              4
+            ],
+            [
+              4,
+              1,
+              0
+            ],
+            [
+              5,
+              2,
+              1
+            ],
+            [
+              2,
+              7,
+              3
+            ],
+            [
+              0,
+              7,
+              4
+            ],
+            [
+              1,
+              2,
+              3
+            ],
+            [
+              7,
+              6,
+              5
+            ],
+            [
+              4,
+              5,
+              1
+            ],
+            [
+              5,
+              6,
+              2
+            ],
+            [
+              2,
+              6,
+              7
+            ],
+            [
+              0,
+              3,
+              7
+            ]
+          ]
+        },
+        "fill_holes": {
+          "max_hole_perimeter": 0.1,
+          "vertex_count": 8,
+          "face_count": 12,
+          "faces": [
+            [
+              1,
+              3,
+              0
+            ],
+            [
+              7,
+              5,
+              4
+            ],
+            [
+              4,
+              1,
+              0
+            ],
+            [
+              5,
+              2,
+              1
+            ],
+            [
+              2,
+              7,
+              3
+            ],
+            [
+              0,
+              7,
+              4
+            ],
+            [
+              1,
+              2,
+              3
+            ],
+            [
+              7,
+              6,
+              5
+            ],
+            [
+              4,
+              5,
+              1
+            ],
+            [
+              5,
+              6,
+              2
+            ],
+            [
+              2,
+              6,
+              7
+            ],
+            [
+              0,
+              3,
+              7
+            ]
+          ]
+        },
+        "unify_face_orientations": {
+          "vertex_count": 8,
+          "face_count": 12,
+          "faces": [
+            [
+              1,
+              3,
+              0
+            ],
+            [
+              7,
+              5,
+              4
+            ],
+            [
+              4,
+              1,
+              0
+            ],
+            [
+              5,
+              2,
+              1
+            ],
+            [
+              2,
+              7,
+              3
+            ],
+            [
+              0,
+              7,
+              4
+            ],
+            [
+              1,
+              2,
+              3
+            ],
+            [
+              7,
+              6,
+              5
+            ],
+            [
+              4,
+              5,
+              1
+            ],
+            [
+              5,
+              6,
+              2
+            ],
+            [
+              2,
+              6,
+              7
+            ],
+            [
+              0,
+              3,
+              7
+            ]
+          ]
+        },
+        "remove_non_manifold_faces": {
+          "vertex_count": 8,
+          "face_count": 12,
+          "faces": [
+            [
+              1,
+              3,
+              0
+            ],
+            [
+              7,
+              5,
+              4
+            ],
+            [
+              4,
+              1,
+              0
+            ],
+            [
+              5,
+              2,
+              1
+            ],
+            [
+              2,
+              7,
+              3
+            ],
+            [
+              0,
+              7,
+              4
+            ],
+            [
+              1,
+              2,
+              3
+            ],
+            [
+              7,
+              6,
+              5
+            ],
+            [
+              4,
+              5,
+              1
+            ],
+            [
+              5,
+              6,
+              2
+            ],
+            [
+              2,
+              6,
+              7
+            ],
+            [
+              0,
+              3,
+              7
+            ]
+          ]
+        },
+        "remove_degenerate_faces": {
+          "vertex_count": 8,
+          "face_count": 12,
+          "faces": [
+            [
+              1,
+              3,
+              0
+            ],
+            [
+              7,
+              5,
+              4
+            ],
+            [
+              4,
+              1,
+              0
+            ],
+            [
+              5,
+              2,
+              1
+            ],
+            [
+              2,
+              7,
+              3
+            ],
+            [
+              0,
+              7,
+              4
+            ],
+            [
+              1,
+              2,
+              3
+            ],
+            [
+              7,
+              6,
+              5
+            ],
+            [
+              4,
+              5,
+              1
+            ],
+            [
+              5,
+              6,
+              2
+            ],
+            [
+              2,
+              6,
+              7
+            ],
+            [
+              0,
+              3,
+              7
+            ]
+          ]
+        }
+      },
+      "simplify": {
+        "target_10000_noop": {
+          "target_faces": 10000,
+          "vertex_count": 8,
+          "face_count": 12
+        },
+        "target_6_bounds": {
+          "target_faces": 6,
+          "min_faces": 1,
+          "max_faces": 6
+        }
+      }
+    },
+    "xatlas/degenerate_edge.obj": {
+      "description": "xatlas plane with a repeated-index face (degenerate edge).",
+      "provenance": {
+        "source": "xatlas/models/degenerate_edge.obj"
+      },
+      "topology": {
+        "vertices": 4,
+        "faces": 2,
+        "edges": 4,
+        "boundary_edges": 3,
+        "boundary_loops": 0,
+        "face_components": 2,
+        "euler_characteristic": 2,
+        "non_manifold_edges": 1
+      },
+      "cleanup": {
+        "remove_duplicate_faces": {
+          "vertex_count": 3,
+          "face_count": 2,
+          "faces": [
+            [
+              0,
+              2,
+              1
+            ],
+            [
+              0,
+              0,
+              2
+            ]
+          ]
+        },
+        "fill_holes": {
+          "max_hole_perimeter": 0.1,
+          "vertex_count": 4,
+          "face_count": 1,
+          "faces": [
+            [
+              0,
+              3,
+              2
+            ]
+          ]
+        },
+        "unify_face_orientations": {
+          "vertex_count": 4,
+          "face_count": 1,
+          "faces": [
+            [
+              0,
+              3,
+              2
+            ]
+          ]
+        },
+        "remove_non_manifold_faces": {
+          "vertex_count": 3,
+          "face_count": 1,
+          "faces": [
+            [
+              0,
+              2,
+              1
+            ]
+          ]
+        },
+        "remove_degenerate_faces": {
+          "vertex_count": 3,
+          "face_count": 1,
+          "faces": [
+            [
+              0,
+              2,
+              1
+            ]
+          ]
+        }
+      },
+      "simplify": {
+        "target_10000_noop": {
+          "target_faces": 10000,
+          "vertex_count": 4,
+          "face_count": 1
+        }
+      }
+    },
+    "xatlas/zero_area_face.obj": {
+      "description": "xatlas plane with one collinear zero-area triangle.",
+      "provenance": {
+        "source": "xatlas/models/zero_area_face.obj"
+      },
+      "topology": {
+        "vertices": 3,
+        "faces": 1,
+        "edges": 3,
+        "boundary_edges": 3,
+        "boundary_loops": 1,
+        "face_components": 1,
+        "euler_characteristic": 1,
+        "non_manifold_edges": 0
+      },
+      "cleanup": {
+        "remove_duplicate_faces": {
+          "vertex_count": 3,
+          "face_count": 1,
+          "faces": [
+            [
+              1,
+              0,
+              2
+            ]
+          ]
+        },
+        "fill_holes": {
+          "max_hole_perimeter": 0.1,
+          "vertex_count": 3,
+          "face_count": 1,
+          "faces": [
+            [
+              1,
+              0,
+              2
+            ]
+          ]
+        },
+        "unify_face_orientations": {
+          "vertex_count": 3,
+          "face_count": 1,
+          "faces": [
+            [
+              1,
+              0,
+              2
+            ]
+          ]
+        },
+        "remove_non_manifold_faces": {
+          "vertex_count": 3,
+          "face_count": 1,
+          "faces": [
+            [
+              1,
+              0,
+              2
+            ]
+          ]
+        },
+        "remove_degenerate_faces": {
+          "vertex_count": 0,
+          "face_count": 0,
+          "faces": []
+        }
+      },
+      "simplify": {
+        "target_10000_noop": {
+          "target_faces": 10000,
+          "vertex_count": 3,
+          "face_count": 1
+        }
+      }
+    },
+    "xatlas/double_sided.obj": {
+      "description": "xatlas double-sided plane with two duplicated vertex sheets and opposite normals.",
+      "provenance": {
+        "source": "xatlas/models/double_sided.obj"
+      },
+      "topology": {
+        "vertices": 8,
+        "faces": 4,
+        "edges": 10,
+        "boundary_edges": 8,
+        "boundary_loops": 2,
+        "face_components": 2,
+        "euler_characteristic": 2,
+        "non_manifold_edges": 0
+      },
+      "cleanup": {
+        "remove_duplicate_faces": {
+          "vertex_count": 8,
+          "face_count": 4,
+          "faces": [
+            [
+              2,
+              1,
+              0
+            ],
+            [
+              5,
+              6,
+              4
+            ],
+            [
+              2,
+              3,
+              1
+            ],
+            [
+              5,
+              7,
+              6
+            ]
+          ]
+        },
+        "fill_holes": {
+          "max_hole_perimeter": 0.1,
+          "vertex_count": 8,
+          "face_count": 4,
+          "faces": [
+            [
+              2,
+              1,
+              0
+            ],
+            [
+              5,
+              6,
+              4
+            ],
+            [
+              2,
+              3,
+              1
+            ],
+            [
+              5,
+              7,
+              6
+            ]
+          ]
+        },
+        "unify_face_orientations": {
+          "vertex_count": 8,
+          "face_count": 4,
+          "faces": [
+            [
+              2,
+              1,
+              0
+            ],
+            [
+              5,
+              6,
+              4
+            ],
+            [
+              2,
+              3,
+              1
+            ],
+            [
+              5,
+              7,
+              6
+            ]
+          ]
+        },
+        "remove_non_manifold_faces": {
+          "vertex_count": 8,
+          "face_count": 4,
+          "faces": [
+            [
+              2,
+              1,
+              0
+            ],
+            [
+              5,
+              6,
+              4
+            ],
+            [
+              2,
+              3,
+              1
+            ],
+            [
+              5,
+              7,
+              6
+            ]
+          ]
+        },
+        "remove_degenerate_faces": {
+          "vertex_count": 8,
+          "face_count": 4,
+          "faces": [
+            [
+              2,
+              1,
+              0
+            ],
+            [
+              5,
+              6,
+              4
+            ],
+            [
+              2,
+              3,
+              1
+            ],
+            [
+              5,
+              7,
+              6
+            ]
+          ]
+        }
+      },
+      "simplify": {
+        "target_10000_noop": {
+          "target_faces": 10000,
+          "vertex_count": 8,
+          "face_count": 4
+        }
+      }
+    },
+    "xatlas/duplicate_edge.obj": {
+      "description": "xatlas plane with a geometrically duplicated edge across vertex duplicates.",
+      "provenance": {
+        "source": "xatlas/models/duplicate_edge.obj"
+      },
+      "topology": {
+        "vertices": 6,
+        "faces": 2,
+        "edges": 6,
+        "boundary_edges": 6,
+        "boundary_loops": 2,
+        "face_components": 2,
+        "euler_characteristic": 2,
+        "non_manifold_edges": 0
+      },
+      "cleanup": {
+        "remove_duplicate_faces": {
+          "vertex_count": 6,
+          "face_count": 2,
+          "faces": [
+            [
+              1,
+              2,
+              0
+            ],
+            [
+              3,
+              5,
+              4
+            ]
+          ]
+        },
+        "fill_holes": {
+          "max_hole_perimeter": 0.1,
+          "vertex_count": 6,
+          "face_count": 2,
+          "faces": [
+            [
+              1,
+              2,
+              0
+            ],
+            [
+              3,
+              5,
+              4
+            ]
+          ]
+        },
+        "unify_face_orientations": {
+          "vertex_count": 6,
+          "face_count": 2,
+          "faces": [
+            [
+              1,
+              2,
+              0
+            ],
+            [
+              3,
+              5,
+              4
+            ]
+          ]
+        },
+        "remove_non_manifold_faces": {
+          "vertex_count": 6,
+          "face_count": 2,
+          "faces": [
+            [
+              1,
+              2,
+              0
+            ],
+            [
+              3,
+              5,
+              4
+            ]
+          ]
+        },
+        "remove_degenerate_faces": {
+          "vertex_count": 6,
+          "face_count": 2,
+          "faces": [
+            [
+              1,
+              2,
+              0
+            ],
+            [
+              3,
+              5,
+              4
+            ]
+          ]
+        }
+      },
+      "simplify": {
+        "target_10000_noop": {
+          "target_faces": 10000,
+          "vertex_count": 6,
+          "face_count": 2
+        }
+      }
+    },
+    "xatlas/zero_length_edge.obj": {
+      "description": "xatlas plane with a zero-length edge between duplicate vertices.",
+      "provenance": {
+        "source": "xatlas/models/zero_length_edge.obj"
+      },
+      "topology": {
+        "vertices": 4,
+        "faces": 2,
+        "edges": 5,
+        "boundary_edges": 4,
+        "boundary_loops": 1,
+        "face_components": 1,
+        "euler_characteristic": 1,
+        "non_manifold_edges": 0
+      },
+      "cleanup": {
+        "remove_duplicate_faces": {
+          "vertex_count": 4,
+          "face_count": 2,
+          "faces": [
+            [
+              0,
+              3,
+              2
+            ],
+            [
+              0,
+              1,
+              3
+            ]
+          ]
+        },
+        "fill_holes": {
+          "max_hole_perimeter": 0.1,
+          "vertex_count": 4,
+          "face_count": 2,
+          "faces": [
+            [
+              0,
+              3,
+              2
+            ],
+            [
+              0,
+              1,
+              3
+            ]
+          ]
+        },
+        "unify_face_orientations": {
+          "vertex_count": 4,
+          "face_count": 2,
+          "faces": [
+            [
+              0,
+              3,
+              2
+            ],
+            [
+              0,
+              1,
+              3
+            ]
+          ]
+        },
+        "remove_non_manifold_faces": {
+          "vertex_count": 4,
+          "face_count": 2,
+          "faces": [
+            [
+              0,
+              3,
+              2
+            ],
+            [
+              0,
+              1,
+              3
+            ]
+          ]
+        },
+        "remove_degenerate_faces": {
+          "vertex_count": 3,
+          "face_count": 1,
+          "faces": [
+            [
+              0,
+              2,
+              1
+            ]
+          ]
+        }
+      },
+      "simplify": {
+        "target_10000_noop": {
+          "target_faces": 10000,
+          "vertex_count": 4,
+          "face_count": 2
+        }
+      }
+    }
+  }
+}

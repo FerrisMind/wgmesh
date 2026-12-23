@@ -1,0 +1,9 @@
+# Three triangles sharing edge 1-2 (non-manifold edge).
+v 0 0 0
+v 1 0 0
+v 0 1 0
+v 0 0 1
+v 0 -1 0
+f 1 2 3
+f 1 2 4
+f 1 2 5

@@ -1,0 +1,11 @@
+# Square with duplicate faces: reversed, rotated and repeated orientation.
+v 0 0 0
+v 1 0 0
+v 1 1 0
+v 0 1 0
+f 1 2 3
+f 1 3 4
+f 3 2 1
+f 1 3 2
+f 3 4 1
+f 4 1 3
