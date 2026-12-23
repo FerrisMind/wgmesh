@@ -19,14 +19,12 @@ impl TestGpu {
         desc.backends = backends;
         let instance = wgpu::Instance::new(desc);
 
-        let adapter = pollster::block_on(instance.request_adapter(
-            &wgpu::RequestAdapterOptions {
-                power_preference: wgpu::PowerPreference::HighPerformance,
-                force_fallback_adapter: false,
-                compatible_surface: None,
-                apply_limit_buckets: false,
-            },
-        ))
+        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::HighPerformance,
+            force_fallback_adapter: false,
+            compatible_surface: None,
+            apply_limit_buckets: false,
+        }))
         .map_err(|err| WgMeshError::NoAdapter(err.to_string()))?;
 
         if !adapter
@@ -55,20 +53,4 @@ impl TestGpu {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn testkit_initializes_or_reports_explicit_skip() {
-        match TestGpu::new(wgpu::Backends::PRIMARY) {
-            Ok(gpu) => assert!(!gpu.adapter_info.name.is_empty()),
-            Err(err) if std::env::var_os("WGMESH_REQUIRE_GPU").is_some() => {
-                panic!("GPU required but initialization failed: {err}");
-            }
-            Err(WgMeshError::NoAdapter(reason)) => {
-                eprintln!("skipping GPU testkit smoke: no adapter ({reason})");
-            }
-            Err(other) => panic!("unexpected GPU testkit error: {other}"),
-        }
-    }
-}
+mod tests;
