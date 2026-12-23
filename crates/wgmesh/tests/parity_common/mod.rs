@@ -1022,13 +1022,13 @@ pub fn cli_binary() -> Option<PathBuf> {
             return Some(path);
         }
     }
-    if let Ok(executable) = std::env::current_exe()
-        && let Some(profile_dir) = executable.parent().and_then(Path::parent)
-    {
-        for name in ["wgmesh", "wgmesh.exe"] {
-            let candidate = profile_dir.join(name);
-            if candidate.is_file() {
-                return Some(candidate);
+    if let Ok(executable) = std::env::current_exe() {
+        for dir in executable.ancestors().skip(1) {
+            for name in ["wgmesh", "wgmesh.exe"] {
+                let candidate = dir.join(name);
+                if candidate.is_file() {
+                    return Some(candidate);
+                }
             }
         }
     }
