@@ -3,4 +3,5 @@
 #![forbid(unsafe_code)]
 
 pub mod mesh_ops;
+pub mod normal_cones;
 pub mod qem;
