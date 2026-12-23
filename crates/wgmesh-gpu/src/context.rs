@@ -7,12 +7,24 @@ use wgmesh_core::{AdapterPreference, Backend, Result, WgMeshError};
 
 use crate::error::{map_request_adapter_error, map_request_device_error};
 
-#[derive(Clone)]
+/// Handle to a GPU device or a CPU-only execution context.
+///
+/// A CPU context owns no wgpu instance, adapter or device; GPU-only accessors return
+/// `WgMeshError::BackendUnsupported` for it.
+#[derive(Clone, Debug)]
 pub struct GpuContext {
     inner: Arc<GpuContextInner>,
 }
 
+#[derive(Debug)]
 struct GpuContextInner {
+    requested: Backend,
+    effective: Backend,
+    gpu: Option<GpuResources>,
+}
+
+#[derive(Debug)]
+struct GpuResources {
     _instance: wgpu::Instance,
     device: wgpu::Device,
     queue: wgpu::Queue,
@@ -22,112 +34,189 @@ struct GpuContextInner {
 }
 
 impl GpuContext {
-    /// Create a GPU context for `backend`.
+    /// Create an execution context for `backend`.
     ///
-    /// `Backend::Auto` and `Backend::Gpu(pref)` select a compute-capable adapter from the
-    /// primary backends (DX12, Vulkan, Metal). `Backend::Cpu` is not a GPU context and returns
-    /// `WgMeshError::BackendUnsupported`; callers implementing CPU fallback handle `Backend::Cpu`
-    /// before constructing a context (spec §4.2).
+    /// `Backend::Auto` tries to select a compute-capable GPU adapter from the primary backends
+    /// (DX12, Vulkan, Metal) and falls back to a CPU context when no usable GPU is available.
+    /// `Backend::Gpu(pref)` selects a GPU adapter only and never falls back. `Backend::Cpu`
+    /// creates a CPU context without creating a wgpu instance, adapter or device.
     ///
     /// # Errors
-    /// - `BackendUnsupported` for `Backend::Cpu`, adapters without compute shaders, or adapters
-    ///   missing WebGPU default limits.
-    /// - `NoAdapter` when no adapter matches the request.
-    /// - `DeviceLost` when device creation fails.
+    /// - `BackendUnsupported` for `Backend::Gpu(_)` when adapters lack compute shaders or
+    ///   WebGPU default limits.
+    /// - `NoAdapter` for `Backend::Gpu(_)` when no adapter matches the request.
+    /// - `DeviceLost` for `Backend::Gpu(_)` when device creation fails.
     pub fn new(backend: Backend) -> Result<Self> {
         Self::with_backends(backend, wgpu::Backends::PRIMARY)
     }
 
     /// Same as [`GpuContext::new`] with an explicit wgpu backend mask (backend matrix/tests).
     ///
-    /// Passing `wgpu::Backends::empty()` deterministically produces `NoAdapter`.
+    /// Passing `wgpu::Backends::empty()` produces a CPU context for `Backend::Auto` and
+    /// `NoAdapter` for `Backend::Gpu(_)`.
     ///
     /// # Errors
-    /// See [`GpuContext::new`].
+    /// See [`GpuContext::new`]. Only `Backend::Gpu(_)` propagates adapter/device failures;
+    /// `Backend::Auto` falls back to a CPU context on those failures.
     pub fn with_backends(backend: Backend, backends: wgpu::Backends) -> Result<Self> {
-        let power_preference = select_power_preference(backend)?;
-
-        let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
-        desc.backends = backends;
-        let instance = wgpu::Instance::new(desc);
-
-        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-            power_preference,
-            force_fallback_adapter: false,
-            compatible_surface: None,
-            apply_limit_buckets: false,
-        }))
-        .map_err(map_request_adapter_error)?;
-
-        let adapter_info = adapter.get_info();
-        let downlevel_flags = adapter.get_downlevel_capabilities().flags;
-        if !downlevel_flags.contains(wgpu::DownlevelFlags::COMPUTE_SHADERS) {
-            return Err(WgMeshError::BackendUnsupported(
-                "adapter does not support compute shaders".to_owned(),
-            ));
+        if backend == Backend::Cpu {
+            return Ok(Self::cpu_context(Backend::Cpu));
         }
 
-        let required = wgpu::Limits::defaults();
-        validate_adapter_limits(&required, &adapter.limits())?;
+        let power_preference = select_power_preference(backend)?;
+        match create_gpu_resources(power_preference, backends) {
+            Ok(gpu) => {
+                let effective = match backend {
+                    Backend::Auto => Backend::Gpu(AdapterPreference::Auto),
+                    Backend::Gpu(_) => backend,
+                    Backend::Cpu => Backend::Cpu,
+                };
+                Ok(Self {
+                    inner: Arc::new(GpuContextInner {
+                        requested: backend,
+                        effective,
+                        gpu: Some(gpu),
+                    }),
+                })
+            }
+            Err(err) if backend == Backend::Auto && is_gpu_unavailable(&err) => {
+                debug!(error = %err, "no usable GPU adapter; falling back to CPU context");
+                Ok(Self::cpu_context(Backend::Auto))
+            }
+            Err(err) => Err(err),
+        }
+    }
 
-        let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
-            label: Some("wgmesh-gpu"),
-            required_features: wgpu::Features::empty(),
-            required_limits: required.clone(),
-            ..Default::default()
-        }))
-        .map_err(map_request_device_error)?;
-
-        debug!(?adapter_info, "created wgpu context");
-
-        Ok(Self {
+    fn cpu_context(requested: Backend) -> Self {
+        Self {
             inner: Arc::new(GpuContextInner {
-                _instance: instance,
-                device,
-                queue,
-                adapter_info,
-                limits: required,
-                downlevel_flags,
+                requested,
+                effective: Backend::Cpu,
+                gpu: None,
             }),
+        }
+    }
+
+    /// Backend originally requested by the caller.
+    pub fn requested_backend(&self) -> Backend {
+        self.inner.requested
+    }
+
+    /// Effective backend in use: `Backend::Cpu` for a CPU context, `Backend::Gpu(_)` for a GPU
+    /// context.
+    pub fn backend(&self) -> Backend {
+        self.inner.effective
+    }
+
+    /// Raw wgpu backend of the selected adapter, or `None` for a CPU context.
+    pub fn wgpu_backend(&self) -> Option<wgpu::Backend> {
+        self.inner.gpu.as_ref().map(|gpu| gpu.adapter_info.backend)
+    }
+
+    fn gpu_resources(&self) -> Result<&GpuResources> {
+        self.inner.gpu.as_ref().ok_or_else(|| {
+            WgMeshError::BackendUnsupported("CPU context has no GPU device".to_owned())
         })
     }
 
     /// Logical GPU device.
-    pub fn device(&self) -> &wgpu::Device {
-        &self.inner.device
+    ///
+    /// # Errors
+    /// Returns `BackendUnsupported` when this is a CPU context.
+    pub fn device(&self) -> Result<&wgpu::Device> {
+        Ok(&self.gpu_resources()?.device)
     }
 
     /// Queue associated with the device.
-    pub fn queue(&self) -> &wgpu::Queue {
-        &self.inner.queue
+    ///
+    /// # Errors
+    /// Returns `BackendUnsupported` when this is a CPU context.
+    pub fn queue(&self) -> Result<&wgpu::Queue> {
+        Ok(&self.gpu_resources()?.queue)
     }
 
     /// Selected adapter information.
-    pub fn adapter_info(&self) -> &wgpu::AdapterInfo {
-        &self.inner.adapter_info
+    ///
+    /// # Errors
+    /// Returns `BackendUnsupported` when this is a CPU context.
+    pub fn adapter_info(&self) -> Result<&wgpu::AdapterInfo> {
+        Ok(&self.gpu_resources()?.adapter_info)
     }
 
     /// Device limits (requested WebGPU defaults).
-    pub fn limits(&self) -> &wgpu::Limits {
-        &self.inner.limits
+    ///
+    /// # Errors
+    /// Returns `BackendUnsupported` when this is a CPU context.
+    pub fn limits(&self) -> Result<&wgpu::Limits> {
+        Ok(&self.gpu_resources()?.limits)
     }
 
     /// Downlevel capability flags reported by the adapter.
-    pub fn downlevel_flags(&self) -> wgpu::DownlevelFlags {
-        self.inner.downlevel_flags
+    ///
+    /// # Errors
+    /// Returns `BackendUnsupported` when this is a CPU context.
+    pub fn downlevel_flags(&self) -> Result<wgpu::DownlevelFlags> {
+        Ok(self.gpu_resources()?.downlevel_flags)
     }
 
-    /// Graphics backend of the selected adapter.
-    pub fn backend(&self) -> wgpu::Backend {
-        self.inner.adapter_info.backend
-    }
-
-    /// Whether the selected adapter supports compute shaders.
+    /// Whether this context can run GPU compute shaders (false for a CPU context).
     pub fn supports_compute(&self) -> bool {
-        self.inner
-            .downlevel_flags
-            .contains(wgpu::DownlevelFlags::COMPUTE_SHADERS)
+        self.inner.gpu.is_some()
     }
+}
+
+fn is_gpu_unavailable(err: &WgMeshError) -> bool {
+    matches!(
+        err,
+        WgMeshError::NoAdapter(_) | WgMeshError::BackendUnsupported(_) | WgMeshError::DeviceLost(_)
+    )
+}
+
+fn create_gpu_resources(
+    power_preference: wgpu::PowerPreference,
+    backends: wgpu::Backends,
+) -> Result<GpuResources> {
+    let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
+    desc.backends = backends;
+    let instance = wgpu::Instance::new(desc);
+
+    let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+        power_preference,
+        force_fallback_adapter: false,
+        compatible_surface: None,
+        apply_limit_buckets: false,
+    }))
+    .map_err(map_request_adapter_error)?;
+
+    let adapter_info = adapter.get_info();
+    let downlevel_flags = adapter.get_downlevel_capabilities().flags;
+    if !downlevel_flags.contains(wgpu::DownlevelFlags::COMPUTE_SHADERS) {
+        return Err(WgMeshError::BackendUnsupported(
+            "adapter does not support compute shaders".to_owned(),
+        ));
+    }
+
+    let required = wgpu::Limits::defaults();
+    validate_adapter_limits(&required, &adapter.limits())?;
+
+    let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+        label: Some("wgmesh-gpu"),
+        required_features: wgpu::Features::empty(),
+        required_limits: required.clone(),
+        ..Default::default()
+    }))
+    .map_err(map_request_device_error)?;
+
+    debug!(?adapter_info, "created wgpu context");
+
+    Ok(GpuResources {
+        _instance: instance,
+        device,
+        queue,
+        adapter_info,
+        limits: required,
+        downlevel_flags,
+    })
 }
 
 fn select_power_preference(backend: Backend) -> Result<wgpu::PowerPreference> {

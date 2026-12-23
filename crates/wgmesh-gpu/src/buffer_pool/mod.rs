@@ -87,14 +87,17 @@ pub struct BufferPool {
 
 impl BufferPool {
     /// Create a pool bound to `ctx`'s device, queue and limits.
-    pub fn from_context(ctx: &GpuContext) -> Self {
-        Self {
-            device: ctx.device().clone(),
-            queue: ctx.queue().clone(),
-            limits: ctx.limits().clone(),
+    ///
+    /// # Errors
+    /// Returns `BackendUnsupported` when `ctx` is a CPU context.
+    pub fn from_context(ctx: &GpuContext) -> Result<Self> {
+        Ok(Self {
+            device: ctx.device()?.clone(),
+            queue: ctx.queue()?.clone(),
+            limits: ctx.limits()?.clone(),
             free: FxHashMap::default(),
             free_count: 0,
-        }
+        })
     }
 
     /// Acquire a buffer of at least `size` bytes (rounded to 4, minimum 4), reusing a free one.

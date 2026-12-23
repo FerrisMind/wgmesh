@@ -1,15 +1,25 @@
 mod common;
 
 use common::gpu_context;
-use wgmesh_core::WgMeshError;
-use wgmesh_gpu::{BufferKind, BufferPool};
+use wgmesh_core::{Backend, WgMeshError};
+use wgmesh_gpu::{BufferKind, BufferPool, GpuContext};
+
+#[test]
+fn pool_rejects_cpu_context() {
+    let ctx = GpuContext::new(Backend::Cpu).expect("CPU context");
+    match BufferPool::from_context(&ctx) {
+        Err(WgMeshError::BackendUnsupported(_)) => {}
+        Err(other) => panic!("expected BackendUnsupported, got {other:?}"),
+        Ok(_) => panic!("expected BackendUnsupported, got Ok"),
+    }
+}
 
 #[test]
 fn upload_and_readback_roundtrip_u32() {
     let Some(ctx) = gpu_context() else {
         return;
     };
-    let mut pool = BufferPool::from_context(&ctx);
+    let mut pool = BufferPool::from_context(&ctx).expect("GPU context required");
     let buffer = pool.upload(&[10u32, 20, 30, 40]).expect("upload");
     let out: Vec<u32> = pool.readback(&buffer, 4).expect("readback");
     assert_eq!(out, [10, 20, 30, 40]);
@@ -20,7 +30,7 @@ fn released_buffer_is_reused_from_pool() {
     let Some(ctx) = gpu_context() else {
         return;
     };
-    let mut pool = BufferPool::from_context(&ctx);
+    let mut pool = BufferPool::from_context(&ctx).expect("GPU context required");
     let buffer = pool
         .acquire(BufferKind::Storage, 64)
         .expect("acquire storage");
@@ -36,7 +46,9 @@ fn released_buffer_is_reused_from_pool() {
     assert_eq!(buffer.size(), 64);
     assert_eq!(pool.free_buffer_count(), 0);
 
-    ctx.queue().write_buffer(&buffer, 0, &[1u8, 2, 3, 4]);
+    ctx.queue()
+        .expect("GPU context required")
+        .write_buffer(&buffer, 0, &[1u8, 2, 3, 4]);
     let out: Vec<u32> = pool.readback(&buffer, 1).expect("readback reused");
     assert_eq!(out, [u32::from_le_bytes([1, 2, 3, 4])]);
 
@@ -54,8 +66,8 @@ fn oversized_acquire_returns_limit_exceeded() {
     let Some(ctx) = gpu_context() else {
         return;
     };
-    let mut pool = BufferPool::from_context(&ctx);
-    let too_big = ctx.limits().max_buffer_size + 4;
+    let mut pool = BufferPool::from_context(&ctx).expect("GPU context required");
+    let too_big = ctx.limits().expect("GPU context required").max_buffer_size + 4;
     match pool.acquire(BufferKind::Storage, too_big) {
         Err(WgMeshError::LimitExceeded(_)) => {}
         other => panic!("expected LimitExceeded, got {other:?}"),
@@ -67,13 +79,13 @@ fn oversized_storage_binding_returns_limit_exceeded() {
     let Some(ctx) = gpu_context() else {
         return;
     };
-    let limits = ctx.limits();
+    let limits = ctx.limits().expect("GPU context required");
     let too_big = if limits.max_storage_buffer_binding_size < limits.max_buffer_size {
         limits.max_storage_buffer_binding_size + 4
     } else {
         limits.max_buffer_size + 4
     };
-    let mut pool = BufferPool::from_context(&ctx);
+    let mut pool = BufferPool::from_context(&ctx).expect("GPU context required");
     match pool.acquire(BufferKind::Storage, too_big) {
         Err(WgMeshError::LimitExceeded(_)) => {}
         other => panic!("expected LimitExceeded, got {other:?}"),
@@ -85,7 +97,7 @@ fn readback_out_of_bounds_returns_invalid_input() {
     let Some(ctx) = gpu_context() else {
         return;
     };
-    let mut pool = BufferPool::from_context(&ctx);
+    let mut pool = BufferPool::from_context(&ctx).expect("GPU context required");
     let buffer = pool
         .acquire(BufferKind::Storage, 16)
         .expect("acquire storage");
@@ -100,7 +112,7 @@ fn empty_upload_and_readback_handled() {
     let Some(ctx) = gpu_context() else {
         return;
     };
-    let mut pool = BufferPool::from_context(&ctx);
+    let mut pool = BufferPool::from_context(&ctx).expect("GPU context required");
     let buffer = pool.upload::<u32>(&[]).expect("empty upload");
     assert_eq!(buffer.size(), 4);
     let out: Vec<u32> = pool.readback(&buffer, 0).expect("empty readback");
@@ -112,7 +124,7 @@ fn readback_rejects_unaligned_length() {
     let Some(ctx) = gpu_context() else {
         return;
     };
-    let mut pool = BufferPool::from_context(&ctx);
+    let mut pool = BufferPool::from_context(&ctx).expect("GPU context required");
     let buffer = pool
         .upload_bytes(BufferKind::Storage, &[0u8; 8])
         .expect("upload bytes");

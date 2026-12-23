@@ -47,3 +47,32 @@ fn context_is_send_sync() {
     fn assert_send_sync<T: Send + Sync>() {}
     assert_send_sync::<GpuContext>();
 }
+
+#[test]
+fn cpu_context_debug_reports_backends() {
+    let ctx = GpuContext::cpu_context(Backend::Auto);
+    let debug = format!("{ctx:?}");
+    assert!(!debug.is_empty());
+    assert!(debug.contains("Auto"), "unexpected debug: {debug}");
+    assert!(debug.contains("Cpu"), "unexpected debug: {debug}");
+    assert_eq!(ctx.requested_backend(), Backend::Auto);
+    assert_eq!(ctx.backend(), Backend::Cpu);
+    assert_eq!(ctx.wgpu_backend(), None);
+    assert!(!ctx.supports_compute());
+}
+
+#[test]
+fn gpu_unavailability_classification() {
+    assert!(is_gpu_unavailable(&WgMeshError::NoAdapter(
+        "none".to_owned()
+    )));
+    assert!(is_gpu_unavailable(&WgMeshError::BackendUnsupported(
+        "none".to_owned()
+    )));
+    assert!(is_gpu_unavailable(&WgMeshError::DeviceLost(
+        "lost".to_owned()
+    )));
+    assert!(!is_gpu_unavailable(&WgMeshError::InternalError(
+        "internal".to_owned()
+    )));
+}
