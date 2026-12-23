@@ -4,9 +4,16 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
-description = "WgMesh wgmesh crate"
+description = "WgMesh public facade: backend policy, mesh handle and caches"
 
 [lints]
 workspace = true
 
 [dependencies]
+wgmesh-core.workspace = true
+wgmesh-cpu.workspace = true
+wgmesh-gpu.workspace = true
+
+[features]
+default = []
+serde = ["wgmesh-core/serde"]
