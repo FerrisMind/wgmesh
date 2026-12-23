@@ -1418,6 +1418,9 @@ dependencies = [
 [[package]]
 name = "wgmesh-io"
 version = "0.1.0"
+dependencies = [
+ "wgmesh-core",
+]
 
 [[package]]
 name = "wgmesh-uv"
