@@ -77,6 +77,7 @@ fn check_size(kind: BufferKind, aligned: u64, limits: &wgpu::Limits) -> Result<(
 }
 
 /// Reusable pool of GPU buffers keyed by kind and aligned size.
+#[derive(Debug)]
 pub struct BufferPool {
     device: wgpu::Device,
     queue: wgpu::Queue,
@@ -160,6 +161,11 @@ impl BufferPool {
     /// # Errors
     /// Same as [`BufferPool::upload`].
     pub fn upload_uniform<T: Pod>(&mut self, params: &T) -> Result<wgpu::Buffer> {
+        if std::mem::size_of::<T>() == 0 {
+            return Err(WgMeshError::InvalidInput(
+                "cannot upload a zero-sized type".to_owned(),
+            ));
+        }
         self.upload_bytes(BufferKind::Uniform, bytemuck::bytes_of(params))
     }
 
@@ -184,8 +190,9 @@ impl BufferPool {
     /// Copy the first `len` elements of `buffer` back to the host (staging + `map_async` + `poll(Wait)`).
     ///
     /// # Errors
-    /// - `InvalidInput` if `T` is zero-sized, `len * size_of::<T>()` is not a multiple of 4, or
-    ///   exceeds `buffer.size()`.
+    /// - `InvalidInput` if `T` is zero-sized, `align_of::<T>() > 4`, `len * size_of::<T>()`
+    ///   overflows `usize`, or the resulting byte length is not a multiple of 4 or exceeds
+    ///   `buffer.size()`.
     /// - `BufferMapFailed` if the map callback, channel wait or device poll fails.
     /// - `InternalError` if mapped bytes cannot be reinterpreted as `T`.
     pub fn readback<T: Pod>(&mut self, buffer: &wgpu::Buffer, len: usize) -> Result<Vec<T>> {

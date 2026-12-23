@@ -123,6 +123,17 @@ fn csr_build_out_of_range_row_returns_invalid_input() {
 }
 
 #[test]
+fn csr_build_oversized_empty_rows_returns_limit_exceeded() {
+    let Some(ctx) = gpu_context() else {
+        return;
+    };
+    let (mut pool, mut cache) = setup(&ctx);
+    let err = csr_build_u32(&ctx, &mut pool, &mut cache, u32::MAX - 1, &[], &[])
+        .expect_err("huge row count must be rejected before host allocation");
+    assert!(matches!(err, WgMeshError::LimitExceeded(_)), "got {err:?}");
+}
+
+#[test]
 fn csr_build_is_deterministic_across_runs() {
     let Some(ctx) = gpu_context() else {
         return;
