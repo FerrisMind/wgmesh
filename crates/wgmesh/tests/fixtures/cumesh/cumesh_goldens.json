@@ -43,7 +43,7 @@
       "For malformed inputs, goldens follow documented wgmesh-cpu robust extensions rather than CuMesh behavior: repeated-index and out-of-range faces are filtered before cleanup by fill_holes, unify_face_orientations, remove_non_manifold_faces and remove_degenerate_faces, while remove_duplicate_faces preserves repeated-index faces when deduplicating unordered triples. In particular xatlas/degenerate_edge.obj contains a repeated-index face and its fill_holes, unify_face_orientations, remove_non_manifold_faces and remove_degenerate_faces goldens have face_count 1, whereas remove_duplicate_faces keeps both input faces; CuMesh cleanup ops do not delete existing repeated-index faces, so these malformed-input entries are wgmesh extensions.",
       "face arrays are zero-based vertex indices in output face order and are omitted for the 192-face torus, where cleanup preserves vertex and face counts without reordering.",
       "target_10000_noop reflects the CuMesh simplify early return when face count is at or below the target, after the port repeated-index input filter.",
-      "Simplify target bounds follow existing parity expectations for valid meshes that commit target_6_bounds entries: an initial mesh above target reduces to a nonzero count at or below target. Exact reduced counts are not part of the CuMesh contract and are omitted; torus.obj target-6 parity is deferred pending the separate CPU simplify fix."
+      "Simplify target bounds are a WgMesh contract extension over CuMesh's uncapped collapse pass: for a positive target, an initial mesh above target reduces to a non-empty count in 1..=target whenever a deterministic partial final pass can reach that bound, including torus.obj at target 6. Exact reduced face counts are not CuMesh-guaranteed and are omitted: f32 QEM cost tie paths may produce different valid reductions on CPU and GPU (torus.obj target 6 currently gives CPU 4 vertices/4 faces and GPU 5 vertices/6 faces, both valid within 1..=6), so backend parity for such cases checks bounds, validity and deterministic repeated runs rather than exact counts."
     ]
   },
   "fixtures": {
@@ -1322,6 +1322,11 @@
           "target_faces": 10000,
           "vertex_count": 96,
           "face_count": 192
+        },
+        "target_6_bounds": {
+          "target_faces": 6,
+          "min_faces": 1,
+          "max_faces": 6
         }
       }
     },

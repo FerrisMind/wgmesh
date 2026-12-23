@@ -554,7 +554,12 @@ fn golden_ordering_semantics_match_committed_expectations() {
 fn simplify_target_bounds_cpu() {
     let goldens = load_goldens();
     let cpu_ctx = cpu_context();
-    for fixture in ["cube.obj", "square_with_hole.obj", "xatlas/cube.obj"] {
+    for fixture in [
+        "cube.obj",
+        "square_with_hole.obj",
+        "torus.obj",
+        "xatlas/cube.obj",
+    ] {
         let golden = golden_simplify(&goldens, fixture, "target_6_bounds");
         let target = golden
             .get("target_faces")
@@ -580,13 +585,18 @@ fn simplify_target_bounds_cpu() {
 }
 
 #[test]
-fn simplify_target_bounds_gpu_and_parity() {
+fn simplify_target_bounds_gpu_and_policy() {
     let Some(gpu) = gpu_context() else {
         return;
     };
     let goldens = load_goldens();
     let cpu_ctx = cpu_context();
-    for fixture in ["cube.obj", "square_with_hole.obj", "xatlas/cube.obj"] {
+    for fixture in [
+        "cube.obj",
+        "square_with_hole.obj",
+        "torus.obj",
+        "xatlas/cube.obj",
+    ] {
         let golden = golden_simplify(&goldens, fixture, "target_6_bounds");
         let target = golden
             .get("target_faces")
@@ -601,8 +611,14 @@ fn simplify_target_bounds_gpu_and_parity() {
             .and_then(Json::as_usize)
             .unwrap_or_else(|| panic!("{fixture}: missing max_faces"));
         let label = format!("{fixture} GPU simplify bounds");
-        let (cpu_data, _) =
-            run_simplify_example(&cpu_ctx, fixture, target, &format!("{label} CPU"));
+        let cpu_label = format!("{label} CPU");
+        let (cpu_data, _) = run_simplify_example(&cpu_ctx, fixture, target, &cpu_label);
+        assert_simplified_valid(&cpu_data, target, &cpu_label);
+        assert!(
+            cpu_data.num_faces() >= min_faces && cpu_data.num_faces() <= max_faces,
+            "{cpu_label}: faces {} outside golden bounds {min_faces}..={max_faces}",
+            cpu_data.num_faces()
+        );
         let (gpu_data, _) = run_simplify_example(&gpu, fixture, target, &label);
         assert_simplified_valid(&gpu_data, target, &label);
         assert!(
@@ -610,7 +626,39 @@ fn simplify_target_bounds_gpu_and_parity() {
             "{label}: faces {} outside golden bounds {min_faces}..={max_faces}",
             gpu_data.num_faces()
         );
-        assert_mesh_parity(&label, &gpu_data, &cpu_data);
+        if fixture == "torus.obj" {
+            // Torus target 6 exercises the positive-target fallback extension:
+            // CPU and GPU f32 QEM cost tie paths select different valid
+            // reductions (currently CPU 4V/4F, GPU 5V/6F), so exact backend
+            // mesh parity is not required. Assert deterministic repeated runs
+            // for both backends instead.
+            let (cpu_repeat, _) =
+                run_simplify_example(&cpu_ctx, fixture, target, &format!("{cpu_label} repeat"));
+            assert_eq!(
+                cpu_data.faces(),
+                cpu_repeat.faces(),
+                "{label}: repeated CPU faces"
+            );
+            assert_eq!(
+                cpu_data.positions(),
+                cpu_repeat.positions(),
+                "{label}: repeated CPU positions"
+            );
+            let (gpu_repeat, _) =
+                run_simplify_example(&gpu, fixture, target, &format!("{label} repeat"));
+            assert_eq!(
+                gpu_data.faces(),
+                gpu_repeat.faces(),
+                "{label}: repeated GPU faces"
+            );
+            assert_eq!(
+                gpu_data.positions(),
+                gpu_repeat.positions(),
+                "{label}: repeated GPU positions"
+            );
+        } else {
+            assert_mesh_parity(&label, &gpu_data, &cpu_data);
+        }
     }
 }
 
