@@ -9,8 +9,11 @@
 //!   boundary endpoint is kept.
 //! * Per-edge cost is
 //!   `QEM(e0) + QEM(e1)` evaluated at the placement
-//!   `+ 1e-2 * |v1 - v0|^2`
-//!   `+ 1e-3 * mean_skinny * |v1 - v0|^2`.
+//!   `+ lambda_edge_length * |v1 - v0|^2`
+//!   `+ lambda_skinny * mean_skinny * |v1 - v0|^2`.
+//!   The defaults are `lambda_edge_length = 1e-2` and
+//!   `lambda_skinny = 1e-3`; see
+//!   [`crate::mesh_ops::simplify_mesh_with_options`] for custom weights.
 //!   The skinny term averages `1 - clamp(4*sqrt(3)*area / sum_edge_len^2, 0, 1)`
 //!   over the non-shared incident triangles whose vertex positions are updated
 //!   to the placement. Any incident non-shared triangle whose new normal has a
@@ -18,10 +21,10 @@
 //! * A face barrier: an edge may collapse only when every face incident to
 //!   either endpoint has that edge as its minimum incident cost (bitwise pack
 //!   of `(cost, edge_id)`), so simultaneous collapses are vertex-disjoint.
-//! * The threshold loop starts at `1e-8`; after a pass that removes fewer than
-//!   1% of the faces the threshold is multiplied by 10. A pass removes every
-//!   eligible edge whose cost is at most the threshold, then compacts vertices
-//!   and faces in ascending old-index order.
+//! * The threshold loop starts at `thresh` (default `1e-8`); after a pass that
+//!   removes fewer than 1% of the faces the threshold is multiplied by 10. A
+//!   pass removes every eligible edge whose cost is at most the threshold,
+//!   then compacts vertices and faces in ascending old-index order.
 //!
 //! Unlike the GPU implementation the pass is expressed over dense CPU
 //! adjacency arrays with `rayon` data parallelism. The result is

@@ -72,9 +72,10 @@ impl Mesh {
     /// # Errors
     ///
     /// Returns [`WgMeshError::InvalidInput`] when either slice length is not a
-    /// multiple of three or a coordinate is non-finite, and
+    /// multiple of three or a coordinate is non-finite,
     /// [`WgMeshError::IndexOutOfBounds`] when a face references a missing
-    /// vertex. Propagates backend resolution errors from
+    /// vertex, and [`WgMeshError::LimitExceeded`] when a collection exceeds
+    /// `u32::MAX` elements. Propagates backend resolution errors from
     /// [`Mesh::from_mesh_data`].
     pub fn from_cpu(ctx: &GpuContext, vertices: &[f32], faces: &[u32]) -> Result<Self> {
         let data = MeshData::from_flat(vertices, faces)?;
@@ -135,8 +136,10 @@ impl Mesh {
 
     /// Returns the effective backend that executes operations on this mesh.
     ///
-    /// In M1 this is always [`Backend::Cpu`], including meshes created with an
-    /// auto-selected or GPU context.
+    /// In M1 this is always [`Backend::Cpu`], including meshes created with a
+    /// context whose requested backend is [`Backend::Auto`] and that selected
+    /// a GPU adapter. A context that explicitly requests [`Backend::Gpu`]
+    /// cannot create a mesh in M1.
     pub fn backend(&self) -> Backend {
         self.effective_backend
     }
@@ -208,7 +211,10 @@ impl Mesh {
 
     /// Simplifies the mesh toward `options.target_faces()` using QEM.
     ///
-    /// The default target (`usize::MAX`) is a no-op.
+    /// The default target (`usize::MAX`) is a no-op that preserves the
+    /// original vertex buffer, unreferenced vertices and face order, except
+    /// that repeated-index faces are dropped by the underlying helper before
+    /// the target check.
     ///
     /// # Errors
     ///
@@ -222,7 +228,10 @@ impl Mesh {
     /// Removes faces selected by `face_mask` and compacts surviving vertices.
     ///
     /// `face_mask[i] == true` drops face `i`; surviving faces keep input order
-    /// and surviving vertices are renumbered by ascending old index.
+    /// and surviving vertices are renumbered by ascending old index. This
+    /// polarity matches the reference documented contract; the reference path
+    /// keeps `true` entries internally
+    /// and therefore uses the opposite internal convention.
     ///
     /// # Errors
     ///
@@ -279,7 +288,10 @@ impl Mesh {
         self.run_op(|data| ops::fill_holes(data, &options))
     }
 
-    /// Splits vertices to repair non-manifold edges, keeping every face.
+    /// Splits vertices to repair non-manifold edges, keeping every
+    /// non-degenerate face.
+    ///
+    /// Repeated-index faces are dropped by the underlying helper before repair.
     ///
     /// # Errors
     ///
@@ -317,6 +329,8 @@ impl Mesh {
 
     /// Makes face winding consistent across manifold adjacency, anchored at
     /// each component's minimum-index face; vertices are not compacted.
+    ///
+    /// Repeated-index faces are dropped by the underlying helper.
     ///
     /// # Errors
     ///

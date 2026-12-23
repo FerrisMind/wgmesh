@@ -219,6 +219,16 @@ pub struct RemeshDcMesh {
 ///
 /// Returns a triangle mesh. See the module docs for the algorithm and the
 /// documented degenerate-case assumptions.
+///
+/// # Errors
+///
+/// Returns [`WgMeshError::InvalidInput`] when `options` are invalid
+/// (non-finite center, non-finite or non-positive scale, resolution outside
+/// `2..=4096` or not evenly reducible to the base resolution, negative or
+/// non-finite band or project-back factor, or a grid cube outside finite `f32`
+/// range), when the mesh buffers have lengths that are not multiples of three
+/// or are empty, when a face index is out of range, or when a vertex position
+/// is non-finite.
 pub fn remesh_narrow_band_dc<'mesh>(
     vertices: &'mesh [f32],
     faces: &'mesh [u32],

@@ -23,7 +23,7 @@
 //!   real triangles skip them explicitly.
 //! - All operations are deterministic: results depend only on the input
 //!   buffers (no FxHashMap iteration order leaks into any output, and the
-//!   simplifier is the deterministic the reference QEM port in `geometry::qem`).
+//!   simplifier is the deterministic the reference QEM port in `qem`).
 
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::collections::VecDeque;
@@ -92,10 +92,16 @@ pub fn compact_mesh(vertices: &[f32], faces: &[u32]) -> MeshEditResult {
 
 /// Drop faces selected by `face_mask` and compact the surviving vertices.
 ///
-/// `face_mask` has one entry per face; faces with `face_mask[i] == false` are
-/// kept in input order, then [`compact_mesh`] renumbers the surviving vertices
-/// in ascending old-index order (matching the reference `_remove_faces`). Vertices are
-/// never removed manually: compaction handles unreferenced vertices.
+/// `face_mask` has one entry per face; `face_mask[i] == true` removes face `i`
+/// and faces with `face_mask[i] == false` are kept in input order, then
+/// [`compact_mesh`] renumbers the surviving vertices in ascending old-index
+/// order (matching the reference `_remove_faces`). Vertices are never removed
+/// manually: compaction handles unreferenced vertices.
+///
+/// The `true = remove` polarity matches the reference documented contract.
+/// The reference runtime keeps `true` entries internally (its internal masks
+/// use `true = keep`); this helper intentionally follows the documented
+/// contract instead.
 ///
 /// # Errors
 ///
@@ -804,7 +810,7 @@ pub fn remove_small_connected_components(
 /// first-use order because unions attach the larger root under the smaller
 /// one.
 ///
-/// Out-of-range and degenerate faces are dropped before the repair (they
+/// Out-of-range and repeated-index faces are dropped before the repair (they
 /// cannot participate in manifold adjacency); every other face is kept.
 pub fn repair_non_manifold_edges(vertices: &[f32], faces: &[u32]) -> MeshEditResult {
     let vertex_count = vertices.len() / 3;
@@ -915,7 +921,7 @@ pub fn repair_non_manifold_edges(vertices: &[f32], faces: &[u32]) -> MeshEditRes
 /// anchor-relative winding. Use [`unify_face_orientations_outward`] for the
 /// an extension extension that also orients components outward.
 ///
-/// Out-of-range and degenerate faces are dropped.
+/// Out-of-range and repeated-index faces are dropped.
 pub fn unify_face_orientations(vertices: &[f32], faces: &[u32]) -> Vec<u32> {
     unify_face_orientations_impl(vertices, faces, false)
 }
@@ -1270,9 +1276,9 @@ pub fn remove_degenerate_faces_default(vertices: &[f32], faces: &[u32]) -> MeshE
 /// the reference edge-collapse semantic implemented in [`super::qem`]: per-vertex
 /// face-plane QEM, midpoint / boundary-endpoint placement, flip rejection,
 /// skinny-triangle penalty, the bitwise per-face minimum-cost barrier, and
-/// the reference `1e-8` threshold loop (multiplied by 10 when a pass removes
-/// under 1% of faces). It works on closed manifolds and on the heavily
-/// non-manifold dual-grid sheet soup alike, without panics.
+/// the reference default threshold loop (starting at `1e-8` and multiplied by 10
+/// when a pass removes under 1% of faces). It works on closed manifolds and on
+/// the heavily non-manifold dual-grid sheet soup alike, without panics.
 ///
 /// When the mesh is simplified the result references a compacted vertex
 /// buffer; `vertex_remap` maps new vertex indices back to the input vertex
@@ -1282,9 +1288,10 @@ pub fn remove_degenerate_faces_default(vertices: &[f32], faces: &[u32]) -> MeshE
 ///   simplification.
 /// - `target_faces == 0` (or a mesh without valid faces) yields an empty
 ///   mesh.
-/// - When the face count is already at or below `target_faces`, the mesh is
-///   returned unchanged (original vertices and face order, identity
-///   `vertex_remap`), matching the reference's early return.
+/// - When the valid face count is already at or below `target_faces`, the
+///   remaining valid faces are returned unchanged (original vertices, face
+///   order and identity `vertex_remap`), matching the reference's early return after
+///   invalid-face filtering.
 /// - The simplifier never grows the mesh and is deterministic.
 pub fn simplify_mesh(vertices: &[f32], faces: &[u32], target_faces: usize) -> MeshEditResult {
     super::qem::simplify_cumesh(vertices, faces, target_faces)
@@ -1295,7 +1302,8 @@ pub fn simplify_mesh(vertices: &[f32], faces: &[u32], target_faces: usize) -> Me
 /// Forwards `target_faces`, `thresh`, `lambda_edge_length` and `lambda_skinny`
 /// from `options` to the parameterized the reference QEM port. The default options
 /// reproduce [`simplify_mesh`] with an unlimited target (no-op above any
-/// mesh).
+/// mesh), except that out-of-range and repeated-index faces are still dropped
+/// before the target check.
 ///
 /// # Errors
 ///

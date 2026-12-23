@@ -1352,6 +1352,11 @@ dependencies = [
 [[package]]
 name = "wgmesh"
 version = "0.1.0"
+dependencies = [
+ "wgmesh-core",
+ "wgmesh-cpu",
+ "wgmesh-gpu",
+]
 
 [[package]]
 name = "wgmesh-bvh"

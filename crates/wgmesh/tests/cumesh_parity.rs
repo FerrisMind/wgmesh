@@ -267,6 +267,7 @@ fn cumesh_small_components_use_manifold_adjacency() {
         .expect("remove_small_connected_components failed");
     let data = assert_valid_mesh(&mut split);
     assert_eq!(data.num_vertices(), 3);
+    assert_eq!(data.as_flat_vertices(), &vertices[..9]);
     assert_eq!(data.as_flat_faces(), &[0, 1, 2]);
 
     // T10: keep condition is `>=`, so an area equal to min_area is kept.

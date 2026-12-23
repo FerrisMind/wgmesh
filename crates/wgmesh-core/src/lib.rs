@@ -1,4 +1,7 @@
 //! Core types, errors and contracts for WgMesh.
+//!
+//! This crate is an internal implementation detail. Use the `wgmesh` facade
+//! for the supported public API.
 
 #![forbid(unsafe_code)]
 
