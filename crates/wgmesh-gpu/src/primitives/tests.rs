@@ -7,77 +7,47 @@ use std::path::Path;
 use super::*;
 use crate::{BufferPool, GpuContext, PipelineCache};
 
-/// All WGSL shaders compiled into the crate, with their source for static guard checks.
-const SHADERS: &[(&str, &str)] = &[
-    (
-        "compact_scatter.wgsl",
-        include_str!("../shaders/compact_scatter.wgsl"),
-    ),
-    ("csr_count.wgsl", include_str!("../shaders/csr_count.wgsl")),
-    (
-        "csr_gather.wgsl",
-        include_str!("../shaders/csr_gather.wgsl"),
-    ),
-    (
-        "hash_table.wgsl",
-        include_str!("../shaders/hash_table.wgsl"),
-    ),
-    (
-        "pair_dedup.wgsl",
-        include_str!("../shaders/pair_dedup.wgsl"),
-    ),
-    (
-        "pair_gather.wgsl",
-        include_str!("../shaders/pair_gather.wgsl"),
-    ),
-    (
-        "pair_lookup.wgsl",
-        include_str!("../shaders/pair_lookup.wgsl"),
-    ),
-    (
-        "pair_records.wgsl",
-        include_str!("../shaders/pair_records.wgsl"),
-    ),
-    (
-        "radix_block_prefix.wgsl",
-        include_str!("../shaders/radix_block_prefix.wgsl"),
-    ),
-    (
-        "radix_hist.wgsl",
-        include_str!("../shaders/radix_hist.wgsl"),
-    ),
-    (
-        "radix_reduce_bins.wgsl",
-        include_str!("../shaders/radix_reduce_bins.wgsl"),
-    ),
-    (
-        "radix_scan_bins.wgsl",
-        include_str!("../shaders/radix_scan_bins.wgsl"),
-    ),
-    (
-        "radix_scatter.wgsl",
-        include_str!("../shaders/radix_scatter.wgsl"),
-    ),
-    ("scan.wgsl", include_str!("../shaders/scan.wgsl")),
-    (
-        "segmented_reduce_f32.wgsl",
-        include_str!("../shaders/segmented_reduce_f32.wgsl"),
-    ),
-    (
-        "segmented_reduce_u32.wgsl",
-        include_str!("../shaders/segmented_reduce_u32.wgsl"),
-    ),
-    (
-        "union_find.wgsl",
-        include_str!("../shaders/union_find.wgsl"),
-    ),
-];
+/// Directory containing all WGSL shader sources.
+fn shader_directory() -> std::path::PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("src")
+        .join("shaders")
+}
+
+/// Loads every `*.wgsl` file from `src/shaders` at test runtime, sorted by name.
+///
+/// Discovery is dynamic so shader files added by later features are guarded
+/// automatically without maintaining a hard-coded list.
+fn all_wgsl_shaders() -> Vec<(String, String)> {
+    let dir = shader_directory();
+    let mut paths: Vec<std::path::PathBuf> = fs::read_dir(&dir)
+        .expect("shader directory must be readable")
+        .map(|entry| {
+            entry
+                .expect("shader directory entry must be readable")
+                .path()
+        })
+        .filter(|path| path.extension().and_then(|ext| ext.to_str()) == Some("wgsl"))
+        .collect();
+    paths.sort();
+    paths
+        .into_iter()
+        .map(|path| {
+            let name = path
+                .file_name()
+                .expect("shader path has a file name")
+                .to_string_lossy()
+                .into_owned();
+            let source = fs::read_to_string(&path)
+                .unwrap_or_else(|err| panic!("failed to read {name}: {err}"));
+            (name, source)
+        })
+        .collect()
+}
 
 #[test]
 fn shader_directory_matches_guard_list() {
-    let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("src")
-        .join("shaders");
+    let dir = shader_directory();
     let mut actual = Vec::new();
     for entry in fs::read_dir(&dir).expect("shader directory must be readable") {
         let entry = entry.expect("shader directory entry must be readable");
@@ -88,19 +58,33 @@ fn shader_directory_matches_guard_list() {
     }
     actual.sort();
 
-    let mut listed: Vec<String> = SHADERS.iter().map(|(name, _)| (*name).to_owned()).collect();
-    listed.sort();
+    let shaders = all_wgsl_shaders();
+    let names: Vec<String> = shaders.iter().map(|(name, _)| name.clone()).collect();
     assert_eq!(
-        listed, actual,
-        "guard shader list must match src/shaders/*.wgsl exactly"
+        names, actual,
+        "guard sources must match src/shaders/*.wgsl exactly"
     );
-    assert_eq!(listed.len(), 17, "expected 17 shader files");
+    assert!(
+        names.len() >= 17,
+        "expected at least the 17 baseline shader files, found {}",
+        names.len()
+    );
+    let mut unique = names.clone();
+    unique.sort();
+    unique.dedup();
+    assert_eq!(unique.len(), names.len(), "duplicate shader names");
+    for (name, source) in &shaders {
+        assert!(
+            !source.trim().is_empty(),
+            "{name}: shader source must not be empty"
+        );
+    }
 }
 
 #[test]
 fn all_wgsl_shaders_meet_constraints() {
-    for &(file, source) in SHADERS {
-        let errors = shader_guard_errors(source);
+    for (file, source) in all_wgsl_shaders() {
+        let errors = shader_guard_errors(&source);
         assert!(
             errors.is_empty(),
             "{file}: shader guard violations: {errors:?}"

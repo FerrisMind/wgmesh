@@ -216,3 +216,52 @@ fn geometry_compute_with_cached_connectivity_matches_convenience() {
     let mismatch = compute_with_connectivity(&data, &other_connectivity);
     assert!(matches!(mismatch, Err(WgMeshError::InternalError(_))));
 }
+
+#[test]
+fn backend_constructor_accepts_parts() {
+    let geometry = Geometry::new(
+        vec![1.5, 2.5],
+        vec![[0.0, 0.0, 1.0], [0.0, 1.0, 0.0]],
+        vec![[0.0, 0.0, 1.0], [0.0, 1.0, 0.0], [1.0, 0.0, 0.0]],
+    )
+    .expect("matching lengths are valid");
+
+    assert_eq!(geometry.face_areas(), &[1.5, 2.5]);
+    assert_eq!(geometry.face_normals(), &[[0.0, 0.0, 1.0], [0.0, 1.0, 0.0]]);
+    assert_eq!(
+        geometry.vertex_normals(),
+        &[[0.0, 0.0, 1.0], [0.0, 1.0, 0.0], [1.0, 0.0, 0.0]]
+    );
+}
+
+#[test]
+fn backend_constructor_rejects_mismatched_face_lengths() {
+    let err = Geometry::new(vec![1.0, 2.0], vec![[0.0, 0.0, 1.0]], Vec::new())
+        .expect_err("face areas and normals must have equal length");
+    assert!(matches!(err, WgMeshError::InvalidInput(_)));
+    assert!(err.to_string().contains("face areas"));
+}
+
+#[test]
+fn backend_constructor_accepts_empty() {
+    let geometry =
+        Geometry::new(Vec::new(), Vec::new(), Vec::new()).expect("empty geometry is valid");
+    assert!(geometry.face_areas().is_empty());
+    assert!(geometry.face_normals().is_empty());
+    assert!(geometry.vertex_normals().is_empty());
+    assert_eq!(geometry, Geometry::default());
+}
+
+#[test]
+fn backend_constructor_matches_computed_geometry() {
+    let data = cube();
+    let computed = compute(&data).expect("cube is valid");
+    let rebuilt = Geometry::new(
+        computed.face_areas().to_vec(),
+        computed.face_normals().to_vec(),
+        computed.vertex_normals().to_vec(),
+    )
+    .expect("computed parts are valid backend input");
+
+    assert_eq!(rebuilt, computed);
+}
