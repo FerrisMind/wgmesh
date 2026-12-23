@@ -116,6 +116,24 @@ fn torus(segments: u32, rings: u32) -> MeshData {
     mesh(positions, faces)
 }
 
+fn fan_mesh(vertex_count: u32, face_count: u32) -> MeshData {
+    let mut positions = Vec::with_capacity(vertex_count as usize);
+    for index in 0..vertex_count {
+        let value = index as f32;
+        positions.push([
+            value * 0.1,
+            (value * 0.7).sin() * 0.2,
+            (value * 1.3).cos() * 0.3,
+        ]);
+    }
+    let mut faces = Vec::with_capacity(face_count as usize);
+    for index in 0..face_count {
+        let tip = 2 + index % (vertex_count - 2);
+        faces.push([0, 1, tip]);
+    }
+    mesh(positions, faces)
+}
+
 fn assert_connectivity_matches_cpu(mesh: &MeshData, label: &str) {
     let ctx = gpu_context().expect("GPU context required for connectivity comparison");
     let mut executor = GpuExecutor::new(&ctx).expect("executor");
@@ -310,6 +328,18 @@ fn oversized_edge_dispatch_returns_limit_exceeded() {
         .connectivity(&gpu_mesh)
         .expect_err("oversized dispatch must fail");
     assert!(matches!(err, WgMeshError::LimitExceeded(_)), "{err}");
+}
+
+#[test]
+fn boundary_vertex_face_slot_counts_around_64_match_cpu() {
+    // Face slots are multiples of three, so 63 and 66 straddle the 64
+    // workgroup boundary; vertex and face counts hit 63, 64 and 65 directly.
+    for (vertices, faces) in [(63u32, 21u32), (64, 22), (65, 63), (65, 64), (65, 65)] {
+        let data = fan_mesh(vertices, faces);
+        assert_eq!(data.positions().len(), vertices as usize);
+        assert_eq!(data.faces().len(), faces as usize);
+        assert_connectivity_matches_cpu(&data, &format!("fan v{vertices} f{faces}"));
+    }
 }
 
 #[test]

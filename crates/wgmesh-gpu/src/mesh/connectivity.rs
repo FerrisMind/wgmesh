@@ -254,6 +254,12 @@ fn validate_blocks(ctx: &GpuContext, n: u32, what: &str) -> Result<u32> {
 fn validate_mesh_shape(ctx: &GpuContext, mesh: &super::GpuMeshData) -> Result<u32> {
     // Touch the context first so CPU contexts fail with BackendUnsupported.
     let limits = ctx.limits()?;
+    if mesh.face_count() > 0 && mesh.vertex_count() == 0 {
+        return Err(WgMeshError::InvalidInput(format!(
+            "mesh has {} faces but no vertices",
+            mesh.face_count()
+        )));
+    }
     if mesh.face_count() > u32::MAX / 3 {
         return Err(WgMeshError::LimitExceeded(format!(
             "face count {} exceeds u32 edge-slot limits",
@@ -274,6 +280,41 @@ fn validate_mesh_shape(ctx: &GpuContext, mesh: &super::GpuMeshData) -> Result<u3
         )));
     }
     Ok(max_slots)
+}
+
+fn zero_u32_buffer(pool: &mut BufferPool) -> Result<wgpu::Buffer> {
+    pool.upload(&[0u32])
+}
+
+/// Explicitly zero owned count slots on shortcut paths so reused counts
+/// buffers never retain stale values.
+fn zero_counts_slots(ctx: &GpuContext, counts: &wgpu::Buffer, slots: &[usize]) -> Result<()> {
+    let _ = ctx.limits()?;
+    for &slot in slots {
+        if slot >= COUNTS_LEN {
+            return Err(WgMeshError::InvalidInput(format!(
+                "counts slot {slot} is outside the {COUNTS_LEN}-slot counts contract"
+            )));
+        }
+        let offset = u64::try_from(slot)
+            .ok()
+            .and_then(|slot| slot.checked_mul(4))
+            .ok_or_else(|| WgMeshError::LimitExceeded("counts slot offset overflow".to_owned()))?;
+        if offset + 4 > counts.size() {
+            return Err(WgMeshError::InvalidInput(format!(
+                "counts slot {slot} exceeds counts buffer size {}",
+                counts.size()
+            )));
+        }
+    }
+    let queue = ctx.queue()?;
+    for &slot in slots {
+        let offset = u64::try_from(slot)
+            .map_err(|_| WgMeshError::LimitExceeded("counts slot offset overflow".to_owned()))?
+            * 4;
+        queue.write_buffer(counts, offset, &[0u8; 4]);
+    }
+    Ok(())
 }
 
 struct Temps {
@@ -538,12 +579,11 @@ fn encode_edges(
 ) -> Result<GpuEdges> {
     let max_slots = validate_mesh_shape(ctx, mesh)?;
     if max_slots == 0 {
-        let offsets = pool.upload(&[0u32])?;
-        let minimal = pool.acquire(BufferKind::Storage, 4)?;
+        zero_counts_slots(ctx, counts, &[COUNT_EDGE_COUNT])?;
         return Ok(GpuEdges {
-            edge_endpoints: minimal.clone(),
-            face2edge: minimal,
-            edge_prefix: offsets,
+            edge_endpoints: zero_u32_buffer(pool)?,
+            face2edge: zero_u32_buffer(pool)?,
+            edge_prefix: zero_u32_buffer(pool)?,
             max_slots: 0,
             counts: counts.clone(),
             passes: PassStats::new(),
@@ -741,7 +781,7 @@ pub(crate) fn build_edges(
     cache: &mut PipelineCache,
     mesh: &super::GpuMeshData,
 ) -> Result<GpuEdges> {
-    let counts = init_counts(pool)?;
+    let counts = init_counts_for_mesh(pool, mesh)?;
     encode_edges(ctx, pool, cache, mesh, &counts)
 }
 
@@ -783,7 +823,7 @@ pub(crate) fn build_vert2face(
             .checked_add(1)
             .ok_or_else(|| WgMeshError::LimitExceeded("vertex count overflow".to_owned()))?;
         let offsets = pool.acquire(BufferKind::Storage, u64::from(offsets_len) * 4)?;
-        let indices = pool.acquire(BufferKind::Storage, 4)?;
+        let indices = zero_u32_buffer(pool)?;
         let mut temps = Temps::new();
         let device = ctx.device()?;
         let queue = ctx.queue()?;
@@ -970,7 +1010,7 @@ pub(crate) fn build_vert2edge(
             .checked_add(1)
             .ok_or_else(|| WgMeshError::LimitExceeded("vertex count overflow".to_owned()))?;
         let offsets = pool.acquire(BufferKind::Storage, u64::from(offsets_len) * 4)?;
-        let indices = pool.acquire(BufferKind::Storage, 4)?;
+        let indices = zero_u32_buffer(pool)?;
         let mut temps = Temps::new();
         let device = ctx.device()?;
         let queue = ctx.queue()?;
@@ -1150,21 +1190,23 @@ pub(crate) fn build_edge_adjacency(
     let max_slots = validate_mesh_shape(ctx, mesh)?;
     let mut passes = PassStats::new();
     if max_slots == 0 {
-        let offsets = pool.upload(&[0u32])?;
-        let minimal = pool.acquire(BufferKind::Storage, 4)?;
-        let zero = pool.upload(&[0u32])?;
+        zero_counts_slots(
+            ctx,
+            counts,
+            &[COUNT_BOUNDARY_COUNT, COUNT_MANIFOLD_FACE_ADJ],
+        )?;
         return Ok(GpuEdgeAdjacency {
-            edge_face_counts: zero.clone(),
+            edge_face_counts: zero_u32_buffer(pool)?,
             edge2face: GpuCsr {
-                offsets,
-                indices: minimal.clone(),
+                offsets: zero_u32_buffer(pool)?,
+                indices: zero_u32_buffer(pool)?,
                 row_capacity: 0,
                 index_capacity: 0,
             },
-            boundaries: minimal.clone(),
-            boundary_prefix: zero.clone(),
-            manifold_face_adj: minimal,
-            manifold_face_prefix: zero,
+            boundaries: zero_u32_buffer(pool)?,
+            boundary_prefix: zero_u32_buffer(pool)?,
+            manifold_face_adj: zero_u32_buffer(pool)?,
+            manifold_face_prefix: zero_u32_buffer(pool)?,
             passes,
         });
     }
@@ -1173,7 +1215,9 @@ pub(crate) fn build_edge_adjacency(
     let device = ctx.device()?;
     let queue = ctx.queue()?;
 
-    let edge_face_counts = temps.acquire(pool, (u64::from(max_slots) + 1) * 4)?;
+    // Returned in GpuEdgeAdjacency, so it must stay owned rather than be
+    // released back to the pool with the temporary scratch buffers.
+    let edge_face_counts = pool.acquire(BufferKind::Storage, (u64::from(max_slots) + 1) * 4)?;
     let offsets = pool.acquire(BufferKind::Storage, (u64::from(max_slots) + 1) * 4)?;
     let edge2face_values_persistent =
         pool.acquire(BufferKind::Storage, u64::from(max_slots) * 4)?;
@@ -1498,15 +1542,24 @@ pub(crate) fn build_vertex_adjacency(
     let max_slots = validate_mesh_shape(ctx, mesh)?;
     let mut passes = PassStats::new();
     if max_slots == 0 {
+        zero_counts_slots(ctx, counts, &[COUNT_MANIFOLD_BOUND_ADJ])?;
         let offsets_len = vertex_count
             .checked_add(1)
             .ok_or_else(|| WgMeshError::LimitExceeded("vertex count overflow".to_owned()))?;
         let offsets = pool.acquire(BufferKind::Storage, u64::from(offsets_len) * 4)?;
-        let indices = pool.acquire(BufferKind::Storage, 4)?;
-        let vert_is_boundary = pool.acquire(BufferKind::Storage, u64::from(vertex_count) * 4)?;
-        let vert_is_manifold = pool.acquire(BufferKind::Storage, u64::from(vertex_count) * 4)?;
-        let manifold_bound_adj = pool.acquire(BufferKind::Storage, 4)?;
-        let manifold_bound_prefix = pool.acquire(BufferKind::Storage, 4)?;
+        let indices = zero_u32_buffer(pool)?;
+        let vert_is_boundary = if vertex_count == 0 {
+            zero_u32_buffer(pool)?
+        } else {
+            pool.acquire(BufferKind::Storage, u64::from(vertex_count) * 4)?
+        };
+        let vert_is_manifold = if vertex_count == 0 {
+            zero_u32_buffer(pool)?
+        } else {
+            pool.acquire(BufferKind::Storage, u64::from(vertex_count) * 4)?
+        };
+        let manifold_bound_adj = zero_u32_buffer(pool)?;
+        let manifold_bound_prefix = zero_u32_buffer(pool)?;
         let mut temps = Temps::new();
         let device = ctx.device()?;
         let queue = ctx.queue()?;
@@ -1918,7 +1971,8 @@ pub(crate) fn build_components(
 ) -> Result<(GpuComponentIds, PassStats)> {
     let mut passes = PassStats::new();
     if max_nodes == 0 {
-        let ids = pool.acquire(BufferKind::Storage, 4)?;
+        zero_counts_slots(ctx, counts, &[count_slot])?;
+        let ids = zero_u32_buffer(pool)?;
         return Ok((GpuComponentIds { ids, capacity: 0 }, passes));
     }
     let mut temps = Temps::new();
@@ -2143,11 +2197,14 @@ pub(crate) fn build_boundary_loops(
     let max_slots = validate_mesh_shape(ctx, mesh)?;
     let mut passes = PassStats::new();
     if max_slots == 0 {
-        let offsets = pool.upload(&[0u32])?;
-        let minimal = pool.acquire(BufferKind::Storage, 4)?;
+        zero_counts_slots(
+            ctx,
+            counts,
+            &[COUNT_BOUNDARY_LOOPS, COUNT_BOUNDARY_LOOP_EDGES],
+        )?;
         return Ok(GpuBoundaryLoops {
-            offsets,
-            edges: minimal,
+            offsets: zero_u32_buffer(pool)?,
+            edges: zero_u32_buffer(pool)?,
             offsets_capacity: 1,
             edges_capacity: 0,
             passes,
@@ -2681,18 +2738,17 @@ pub(crate) fn build_connectivity(
 
 fn empty_gpu_connectivity(pool: &mut BufferPool) -> Result<GpuConnectivity> {
     let counts = init_counts(pool)?;
-    let offsets_one = pool.upload(&[0u32])?;
-    let minimal = pool.acquire(BufferKind::Storage, 4)?;
-    let zero = pool.upload(&[0u32])?;
+    let offsets_one = zero_u32_buffer(pool)?;
+    let zero = zero_u32_buffer(pool)?;
     let empty_csr = || GpuCsr {
         offsets: offsets_one.clone(),
-        indices: minimal.clone(),
+        indices: zero.clone(),
         row_capacity: 0,
         index_capacity: 0,
     };
     let edges = GpuEdges {
-        edge_endpoints: minimal.clone(),
-        face2edge: minimal.clone(),
+        edge_endpoints: zero.clone(),
+        face2edge: zero.clone(),
         edge_prefix: zero.clone(),
         max_slots: 0,
         counts: counts.clone(),
@@ -2706,30 +2762,30 @@ fn empty_gpu_connectivity(pool: &mut BufferPool) -> Result<GpuConnectivity> {
         edge_face_counts: zero.clone(),
         edge2face: GpuCsr {
             offsets: offsets_one.clone(),
-            indices: minimal.clone(),
+            indices: zero.clone(),
             row_capacity: 0,
             index_capacity: 0,
         },
-        boundaries: minimal.clone(),
+        boundaries: zero.clone(),
         boundary_prefix: zero.clone(),
-        vert_is_boundary: minimal.clone(),
-        vert_is_manifold: minimal.clone(),
+        vert_is_boundary: zero.clone(),
+        vert_is_manifold: zero.clone(),
         vert2bound: empty_csr(),
-        manifold_face_adj: minimal.clone(),
+        manifold_face_adj: zero.clone(),
         manifold_face_prefix: zero.clone(),
-        manifold_bound_adj: minimal.clone(),
+        manifold_bound_adj: zero.clone(),
         manifold_bound_prefix: zero.clone(),
         face_components: GpuComponentIds {
-            ids: minimal.clone(),
+            ids: zero.clone(),
             capacity: 0,
         },
         boundary_components: GpuComponentIds {
-            ids: minimal.clone(),
+            ids: zero.clone(),
             capacity: 0,
         },
         boundary_loops: GpuBoundaryLoops {
             offsets: offsets_one.clone(),
-            edges: minimal.clone(),
+            edges: zero.clone(),
             offsets_capacity: 1,
             edges_capacity: 0,
             passes: PassStats::new(),
@@ -2858,5 +2914,206 @@ impl super::GpuExecutor {
         }
         let gpu = build_connectivity(&ctx, &mut self.pool, &mut self.cache, mesh)?;
         read_connectivity(&mut self.pool, &gpu)
+    }
+}
+
+#[cfg(test)]
+mod helper_contract_tests {
+    use super::*;
+    use crate::mesh::GpuMeshData;
+    use wgmesh_core::{Backend, MeshData, WgMeshError};
+
+    fn gpu_context() -> Option<GpuContext> {
+        match wgmesh_gpu_testkit::TestGpu::new(wgpu::Backends::PRIMARY) {
+            Ok(probe) => {
+                drop(probe);
+                Some(GpuContext::new(Backend::Auto).expect("context init"))
+            }
+            Err(err) if std::env::var_os("WGMESH_REQUIRE_GPU").is_some() => {
+                panic!("GPU required but testkit initialization failed: {err}");
+            }
+            Err(WgMeshError::NoAdapter(_)) => None,
+            Err(other) => panic!("unexpected testkit error: {other}"),
+        }
+    }
+
+    #[test]
+    fn build_edges_counts_carry_mesh_metadata() {
+        let Some(ctx) = gpu_context() else {
+            return;
+        };
+        let mut pool = BufferPool::from_context(&ctx).expect("pool");
+        let mut cache = PipelineCache::new(ctx.device().expect("device"));
+        let cpu = MeshData::new(vec![[0.0; 3]; 6], vec![[0, 1, 2], [3, 4, 5]]).expect("mesh");
+        let mesh = GpuMeshData::upload(&ctx, &cpu).expect("upload");
+        let edges = build_edges(&ctx, &mut pool, &mut cache, &mesh).expect("edges");
+        let raw = pool
+            .readback::<u32>(&edges.counts, COUNTS_LEN)
+            .expect("counts");
+        assert_eq!(raw[COUNT_EDGE_COUNT], 6);
+        assert_eq!(raw[COUNT_FACE_TOTAL], 2);
+        assert_eq!(raw[COUNT_VERTEX_TOTAL], 6);
+
+        let empty = GpuMeshData::upload(&ctx, &MeshData::default()).expect("empty upload");
+        let empty_edges = build_edges(&ctx, &mut pool, &mut cache, &empty).expect("empty edges");
+        let raw = pool
+            .readback::<u32>(&empty_edges.counts, COUNTS_LEN)
+            .expect("empty counts");
+        assert!(raw.iter().all(|&value| value == 0), "{raw:?}");
+    }
+
+    #[test]
+    fn empty_shortcuts_zero_owned_counts_and_initialize_outputs() {
+        let Some(ctx) = gpu_context() else {
+            return;
+        };
+        let mut pool = BufferPool::from_context(&ctx).expect("pool");
+        let mut cache = PipelineCache::new(ctx.device().expect("device"));
+        let cpu = MeshData::new(vec![[0.0; 3]; 3], Vec::new()).expect("isolated mesh");
+        let mesh = GpuMeshData::upload(&ctx, &cpu).expect("upload");
+        let queue = ctx.queue().expect("queue");
+
+        let stale_counts = init_counts_for_mesh(&mut pool, &mesh).expect("stale counts");
+        queue.write_buffer(&stale_counts, (COUNT_EDGE_COUNT as u64) * 4, &[0xFF; 4]);
+        let _ = encode_edges(&ctx, &mut pool, &mut cache, &mesh, &stale_counts).expect("edges");
+        let raw = pool
+            .readback::<u32>(&stale_counts, COUNTS_LEN)
+            .expect("stale edge counts");
+        assert_eq!(raw[COUNT_EDGE_COUNT], 0);
+        assert_eq!(raw[COUNT_FACE_TOTAL], 0);
+        assert_eq!(raw[COUNT_VERTEX_TOTAL], 3);
+
+        let edges = build_edges(&ctx, &mut pool, &mut cache, &mesh).expect("edges");
+        let counts = &edges.counts;
+        for slot in [
+            COUNT_BOUNDARY_COUNT,
+            COUNT_FACE_COMPONENTS,
+            COUNT_BOUNDARY_COMPONENTS,
+            COUNT_BOUNDARY_LOOPS,
+            COUNT_BOUNDARY_LOOP_EDGES,
+            COUNT_MANIFOLD_FACE_ADJ,
+            COUNT_MANIFOLD_BOUND_ADJ,
+        ] {
+            queue.write_buffer(counts, (slot as u64) * 4, &[0xFF; 4]);
+        }
+
+        let vert2edge =
+            build_vert2edge(&ctx, &mut pool, &mut cache, &mesh, &edges, counts).expect("vert2edge");
+        let edge_adjacency =
+            build_edge_adjacency(&ctx, &mut pool, &mut cache, &mesh, &edges, counts)
+                .expect("edge adjacency");
+        let vertex_adjacency = build_vertex_adjacency(
+            &ctx,
+            &mut pool,
+            &mut cache,
+            &mesh,
+            &edges,
+            &edge_adjacency,
+            &vert2edge.csr,
+            counts,
+        )
+        .expect("vertex adjacency");
+        let (face_components, _) = build_components(
+            &ctx,
+            &mut pool,
+            &mut cache,
+            0,
+            &edge_adjacency.manifold_face_adj,
+            0,
+            COUNT_MANIFOLD_FACE_ADJ,
+            COUNT_FACE_TOTAL,
+            COUNT_FACE_COMPONENTS,
+            counts,
+        )
+        .expect("face components");
+        assert_eq!(face_components.capacity, 0);
+        let (boundary_components, _) = build_components(
+            &ctx,
+            &mut pool,
+            &mut cache,
+            0,
+            &vertex_adjacency.manifold_bound_adj,
+            0,
+            COUNT_MANIFOLD_BOUND_ADJ,
+            COUNT_BOUNDARY_COUNT,
+            COUNT_BOUNDARY_COMPONENTS,
+            counts,
+        )
+        .expect("boundary components");
+        assert_eq!(boundary_components.capacity, 0);
+        let loops = build_boundary_loops(
+            &ctx,
+            &mut pool,
+            &mut cache,
+            &mesh,
+            &edges,
+            &edge_adjacency,
+            &vertex_adjacency,
+            &boundary_components,
+            counts,
+        )
+        .expect("boundary loops");
+
+        let raw = pool.readback::<u32>(counts, COUNTS_LEN).expect("counts");
+        for (slot, &value) in raw.iter().take(8).enumerate() {
+            assert_eq!(value, 0, "count slot {slot} must be zero");
+        }
+        assert_eq!(raw[COUNT_FACE_TOTAL], 0);
+        assert_eq!(raw[COUNT_VERTEX_TOTAL], 3);
+
+        for (buffer, label) in [
+            (&edge_adjacency.edge_face_counts, "edge face counts"),
+            (&edge_adjacency.edge2face.offsets, "edge2face offsets"),
+            (&edge_adjacency.boundaries, "boundaries"),
+            (&edge_adjacency.boundary_prefix, "boundary prefix"),
+            (&edge_adjacency.manifold_face_adj, "manifold face adj"),
+            (&vertex_adjacency.manifold_bound_adj, "manifold bound adj"),
+            (
+                &vertex_adjacency.manifold_bound_prefix,
+                "manifold bound prefix",
+            ),
+            (&loops.offsets, "loop offsets"),
+            (&loops.edges, "loop edges"),
+        ] {
+            assert!(buffer.size() >= 4, "{label} must be initialized");
+            assert_eq!(
+                pool.readback::<u32>(buffer, 1).expect(label),
+                vec![0],
+                "{label} must be zero"
+            );
+        }
+
+        let empty = GpuMeshData::upload(&ctx, &MeshData::default()).expect("empty upload");
+        let gpu = build_connectivity(&ctx, &mut pool, &mut cache, &empty).expect("empty pipeline");
+        let raw = pool
+            .readback::<u32>(&gpu.counts, COUNTS_LEN)
+            .expect("empty pipeline counts");
+        assert!(raw.iter().all(|&value| value == 0), "{raw:?}");
+    }
+
+    #[test]
+    fn face_without_vertices_is_rejected() {
+        let Some(ctx) = gpu_context() else {
+            return;
+        };
+        let mut pool = BufferPool::from_context(&ctx).expect("pool");
+        let mut cache = PipelineCache::new(ctx.device().expect("device"));
+        let mesh = GpuMeshData::from_buffers(
+            pool.upload(&[0u32]).expect("positions"),
+            pool.upload(&[[0u32, 1, 2, 0]]).expect("faces"),
+            0,
+            1,
+        )
+        .expect("from_buffers");
+        let err = match build_edges(&ctx, &mut pool, &mut cache, &mesh) {
+            Ok(_) => panic!("faces without vertices must fail"),
+            Err(err) => err,
+        };
+        assert!(matches!(err, WgMeshError::InvalidInput(_)), "{err}");
+        let err = match build_connectivity(&ctx, &mut pool, &mut cache, &mesh) {
+            Ok(_) => panic!("faces without vertices must fail"),
+            Err(err) => err,
+        };
+        assert!(matches!(err, WgMeshError::InvalidInput(_)), "{err}");
     }
 }
