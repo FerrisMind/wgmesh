@@ -474,6 +474,7 @@ fn encode_edge_lex_sort(
     cache: &mut PipelineCache,
     encoder: &mut wgpu::CommandEncoder,
     temps: &mut Temps,
+    scratch: &mut RadixScratch,
     raw_min: &wgpu::Buffer,
     raw_max: &wgpu::Buffer,
     slot_ids: &wgpu::Buffer,
@@ -484,10 +485,13 @@ fn encode_edge_lex_sort(
     n: u32,
     passes: &mut PassStats,
 ) -> Result<()> {
-    let mut scratch = RadixScratch::new(pool, n)?;
-    let result = (|| -> Result<()> {
+    // `scratch` stays owned by the caller and is released only after the
+    // enclosing command buffer is submitted. Returning its uniform parameter
+    // buffers to the pool earlier lets later `temps.uniform` uploads overwrite
+    // them via `queue.write_buffer` before the radix dispatches execute.
+    {
         // Pass 1 sorts by max (low word) carrying original slot ids.
-        encode_radix_sort_pairs(ctx, cache, encoder, raw_max, slot_ids, &mut scratch)?;
+        encode_radix_sort_pairs(ctx, cache, encoder, raw_max, slot_ids, scratch)?;
         passes.record(4 * 5);
         // Gather min keys in max-sorted order.
         let params = EdgeParams {
@@ -523,14 +527,7 @@ fn encode_edge_lex_sort(
         passes.record(1);
         // Pass 2 sorts by min (high word) carrying the max-ordered slot ids.
         let order_input = scratch.values_a.clone();
-        encode_radix_sort_pairs(
-            ctx,
-            cache,
-            encoder,
-            min_reordered,
-            &order_input,
-            &mut scratch,
-        )?;
+        encode_radix_sort_pairs(ctx, cache, encoder, min_reordered, &order_input, scratch)?;
         passes.record(4 * 5);
         // Copy sorted min keys out of scratch.keys_a into the persistent buffer.
         encoder.copy_buffer_to_buffer(&scratch.keys_a, 0, sorted_min, 0, u64::from(n) * 4);
@@ -561,10 +558,8 @@ fn encode_edge_lex_sort(
         gather_result?;
         passes.record(1);
         encoder.copy_buffer_to_buffer(&scratch.values_a, 0, final_order, 0, u64::from(n) * 4);
-        Ok(())
-    })();
-    scratch.release(pool);
-    result
+    }
+    Ok(())
 }
 
 /// Encode the undirected edge expansion, lexicographic sort, dedup prefix and
@@ -608,7 +603,23 @@ fn encode_edges(
     let run_flags = temps.acquire(pool, u64::from(max_slots) * 4)?;
 
     let scan_scratch = ScanScratch::new(pool, max_slots)?;
-    let scan_params = temps.uniform(pool, &ScanParams::new(max_slots, true))?;
+    let mut radix_scratch = match RadixScratch::new(pool, max_slots) {
+        Ok(scratch) => scratch,
+        Err(err) => {
+            scan_scratch.release(pool);
+            temps.release(pool);
+            return Err(err);
+        }
+    };
+    let scan_params = match temps.uniform(pool, &ScanParams::new(max_slots, true)) {
+        Ok(params) => params,
+        Err(err) => {
+            scan_scratch.release(pool);
+            radix_scratch.release(pool);
+            temps.release(pool);
+            return Err(err);
+        }
+    };
     let scan_result = (|| -> Result<()> {
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
             label: Some("wgmesh-mesh-edges"),
@@ -653,6 +664,7 @@ fn encode_edges(
             cache,
             &mut encoder,
             &mut temps,
+            &mut radix_scratch,
             &raw_min,
             &raw_max,
             &slot_ids,
@@ -760,6 +772,7 @@ fn encode_edges(
         Ok(())
     })();
     scan_scratch.release(pool);
+    radix_scratch.release(pool);
     temps.release(pool);
     scan_result?;
     Ok(GpuEdges {
