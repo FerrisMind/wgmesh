@@ -4,9 +4,19 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
-description = "WgMesh wgmesh-gpu crate"
+description = "wgpu context, buffer pool, pipeline cache and WGSL primitives for WgMesh"
 
 [lints]
 workspace = true
 
 [dependencies]
+wgmesh-core.workspace = true
+wgpu.workspace = true
+pollster.workspace = true
+bytemuck.workspace = true
+rustc-hash.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+wgmesh-gpu-testkit.workspace = true
+rustc-hash.workspace = true
