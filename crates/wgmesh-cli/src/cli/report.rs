@@ -1,0 +1,98 @@
+//! Shared reporting helpers: backend names, JSON output and sanitized paths.
+
+use std::io::{self, Write};
+use std::path::Path;
+use std::time::Duration;
+
+use serde::Serialize;
+use wgmesh::{Backend, Mesh, OpStats, WgMeshError};
+
+/// Returns the sanitized display name of `path` without directory components.
+///
+/// Emitted diagnostics never include absolute or parent directory paths.
+pub fn file_name(path: &Path) -> String {
+    path.file_name().map_or_else(
+        || "<unnamed>".to_owned(),
+        |name| name.to_string_lossy().into_owned(),
+    )
+}
+
+/// Returns the stable lowercase name of a backend.
+pub fn backend_name(backend: Backend) -> &'static str {
+    match backend {
+        Backend::Auto => "auto",
+        Backend::Gpu(_) => "gpu",
+        Backend::Cpu => "cpu",
+    }
+}
+
+/// Converts a duration to milliseconds rounded to microsecond precision.
+pub fn elapsed_ms(duration: Duration) -> f64 {
+    (duration.as_secs_f64() * 1_000_000.0).round() / 1_000.0
+}
+
+/// Creates an I/O error prefixed with only the sanitized file name.
+pub fn io_error(name: &str, error: io::Error) -> WgMeshError {
+    WgMeshError::IoError(io::Error::new(error.kind(), format!("{name}: {error}")))
+}
+
+/// Serializes `report` as one JSON object on stdout.
+///
+/// # Errors
+///
+/// Returns [`WgMeshError::InternalError`] if serialization fails and
+/// [`WgMeshError::IoError`] if writing stdout fails.
+pub fn print_json<T: Serialize>(report: &T) -> Result<(), WgMeshError> {
+    let line = serde_json::to_string(report)
+        .map_err(|error| WgMeshError::InternalError(format!("failed to encode JSON: {error}")))?;
+    let mut stdout = io::stdout().lock();
+    writeln!(stdout, "{line}").map_err(|error| io_error("stdout", error))
+}
+
+/// Writes a text line to stdout.
+///
+/// # Errors
+///
+/// Returns [`WgMeshError::IoError`] if writing stdout fails.
+pub fn print_line(text: &str) -> Result<(), WgMeshError> {
+    let mut stdout = io::stdout().lock();
+    writeln!(stdout, "{text}").map_err(|error| io_error("stdout", error))
+}
+
+/// Reports verbose diagnostics on stderr when `verbose` is enabled.
+pub fn verbose(verbose: bool, message: impl AsRef<str>) {
+    if verbose {
+        eprintln!("wgmesh: {}", message.as_ref());
+    }
+}
+
+/// Flattened per-operation statistics shared by command reports.
+#[derive(Debug, Serialize)]
+pub struct OpStatsReport {
+    /// Effective backend that executed the operation.
+    pub backend: String,
+    /// Backend originally requested on the command line.
+    pub requested_backend: String,
+    /// Adapter name, or `null` for CPU execution.
+    pub adapter: Option<String>,
+    /// Processing stages executed by the operation.
+    pub stages: u32,
+    /// GPU compute dispatches issued by the operation.
+    pub dispatches: u32,
+    /// Wall-clock duration in milliseconds.
+    pub elapsed_ms: f64,
+}
+
+impl OpStatsReport {
+    /// Builds a report from `mesh` and operation statistics.
+    pub fn new(mesh: &Mesh, stats: &OpStats) -> Self {
+        Self {
+            backend: backend_name(stats.backend()).to_owned(),
+            requested_backend: backend_name(mesh.requested_backend()).to_owned(),
+            adapter: stats.adapter_name().map(str::to_owned),
+            stages: stats.stages(),
+            dispatches: stats.dispatches(),
+            elapsed_ms: elapsed_ms(stats.elapsed()),
+        }
+    }
+}

@@ -14,3 +14,8 @@ path = "src/main.rs"
 workspace = true
 
 [dependencies]
+wgmesh.workspace = true
+clap.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tracing.workspace = true
