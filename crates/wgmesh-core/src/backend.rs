@@ -20,11 +20,14 @@ pub enum AdapterPreference {
 /// context's requested backend to the effective execution backend:
 ///
 /// * [`Backend::Cpu`] always executes on the CPU.
-/// * [`Backend::Gpu`] is not available for mesh operations yet: requests
-///   against a GPU context return `BackendUnsupported`, and requests against a
-///   CPU context return `NoAdapter`.
-/// * [`Backend::Auto`] currently executes mesh operations on the CPU even
-///   when the context owns a GPU adapter.
+/// * [`Backend::Gpu`] keeps mesh data on the GPU and executes operations with
+///   the GPU pipelines. Requests against a CPU context return `NoAdapter`, and
+///   unsupported operations or device-limit failures return errors; explicit
+///   GPU requests never fall back to the CPU.
+/// * [`Backend::Auto`] uses GPU storage and execution when the context owns a
+///   GPU adapter and upload or operation preflight succeeds. A CPU context, a
+///   failed upload, or an unsupported/limit operation switches that mesh to
+///   CPU storage (permanently) and reports the actual backend.
 ///
 /// The effective backend is reported by mesh handles and operation statistics;
 /// the originally requested value is kept separately for diagnostics.

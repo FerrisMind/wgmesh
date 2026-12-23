@@ -7,8 +7,10 @@ use crate::backend::Backend;
 /// Statistics reported after a mesh operation completes.
 ///
 /// `backend` is the effective backend that executed the operation, not the
-/// backend originally requested. In M1 CPU operations report `stages = 1`,
-/// `dispatches = 0` and no adapter name.
+/// backend originally requested. CPU operations report `stages = 1`,
+/// `dispatches = 0` and no adapter name. GPU operations report the pipeline's
+/// executed stage and dispatch counts and the selected adapter name; an
+/// `Auto` request that fell back to CPU reports the CPU values.
 ///
 /// # Examples
 ///

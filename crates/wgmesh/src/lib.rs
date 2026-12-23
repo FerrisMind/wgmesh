@@ -2,7 +2,8 @@
 //!
 //! The facade exposes the supported public surface: backend and error types,
 //! [`GpuContext`], validated [`MeshData`] and geometry/connectivity analysis
-//! types, operation options and statistics, and the [`Mesh`] handle.
+//! types, operation options and statistics, the [`Mesh`] handle, and mesh file
+//! I/O re-exported as [`io`].
 //!
 //! # Examples
 //! ```
@@ -31,3 +32,5 @@ pub use wgmesh_core::{
     RemoveSmallComponentsOptions, Result, SignedDistanceMode, SimplifyOptions, WgMeshError,
 };
 pub use wgmesh_gpu::GpuContext;
+/// Mesh file I/O for OBJ, PLY and STL, re-exported from `wgmesh-io`.
+pub use wgmesh_io as io;

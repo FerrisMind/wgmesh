@@ -1,4 +1,4 @@
-//! Mesh handle: backend policy, storage, lazy caches and CPU operations.
+//! Mesh handle: backend policy, storage, lazy caches and mesh operations.
 
 use std::fmt;
 use std::time::Instant;
@@ -9,32 +9,48 @@ use wgmesh_core::{
 };
 use wgmesh_cpu::ops;
 use wgmesh_gpu::GpuContext;
+use wgmesh_gpu::mesh::{GpuExecutor, GpuMeshData, GpuOpResult, PassStats};
 
-use crate::backend::resolve_mesh_backend;
+use crate::backend::{resolve_mesh_backend, should_fallback_to_cpu};
 
 /// Backing storage for a [`Mesh`].
 ///
-/// M1 stores validated CPU mesh data; GPU buffers arrive with the M2 GPU mesh
-/// pipelines.
+/// CPU-backed meshes own validated [`MeshData`]. GPU-backed meshes keep the
+/// canonical `[f32; 4]`/`[u32; 4]` payload in GPU storage buffers alongside the
+/// executor that owns the context, buffer pool and pipeline cache.
+// The GPU variant owns the executor and GPU payload directly; boxing them would
+// add indirection on the hot storage path for a facade that usually has a few
+// meshes and already allocates device resources.
+#[allow(clippy::large_enum_variant)]
 enum MeshStorage {
     Cpu(MeshData),
+    Gpu {
+        executor: GpuExecutor,
+        data: GpuMeshData,
+    },
 }
 
 /// High-level mesh handle with backend policy and lazy analysis caches.
 ///
-/// A `Mesh` owns validated [`MeshData`] and tracks the backend originally
-/// requested by the caller alongside the effective backend that executed
-/// operations. Geometry and connectivity are computed lazily and cached until
-/// the next mutation or [`Mesh::clear_cache`].
+/// A `Mesh` owns validated mesh data on either CPU or GPU storage and tracks
+/// the backend originally requested by the caller alongside the effective
+/// backend that executed operations. Geometry and connectivity are computed
+/// lazily and cached as CPU values until the next mutation or
+/// [`Mesh::clear_cache`].
+///
+/// Backend policy:
+/// - [`Backend::Cpu`] always stores and executes on the CPU.
+/// - [`Backend::Gpu`] requires a GPU context. Upload, preflight and operation
+///   errors are returned to the caller and never fall back to the CPU.
+/// - [`Backend::Auto`] stores the mesh on the GPU when the context has a GPU
+///   adapter and the upload succeeds, and otherwise uses CPU storage. If a GPU
+///   operation later reports an unsupported operation or device-limit
+///   preflight failure, the mesh switches to CPU storage permanently and
+///   reports [`Backend::Cpu`] in [`OpStats`].
 ///
 /// `Mesh` is `Send + Sync + Debug` and intentionally does not implement `Clone`
-/// or `PartialEq`: cloning or comparing a mesh is expensive and, once GPU
-/// storage exists, requires explicit conversions rather than implicit copies.
-///
-/// In M1 all operations run on the CPU. `Backend::Auto` resolves to
-/// `Backend::Cpu`, and explicit `Backend::Gpu(_)` requests fail until M2 adds
-/// GPU mesh pipelines. Backend selection is documented on
-/// [`wgmesh_core::Backend`].
+/// or `PartialEq`: cloning or comparing a mesh is expensive and requires
+/// explicit conversions rather than implicit copies.
 ///
 /// # Examples
 ///
@@ -63,11 +79,13 @@ pub struct Mesh {
 }
 
 impl Mesh {
-    /// Creates a CPU-backed mesh from flat vertex-coordinate and face-index slices.
+    /// Creates a mesh from flat vertex-coordinate and face-index slices.
     ///
     /// `vertices` holds packed `xyz` triples and `faces` holds packed `ijk`
     /// triples. Inputs are validated with [`MeshData::from_flat`] before the
-    /// backend request is resolved.
+    /// backend request is resolved. When the effective backend is GPU the data
+    /// is uploaded into GPU storage; `Backend::Auto` falls back to CPU storage
+    /// if the upload fails.
     ///
     /// # Errors
     ///
@@ -75,8 +93,8 @@ impl Mesh {
     /// multiple of three or a coordinate is non-finite,
     /// [`WgMeshError::IndexOutOfBounds`] when a face references a missing
     /// vertex, and [`WgMeshError::LimitExceeded`] when a collection exceeds
-    /// `u32::MAX` elements. Propagates backend resolution errors from
-    /// [`Mesh::from_mesh_data`].
+    /// `u32::MAX` elements. Propagates backend resolution and explicit GPU
+    /// upload errors from [`Mesh::from_mesh_data`].
     pub fn from_cpu(ctx: &GpuContext, vertices: &[f32], faces: &[u32]) -> Result<Self> {
         let data = MeshData::from_flat(vertices, faces)?;
         Self::from_mesh_data(ctx, data)
@@ -85,20 +103,42 @@ impl Mesh {
     /// Creates a mesh from owned, validated-when-needed [`MeshData`].
     ///
     /// `data` is validated with [`MeshData::validate`] and the effective backend
-    /// is resolved from `ctx` before any state is constructed.
+    /// is resolved from `ctx` before any state is constructed. GPU storage is
+    /// created for [`Backend::Gpu`] contexts and for [`Backend::Auto`] contexts
+    /// with a GPU adapter. Under [`Backend::Auto`] an executor or upload
+    /// failure falls back to CPU storage without error; explicit GPU requests
+    /// return the failure.
     ///
     /// # Errors
     ///
-    /// Propagates [`MeshData::validate`] errors for invalid mesh data, and
-    /// returns [`WgMeshError::BackendUnsupported`] or [`WgMeshError::NoAdapter`]
-    /// when a GPU backend is requested (see [`Mesh::from_cpu`] and the crate
-    /// backend policy).
+    /// Propagates [`MeshData::validate`] errors for invalid mesh data, returns
+    /// [`WgMeshError::NoAdapter`] when a GPU backend is requested without a GPU
+    /// adapter, and propagates GPU executor/upload errors for explicit GPU
+    /// requests.
     pub fn from_mesh_data(ctx: &GpuContext, data: MeshData) -> Result<Self> {
         data.validate()?;
         let requested_backend = ctx.requested_backend();
-        let effective_backend = resolve_mesh_backend(requested_backend, ctx.backend())?;
+        let resolved = resolve_mesh_backend(requested_backend, ctx.backend())?;
+        let (storage, effective_backend) = if matches!(resolved, Backend::Gpu(_)) {
+            let gpu_storage = GpuExecutor::new(ctx).and_then(|executor| {
+                let gpu_data = executor.upload(&data)?;
+                Ok(MeshStorage::Gpu {
+                    executor,
+                    data: gpu_data,
+                })
+            });
+            match gpu_storage {
+                Ok(storage) => (storage, resolved),
+                Err(_) if matches!(requested_backend, Backend::Auto) => {
+                    (MeshStorage::Cpu(data), Backend::Cpu)
+                }
+                Err(err) => return Err(err),
+            }
+        } else {
+            (MeshStorage::Cpu(data), Backend::Cpu)
+        };
         Ok(Self {
-            storage: MeshStorage::Cpu(data),
+            storage,
             requested_backend,
             effective_backend,
             geometry: None,
@@ -106,40 +146,52 @@ impl Mesh {
         })
     }
 
-    /// Returns a cloned copy of the CPU mesh data.
+    /// Returns an owned CPU copy of the mesh data.
     ///
-    /// The clone is explicit because mesh transfer may become a GPU readback
-    /// once GPU storage exists; M1 always succeeds.
+    /// CPU storage is cloned directly. GPU storage performs one staging
+    /// readback and validates the decoded mesh with [`MeshData::new`].
     ///
     /// # Errors
     ///
-    /// Currently infallible; the `Result` preserves the future GPU readback
-    /// error path.
+    /// GPU readback can return [`WgMeshError::BackendUnsupported`],
+    /// [`WgMeshError::BufferMapFailed`], [`WgMeshError::LimitExceeded`] or
+    /// [`WgMeshError::InternalError`], and propagates [`MeshData::new`]
+    /// validation errors if the GPU buffers hold invalid values. CPU storage
+    /// is infallible.
     pub fn to_cpu(&self) -> Result<MeshData> {
-        Ok(self.data().clone())
+        match &self.storage {
+            MeshStorage::Cpu(data) => Ok(data.clone()),
+            MeshStorage::Gpu { executor, data } => data.to_mesh_data(executor.context()),
+        }
     }
 
     /// Returns the number of vertices in the mesh.
     pub fn num_vertices(&self) -> usize {
-        self.data().num_vertices()
+        match &self.storage {
+            MeshStorage::Cpu(data) => data.num_vertices(),
+            MeshStorage::Gpu { data, .. } => data.vertex_count() as usize,
+        }
     }
 
     /// Returns the number of triangles in the mesh.
     pub fn num_faces(&self) -> usize {
-        self.data().num_faces()
+        match &self.storage {
+            MeshStorage::Cpu(data) => data.num_faces(),
+            MeshStorage::Gpu { data, .. } => data.face_count() as usize,
+        }
     }
 
     /// Returns `true` when the mesh has no vertices and no faces.
     pub fn is_empty(&self) -> bool {
-        self.data().is_empty()
+        self.num_vertices() == 0 && self.num_faces() == 0
     }
 
     /// Returns the effective backend that executes operations on this mesh.
     ///
-    /// In M1 this is always [`Backend::Cpu`], including meshes created with a
-    /// context whose requested backend is [`Backend::Auto`] and that selected
-    /// a GPU adapter. A context that explicitly requests [`Backend::Gpu`]
-    /// cannot create a mesh in M1.
+    /// This is [`Backend::Cpu`] for CPU storage and the context's
+    /// [`Backend::Gpu`] backend for GPU storage. An [`Backend::Auto`] mesh that
+    /// was uploaded to the GPU and later fell back to CPU storage reports
+    /// [`Backend::Cpu`] permanently.
     pub fn backend(&self) -> Backend {
         self.effective_backend
     }
@@ -156,7 +208,7 @@ impl Mesh {
     /// Drops cached connectivity and geometry so they are recomputed on demand.
     ///
     /// Mesh data is untouched. Caches are also cleared automatically after
-    /// every successful mutation.
+    /// every successful mutation. Works for both CPU and GPU storage.
     pub fn clear_cache(&mut self) {
         self.geometry = None;
         self.connectivity = None;
@@ -167,21 +219,28 @@ impl Mesh {
     /// Face areas use squared length units, face normals are unit vectors in
     /// face order, and vertex normals are area-weighted unit vectors in vertex
     /// order. Computing geometry also ensures the connectivity cache is
-    /// populated.
+    /// populated. GPU-backed meshes compute geometry with the GPU pipeline and
+    /// read back the validated CPU value.
     ///
     /// # Errors
     ///
-    /// Propagates errors from [`connectivity::compute`] and
-    /// [`geometry::compute_with_connectivity`]; the cache remains empty on
-    /// failure.
+    /// Propagates errors from [`connectivity::compute`], GPU executor geometry
+    /// or connectivity pipelines, and [`geometry::compute_with_connectivity`];
+    /// the geometry cache remains empty on failure.
     pub fn geometry(&mut self) -> Result<&Geometry> {
         if self.geometry.is_none() {
             let _ = self.connectivity()?;
-            let data = self.data();
-            let connectivity = self.connectivity.as_ref().ok_or_else(|| {
-                WgMeshError::InternalError("connectivity cache missing after compute".into())
-            })?;
-            let computed = geometry::compute_with_connectivity(data, connectivity)?;
+            let computed = match &mut self.storage {
+                MeshStorage::Cpu(data) => {
+                    let connectivity = self.connectivity.as_ref().ok_or_else(|| {
+                        WgMeshError::InternalError(
+                            "connectivity cache missing after compute".into(),
+                        )
+                    })?;
+                    geometry::compute_with_connectivity(data, connectivity)?
+                }
+                MeshStorage::Gpu { executor, data } => executor.geometry(data)?,
+            };
             self.geometry = Some(computed);
         }
         self.geometry.as_ref().ok_or_else(|| {
@@ -192,16 +251,20 @@ impl Mesh {
     /// Returns cached connectivity/adjacency data, computing it if necessary.
     ///
     /// Edges are canonically oriented as `[min, max]` and sorted by that key;
-    /// CSR rows and adjacency pairs are in ascending id order.
+    /// CSR rows and adjacency pairs are in ascending id order. GPU-backed
+    /// meshes compute connectivity with the GPU pipeline and read back the
+    /// validated CPU value.
     ///
     /// # Errors
     ///
-    /// Propagates errors from [`connectivity::compute`]; the cache remains
-    /// empty on failure.
+    /// Propagates errors from [`connectivity::compute`] or the GPU connectivity
+    /// pipeline; the cache remains empty on failure.
     pub fn connectivity(&mut self) -> Result<&Connectivity> {
         if self.connectivity.is_none() {
-            let data = self.data();
-            let computed = connectivity::compute(data)?;
+            let computed = match &mut self.storage {
+                MeshStorage::Cpu(data) => connectivity::compute(data)?,
+                MeshStorage::Gpu { executor, data } => executor.connectivity(data)?,
+            };
             self.connectivity = Some(computed);
         }
         self.connectivity.as_ref().ok_or_else(|| {
@@ -214,15 +277,21 @@ impl Mesh {
     /// The default target (`usize::MAX`) is a no-op that preserves the
     /// original vertex buffer, unreferenced vertices and face order, except
     /// that repeated-index faces are dropped by the underlying helper before
-    /// the target check.
+    /// the target check. GPU-backed meshes execute the GPU QEM pipeline; an
+    /// [`Backend::Auto`] mesh may switch permanently to CPU storage if the GPU
+    /// operation hits an unsupported or device-limit preflight failure.
     ///
     /// # Errors
     ///
     /// Propagates [`wgmesh_core::WgMeshError::InvalidInput`] for invalid
-    /// options and validation errors for the produced mesh. On failure the
-    /// mesh and its caches are left unchanged.
+    /// options, output validation errors for CPU execution, and GPU executor
+    /// errors for explicit GPU requests. On failure the mesh, its backend and
+    /// its caches are left unchanged.
     pub fn simplify(&mut self, options: SimplifyOptions) -> Result<OpStats> {
-        self.run_op(|data| ops::simplify(data, &options))
+        self.run_op(
+            |data| ops::simplify(data, &options),
+            |executor, data| executor.simplify(data, &options),
+        )
     }
 
     /// Removes faces selected by `face_mask` and compacts surviving vertices.
@@ -237,20 +306,27 @@ impl Mesh {
     ///
     /// Returns [`wgmesh_core::WgMeshError::InvalidInput`] when
     /// `face_mask.len()` differs from [`Mesh::num_faces`], and propagates
-    /// output validation errors. On failure the mesh and its caches are left
+    /// output validation errors for CPU execution or GPU executor errors for
+    /// explicit GPU requests. On failure the mesh and its caches are left
     /// unchanged.
     pub fn remove_faces(&mut self, face_mask: &[bool]) -> Result<OpStats> {
-        self.run_op(|data| ops::remove_faces(data, face_mask))
+        self.run_op(
+            |data| ops::remove_faces(data, face_mask),
+            |executor, data| executor.remove_faces(data, face_mask),
+        )
     }
 
     /// Removes vertices not referenced by any face.
     ///
     /// # Errors
     ///
-    /// Propagates output validation errors; on failure the mesh and its caches
+    /// Propagates output validation errors for CPU execution or GPU executor
+    /// errors for explicit GPU requests; on failure the mesh and its caches
     /// are left unchanged.
     pub fn remove_unreferenced_vertices(&mut self) -> Result<OpStats> {
-        self.run_op(ops::remove_unreferenced_vertices)
+        self.run_op(ops::remove_unreferenced_vertices, |executor, data| {
+            executor.remove_unreferenced_vertices(data)
+        })
     }
 
     /// Removes duplicate faces (by unordered vertex-index triple), keeping the
@@ -258,20 +334,27 @@ impl Mesh {
     ///
     /// # Errors
     ///
-    /// Propagates output validation errors; on failure the mesh and its caches
+    /// Propagates output validation errors for CPU execution or GPU executor
+    /// errors for explicit GPU requests; on failure the mesh and its caches
     /// are left unchanged.
     pub fn remove_duplicate_faces(&mut self) -> Result<OpStats> {
-        self.run_op(ops::remove_duplicate_faces)
+        self.run_op(ops::remove_duplicate_faces, |executor, data| {
+            executor.remove_duplicate_faces(data)
+        })
     }
 
     /// Removes repeated-index and degenerate faces according to `options`.
     ///
     /// # Errors
     ///
-    /// Propagates option validation errors and output validation errors. On
-    /// failure the mesh and its caches are left unchanged.
+    /// Propagates option validation errors and, depending on the effective
+    /// backend, output validation or GPU executor errors. On failure the mesh
+    /// and its caches are left unchanged.
     pub fn remove_degenerate_faces(&mut self, options: RemoveDegenerateOptions) -> Result<OpStats> {
-        self.run_op(|data| ops::remove_degenerate_faces(data, &options))
+        self.run_op(
+            |data| ops::remove_degenerate_faces(data, &options),
+            |executor, data| executor.remove_degenerate_faces(data, &options),
+        )
     }
 
     /// Closes boundary loops below `options.max_hole_perimeter()` with a
@@ -282,10 +365,14 @@ impl Mesh {
     ///
     /// # Errors
     ///
-    /// Propagates option validation errors and output validation errors. On
-    /// failure the mesh and its caches are left unchanged.
+    /// Propagates option validation errors and, depending on the effective
+    /// backend, output validation or GPU executor errors. On failure the mesh
+    /// and its caches are left unchanged.
     pub fn fill_holes(&mut self, options: FillHolesOptions) -> Result<OpStats> {
-        self.run_op(|data| ops::fill_holes(data, &options))
+        self.run_op(
+            |data| ops::fill_holes(data, &options),
+            |executor, data| executor.fill_holes(data, &options),
+        )
     }
 
     /// Splits vertices to repair non-manifold edges, keeping every
@@ -295,10 +382,13 @@ impl Mesh {
     ///
     /// # Errors
     ///
-    /// Propagates output validation errors; on failure the mesh and its caches
+    /// Propagates output validation errors for CPU execution or GPU executor
+    /// errors for explicit GPU requests; on failure the mesh and its caches
     /// are left unchanged.
     pub fn repair_non_manifold_edges(&mut self) -> Result<OpStats> {
-        self.run_op(ops::repair_non_manifold_edges)
+        self.run_op(ops::repair_non_manifold_edges, |executor, data| {
+            executor.repair_non_manifold_edges(data)
+        })
     }
 
     /// Drops faces beyond the first two incident to each non-manifold edge
@@ -306,10 +396,13 @@ impl Mesh {
     ///
     /// # Errors
     ///
-    /// Propagates output validation errors; on failure the mesh and its caches
+    /// Propagates output validation errors for CPU execution or GPU executor
+    /// errors for explicit GPU requests; on failure the mesh and its caches
     /// are left unchanged.
     pub fn remove_non_manifold_faces(&mut self) -> Result<OpStats> {
-        self.run_op(ops::remove_non_manifold_faces)
+        self.run_op(ops::remove_non_manifold_faces, |executor, data| {
+            executor.remove_non_manifold_faces(data)
+        })
     }
 
     /// Drops manifold-connected components whose total triangle area is below
@@ -318,13 +411,17 @@ impl Mesh {
     ///
     /// # Errors
     ///
-    /// Propagates option validation errors and output validation errors. On
-    /// failure the mesh and its caches are left unchanged.
+    /// Propagates option validation errors and, depending on the effective
+    /// backend, output validation or GPU executor errors. On failure the mesh
+    /// and its caches are left unchanged.
     pub fn remove_small_connected_components(
         &mut self,
         options: RemoveSmallComponentsOptions,
     ) -> Result<OpStats> {
-        self.run_op(|data| ops::remove_small_connected_components(data, &options))
+        self.run_op(
+            |data| ops::remove_small_connected_components(data, &options),
+            |executor, data| executor.remove_small_connected_components(data, &options),
+        )
     }
 
     /// Makes face winding consistent across manifold adjacency, anchored at
@@ -334,30 +431,97 @@ impl Mesh {
     ///
     /// # Errors
     ///
-    /// Propagates output validation errors; on failure the mesh and its caches
+    /// Propagates output validation errors for CPU execution or GPU executor
+    /// errors for explicit GPU requests; on failure the mesh and its caches
     /// are left unchanged.
     pub fn unify_face_orientations(&mut self) -> Result<OpStats> {
-        self.run_op(ops::unify_face_orientations)
+        self.run_op(ops::unify_face_orientations, |executor, data| {
+            executor.unify_face_orientations(data)
+        })
     }
 
-    fn data(&self) -> &MeshData {
-        match &self.storage {
-            MeshStorage::Cpu(data) => data,
-        }
-    }
-
-    fn run_op<F>(&mut self, op: F) -> Result<OpStats>
+    fn run_op<C, G>(&mut self, cpu_op: C, gpu_op: G) -> Result<OpStats>
     where
-        F: FnOnce(&MeshData) -> Result<MeshData>,
+        C: FnOnce(&MeshData) -> Result<MeshData>,
+        G: FnOnce(&mut GpuExecutor, &GpuMeshData) -> Result<GpuOpResult>,
     {
         let started = Instant::now();
-        let next = op(self.data())?;
-        next.validate()?;
-        self.storage = MeshStorage::Cpu(next);
-        self.clear_cache();
+        let requested_backend = self.requested_backend;
+        let next = match &mut self.storage {
+            MeshStorage::Cpu(data) => {
+                let next = cpu_op(data)?;
+                next.validate()?;
+                NextState::Cpu(next)
+            }
+            MeshStorage::Gpu { executor, data } => match gpu_op(executor, data) {
+                Ok(result) => {
+                    let (next, passes) = result.into_parts();
+                    let adapter = gpu_adapter_name(executor);
+                    NextState::Gpu {
+                        data: next,
+                        passes,
+                        adapter,
+                    }
+                }
+                Err(err) if should_fallback_to_cpu(requested_backend, &err) => {
+                    let cpu_data = data.to_mesh_data(executor.context())?;
+                    let next = cpu_op(&cpu_data)?;
+                    next.validate()?;
+                    NextState::Cpu(next)
+                }
+                Err(err) => return Err(err),
+            },
+        };
         let elapsed = started.elapsed();
-        Ok(OpStats::new(self.effective_backend, None, 1, 0, elapsed))
+        match next {
+            NextState::Cpu(data) => {
+                self.storage = MeshStorage::Cpu(data);
+                self.effective_backend = Backend::Cpu;
+                self.clear_cache();
+                Ok(OpStats::new(Backend::Cpu, None, 1, 0, elapsed))
+            }
+            NextState::Gpu {
+                data,
+                passes,
+                adapter,
+            } => {
+                match &mut self.storage {
+                    MeshStorage::Gpu { data: stored, .. } => *stored = data,
+                    MeshStorage::Cpu(_) => {
+                        return Err(WgMeshError::InternalError(
+                            "GPU operation result without GPU storage".into(),
+                        ));
+                    }
+                }
+                self.clear_cache();
+                Ok(OpStats::new(
+                    self.effective_backend,
+                    adapter,
+                    passes.stages(),
+                    passes.dispatches(),
+                    elapsed,
+                ))
+            }
+        }
     }
+}
+
+/// Next mesh state produced by [`Mesh::run_op`].
+enum NextState {
+    Cpu(MeshData),
+    Gpu {
+        data: GpuMeshData,
+        passes: PassStats,
+        adapter: Option<String>,
+    },
+}
+
+fn gpu_adapter_name(executor: &GpuExecutor) -> Option<String> {
+    executor
+        .context()
+        .adapter_info()
+        .ok()
+        .map(|info| info.name.clone())
 }
 
 impl fmt::Debug for Mesh {
