@@ -985,3 +985,281 @@ fn oversized_non_manifold_dispatch_returns_limit_exceeded() {
         .expect_err("oversized dispatch must fail");
     assert!(matches!(err, WgMeshError::LimitExceeded(_)), "{err}");
 }
+
+fn repeated_index_only() -> MeshData {
+    mesh(
+        vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]],
+        vec![[0, 1, 1]],
+    )
+}
+
+fn assert_exact_passes(result: &wgmesh_gpu::mesh::GpuOpResult, stages: u32, dispatches: u32) {
+    let passes = result.passes();
+    assert_eq!(
+        passes.stages(),
+        stages,
+        "unexpected stage count: {passes:?}"
+    );
+    assert_eq!(
+        passes.dispatches(),
+        dispatches,
+        "unexpected dispatch count: {passes:?}"
+    );
+}
+
+#[test]
+fn cleanup_ops_record_exact_pass_stats_on_empty_and_shortcuts() {
+    let Some(ctx) = gpu_context() else {
+        return;
+    };
+    let mut executor = GpuExecutor::new(&ctx).expect("executor");
+    let degenerate_options = RemoveDegenerateOptions::default();
+    let small_options = RemoveSmallComponentsOptions::default();
+
+    let empty = mesh(Vec::new(), Vec::new());
+    let gpu_empty = executor.upload(&empty).expect("upload empty");
+    let result = executor
+        .remove_faces(&gpu_empty, &[])
+        .expect("empty remove_faces");
+    assert_exact_passes(&result, 0, 0);
+    assert!(
+        result
+            .mesh()
+            .to_mesh_data(&ctx)
+            .expect("readback")
+            .is_empty()
+    );
+    let result = executor
+        .remove_unreferenced_vertices(&gpu_empty)
+        .expect("empty remove_unreferenced_vertices");
+    assert_exact_passes(&result, 0, 0);
+    let result = executor
+        .remove_duplicate_faces(&gpu_empty)
+        .expect("empty remove_duplicate_faces");
+    assert_exact_passes(&result, 0, 0);
+    let result = executor
+        .remove_degenerate_faces(&gpu_empty, &degenerate_options)
+        .expect("empty remove_degenerate_faces");
+    assert_exact_passes(&result, 0, 0);
+    let result = executor
+        .remove_non_manifold_faces(&gpu_empty)
+        .expect("empty remove_non_manifold_faces");
+    assert_exact_passes(&result, 0, 0);
+    let result = executor
+        .remove_small_connected_components(&gpu_empty, &small_options)
+        .expect("empty remove_small_connected_components");
+    assert_exact_passes(&result, 0, 0);
+
+    // Vertex compaction with zero faces: clear, vertex scan, position scatter.
+    let vertices_only = mesh(vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]], Vec::new());
+    let gpu_vertices = executor.upload(&vertices_only).expect("upload vertices");
+    let result = executor
+        .remove_faces(&gpu_vertices, &[])
+        .expect("vertices-only remove_faces");
+    assert_exact_passes(&result, 3, 5);
+    let result = executor
+        .remove_unreferenced_vertices(&gpu_vertices)
+        .expect("vertices-only remove_unreferenced_vertices");
+    assert_exact_passes(&result, 3, 5);
+    let result = executor
+        .remove_duplicate_faces(&gpu_vertices)
+        .expect("vertices-only remove_duplicate_faces");
+    assert_exact_passes(&result, 3, 5);
+    let result = executor
+        .remove_degenerate_faces(&gpu_vertices, &degenerate_options)
+        .expect("vertices-only remove_degenerate_faces");
+    assert_exact_passes(&result, 3, 5);
+    let result = executor
+        .remove_non_manifold_faces(&gpu_vertices)
+        .expect("vertices-only remove_non_manifold_faces");
+    assert_exact_passes(&result, 3, 5);
+    let result = executor
+        .remove_small_connected_components(&gpu_vertices, &small_options)
+        .expect("vertices-only remove_small_connected_components");
+    assert_exact_passes(&result, 3, 5);
+
+    // All-invalid face paths stop after valid-face filtering and compaction.
+    let repeated = repeated_index_only();
+    let gpu_repeated = executor.upload(&repeated).expect("upload repeated");
+    let result = executor
+        .remove_degenerate_faces(&gpu_repeated, &degenerate_options)
+        .expect("repeated-only remove_degenerate_faces");
+    assert_exact_passes(&result, 7, 11);
+    let result = executor
+        .remove_non_manifold_faces(&gpu_repeated)
+        .expect("repeated-only remove_non_manifold_faces");
+    assert_exact_passes(&result, 7, 11);
+    let result = executor
+        .remove_small_connected_components(&gpu_repeated, &small_options)
+        .expect("repeated-only remove_small_connected_components");
+    assert_exact_passes(&result, 7, 11);
+
+    // Square: one compaction (6 stages/10 dispatches), duplicate scan
+    // (9 stages/66 dispatches), and the connectivity-based pipelines.
+    let data = square();
+    let gpu_square = executor.upload(&data).expect("upload square");
+    let result = executor
+        .remove_faces(&gpu_square, &[true, false])
+        .expect("square remove_faces");
+    assert_exact_passes(&result, 6, 10);
+    let result = executor
+        .remove_unreferenced_vertices(&gpu_square)
+        .expect("square remove_unreferenced_vertices");
+    assert_exact_passes(&result, 6, 10);
+    let result = executor
+        .remove_duplicate_faces(&gpu_square)
+        .expect("square remove_duplicate_faces");
+    assert_exact_passes(&result, 15, 76);
+    let result = executor
+        .remove_non_manifold_faces(&gpu_square)
+        .expect("square remove_non_manifold_faces");
+    assert_exact_passes(&result, 33, 106);
+    let result = executor
+        .remove_small_connected_components(
+            &gpu_square,
+            &RemoveSmallComponentsOptions::default().with_min_area(0.01),
+        )
+        .expect("square remove_small_connected_components");
+    assert_exact_passes(&result, 95, 281);
+
+    let tri = triangle();
+    let gpu_tri = executor.upload(&tri).expect("upload triangle");
+    let result = executor
+        .remove_degenerate_faces(&gpu_tri, &degenerate_options)
+        .expect("triangle remove_degenerate_faces");
+    assert_exact_passes(&result, 7, 11);
+    let result = executor
+        .remove_duplicate_faces(&gpu_tri)
+        .expect("triangle remove_duplicate_faces");
+    assert_exact_passes(&result, 15, 76);
+}
+
+fn large_grid_with_components() -> MeshData {
+    let base = grid(100, 250);
+    let mut positions = base.positions().to_vec();
+    let mut faces = base.faces().to_vec();
+    assert_eq!(faces.len(), 50_000);
+    for i in 0..60u32 {
+        let x0 = 100.0 + f32::from(u16::try_from(i).expect("index fits")) * 10.0;
+        let index = u32::try_from(positions.len()).expect("index fits");
+        if i < 30 {
+            // Area 0.05: below the 0.5 threshold, dropped.
+            positions.push([x0, 0.0, 0.0]);
+            positions.push([x0 + 0.1, 0.0, 0.0]);
+            positions.push([x0, 1.0, 0.0]);
+        } else {
+            // Area 2.0: above the 0.5 threshold, kept.
+            positions.push([x0, 0.0, 0.0]);
+            positions.push([x0 + 2.0, 0.0, 0.0]);
+            positions.push([x0, 2.0, 0.0]);
+        }
+        faces.push([index, index + 1, index + 2]);
+    }
+    mesh(positions, faces)
+}
+
+#[test]
+fn remove_small_components_interleaved_components_match_cpu() {
+    // Two manifold strips with interleaved face ids: one unit strip and one
+    // scaled-down strip alternates in the face list. Components must still be
+    // separated by compressed id and summed in ascending face-id order.
+    let large = strip(40);
+    let small = strip(40);
+    let mut positions = large.positions().to_vec();
+    let base = u32::try_from(positions.len()).expect("vertex count fits");
+    for &[x, y, z] in small.positions() {
+        positions.push([x * 0.1, y * 0.1 + 10.0, z]);
+    }
+    let mut faces = Vec::with_capacity(large.faces().len() * 2);
+    for (index, &face) in large.faces().iter().enumerate() {
+        faces.push(face);
+        let other = small.faces()[index];
+        faces.push([other[0] + base, other[1] + base, other[2] + base]);
+    }
+    let data = mesh(positions, faces);
+    let Some(ctx) = gpu_context() else {
+        return;
+    };
+    let mut executor = GpuExecutor::new(&ctx).expect("executor");
+    let gpu_mesh = executor.upload(&data).expect("upload interleaved");
+
+    let keep_large = RemoveSmallComponentsOptions::default().with_min_area(5.0);
+    let result = executor
+        .remove_small_connected_components(&gpu_mesh, &keep_large)
+        .expect("drop small interleaved component");
+    assert_matches(
+        &result,
+        &cpu_remove_small_components(&data, &keep_large),
+        &ctx,
+    );
+    assert_eq!(result.mesh().face_count(), 40);
+
+    let keep_all = RemoveSmallComponentsOptions::default().with_min_area(0.0);
+    let result = executor
+        .remove_small_connected_components(&gpu_mesh, &keep_all)
+        .expect("keep all interleaved components");
+    assert_matches(
+        &result,
+        &cpu_remove_small_components(&data, &keep_all),
+        &ctx,
+    );
+    assert_eq!(result.mesh().face_count(), 80);
+}
+
+#[test]
+fn remove_small_components_large_grid_matches_cpu_and_is_fast() {
+    let data = large_grid_with_components();
+    assert_eq!(data.num_faces(), 50_060);
+    let options = RemoveSmallComponentsOptions::default().with_min_area(0.5);
+    let Some(ctx) = gpu_context() else {
+        return;
+    };
+    let mut executor = GpuExecutor::new(&ctx).expect("executor");
+    let gpu_mesh = executor.upload(&data).expect("upload large grid");
+    let start = std::time::Instant::now();
+    let result = executor
+        .remove_small_connected_components(&gpu_mesh, &options)
+        .expect("large remove_small_connected_components");
+    let elapsed = start.elapsed();
+    assert_passes(&result, true);
+    assert!(
+        elapsed < std::time::Duration::from_secs(60),
+        "large small-component cleanup took {elapsed:?}"
+    );
+    let expected = cpu_remove_small_components(&data, &options);
+    assert_eq!(expected.num_faces(), 50_030);
+    assert_eq!(
+        result.mesh().face_count(),
+        u32::try_from(expected.num_faces()).expect("face count fits")
+    );
+    assert_matches(&result, &expected, &ctx);
+}
+
+#[test]
+fn oversized_degenerate_and_small_component_dispatch_fail_before_allocating() {
+    let Some(ctx) = gpu_context() else {
+        return;
+    };
+    let limit = ctx
+        .limits()
+        .expect("limits")
+        .max_compute_workgroups_per_dimension;
+    let faces = u32::try_from(u64::from(limit) * 64 + 1).expect("limit fits u32");
+    let data = mesh(
+        vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]],
+        vec![[0, 1, 2]; faces as usize],
+    );
+    let mut executor = GpuExecutor::new(&ctx).expect("executor");
+    let gpu_mesh = executor.upload(&data).expect("upload");
+    let options = RemoveDegenerateOptions::default();
+    for _ in 0..2 {
+        let err = executor
+            .remove_degenerate_faces(&gpu_mesh, &options)
+            .expect_err("oversized degenerate dispatch must fail");
+        assert!(matches!(err, WgMeshError::LimitExceeded(_)), "{err}");
+        let err = executor
+            .remove_small_connected_components(&gpu_mesh, &RemoveSmallComponentsOptions::default())
+            .expect_err("oversized small-component dispatch must fail");
+        assert!(matches!(err, WgMeshError::LimitExceeded(_)), "{err}");
+    }
+}

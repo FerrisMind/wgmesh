@@ -741,10 +741,10 @@ impl super::GpuExecutor {
         let vertex_count = mesh.vertex_count();
         let face_count = mesh.face_count();
         let mut passes = PassStats::new();
-        let keep_buf = self
-            .pool
-            .acquire(BufferKind::Storage, u64::from(face_count.max(1)) * 4)?;
         if face_count == 0 {
+            let keep_buf = self
+                .pool
+                .acquire(BufferKind::Storage, u64::from(face_count.max(1)) * 4)?;
             let result = compact_with_keep(
                 &ctx,
                 &mut self.pool,
@@ -757,6 +757,9 @@ impl super::GpuExecutor {
             return Ok(GpuOpResult::new(result?, passes));
         }
         validate_blocks(&ctx, face_count, "degenerate faces")?;
+        let keep_buf = self
+            .pool
+            .acquire(BufferKind::Storage, u64::from(face_count) * 4)?;
         let mut temps = Temps::new();
         let result = (|| -> Result<GpuOpResult> {
             let device = ctx.device()?;
@@ -839,10 +842,10 @@ impl super::GpuExecutor {
 
         // Step 1: drop repeated-index faces and compact vertices for the
         // connectivity stages.
+        validate_blocks(&ctx, face_count, "face mask")?;
         let valid_buf = self
             .pool
             .acquire(BufferKind::Storage, u64::from(face_count) * 4)?;
-        validate_blocks(&ctx, face_count, "face mask")?;
         let temp_result = (|| -> Result<GpuMeshData> {
             let device = ctx.device()?;
             let queue = ctx.queue()?;
@@ -907,10 +910,10 @@ impl super::GpuExecutor {
         passes.merge(adjacency.passes);
 
         // Step 3: mark faces beyond the first two per edge and compact.
+        validate_blocks(&ctx, temp_face_count, "non-manifold faces")?;
         let keep_buf = self
             .pool
             .acquire(BufferKind::Storage, u64::from(temp_face_count) * 4)?;
-        validate_blocks(&ctx, temp_face_count, "non-manifold faces")?;
         let final_result = (|| -> Result<GpuMeshData> {
             let device = ctx.device()?;
             let queue = ctx.queue()?;
@@ -1003,10 +1006,10 @@ impl super::GpuExecutor {
         }
 
         // Step 1: drop repeated-index faces for valid-face connectivity.
+        validate_blocks(&ctx, face_count, "face mask")?;
         let valid_buf = self
             .pool
             .acquire(BufferKind::Storage, u64::from(face_count) * 4)?;
-        validate_blocks(&ctx, face_count, "face mask")?;
         let temp_result = (|| -> Result<GpuMeshData> {
             let device = ctx.device()?;
             let queue = ctx.queue()?;
@@ -1064,59 +1067,135 @@ impl super::GpuExecutor {
         passes.merge(connectivity.passes);
 
         // Step 3: keep faces whose component area reaches the threshold.
+        validate_blocks(&ctx, temp_face_count, "small components")?;
         let keep_buf = self
             .pool
             .acquire(BufferKind::Storage, u64::from(temp_face_count) * 4)?;
-        validate_blocks(&ctx, temp_face_count, "small components")?;
+        let mut scratch = match RadixScratch::new(&mut self.pool, temp_face_count) {
+            Ok(scratch) => scratch,
+            Err(err) => {
+                self.pool.release(BufferKind::Storage, keep_buf);
+                return Err(err);
+            }
+        };
+        let mut temps = Temps::new();
         let final_result = (|| -> Result<GpuMeshData> {
             let device = ctx.device()?;
             let queue = ctx.queue()?;
-            let mut temps = Temps::new();
+            let face_ids = temps.acquire(&mut self.pool, u64::from(temp_face_count) * 4)?;
+            let component_offsets =
+                temps.acquire(&mut self.pool, u64::from(temp_face_count) * 4)?;
+            let component_keep = temps.acquire(&mut self.pool, u64::from(temp_face_count) * 4)?;
             let params = SmallComponentParams {
                 face_count: temp_face_count,
                 _pad0: 0,
                 min_area: options.min_area(),
                 _pad1: 0,
             };
-            let run = (|| -> Result<GpuMeshData> {
-                let params_buf = temps.uniform(&mut self.pool, &params)?;
-                let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                    label: Some("wgmesh-mesh-small-components"),
-                });
-                encode_kernel(
-                    &ctx,
-                    &mut self.cache,
-                    &mut encoder,
-                    SMALL_COMPONENTS_WGSL,
-                    "small_component_keep",
-                    &[
-                        BindingSpec::uniform(0),
-                        BindingSpec::storage_read_only(1),
-                        BindingSpec::storage_read_only(2),
-                        BindingSpec::storage(3),
-                    ],
-                    &[
-                        (0, &params_buf),
-                        (1, &connectivity.face_components.ids),
-                        (2, &geometry.areas),
-                        (3, &keep_buf),
-                    ],
-                    blocks_for(temp_face_count),
-                )?;
-                passes.record(1);
-                let _ = queue.submit([encoder.finish()]);
-                compact_with_keep(
-                    &ctx,
-                    &mut self.pool,
-                    &mut self.cache,
-                    &temp,
-                    &keep_buf,
-                    &mut passes,
-                )
-            })();
-            temps.release(&mut self.pool);
-            run
+            let params_buf = temps.uniform(&mut self.pool, &params)?;
+            let blocks = blocks_for(temp_face_count);
+            let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("wgmesh-mesh-small-components"),
+            });
+            encode_kernel(
+                &ctx,
+                &mut self.cache,
+                &mut encoder,
+                SMALL_COMPONENTS_WGSL,
+                "init_face_ids",
+                &[BindingSpec::uniform(0), BindingSpec::storage(8)],
+                &[(0, &params_buf), (8, &face_ids)],
+                blocks,
+            )?;
+            passes.record(1);
+            encode_radix_sort_pairs(
+                &ctx,
+                &mut self.cache,
+                &mut encoder,
+                &connectivity.face_components.ids,
+                &face_ids,
+                &mut scratch,
+            )?;
+            passes.record(4 * 5);
+            encode_kernel(
+                &ctx,
+                &mut self.cache,
+                &mut encoder,
+                SMALL_COMPONENTS_WGSL,
+                "component_run_offsets",
+                &[
+                    BindingSpec::uniform(0),
+                    BindingSpec::storage_read_only(4),
+                    BindingSpec::storage(6),
+                ],
+                &[
+                    (0, &params_buf),
+                    (4, &scratch.keys_a),
+                    (6, &component_offsets),
+                ],
+                blocks,
+            )?;
+            passes.record(1);
+            encode_kernel(
+                &ctx,
+                &mut self.cache,
+                &mut encoder,
+                SMALL_COMPONENTS_WGSL,
+                "component_keep_flags",
+                &[
+                    BindingSpec::uniform(0),
+                    BindingSpec::storage_read_only(4),
+                    BindingSpec::storage_read_only(5),
+                    BindingSpec::storage_read_only(2),
+                    BindingSpec::storage(6),
+                    BindingSpec::storage(7),
+                ],
+                &[
+                    (0, &params_buf),
+                    (4, &scratch.keys_a),
+                    (5, &scratch.values_a),
+                    (2, &geometry.areas),
+                    (6, &component_offsets),
+                    (7, &component_keep),
+                ],
+                blocks,
+            )?;
+            passes.record(1);
+            encode_kernel(
+                &ctx,
+                &mut self.cache,
+                &mut encoder,
+                SMALL_COMPONENTS_WGSL,
+                "emit_face_keep",
+                &[
+                    BindingSpec::uniform(0),
+                    BindingSpec::storage_read_only(4),
+                    BindingSpec::storage_read_only(5),
+                    BindingSpec::storage(7),
+                    BindingSpec::storage(3),
+                ],
+                &[
+                    (0, &params_buf),
+                    (4, &scratch.keys_a),
+                    (5, &scratch.values_a),
+                    (7, &component_keep),
+                    (3, &keep_buf),
+                ],
+                blocks,
+            )?;
+            passes.record(1);
+            let _ = queue.submit([encoder.finish()]);
+            compact_with_keep(
+                &ctx,
+                &mut self.pool,
+                &mut self.cache,
+                &temp,
+                &keep_buf,
+                &mut passes,
+            )
         })();
+        scratch.release(&mut self.pool);
+        temps.release(&mut self.pool);
         self.pool.release(BufferKind::Storage, keep_buf);
         let final_mesh = final_result?;
         Ok(GpuOpResult::new(final_mesh, passes))
