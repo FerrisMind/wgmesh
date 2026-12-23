@@ -5,9 +5,22 @@ const TEST_WGSL: &str = r"
 fn main() {}
 ";
 
+fn test_gpu() -> Option<wgmesh_gpu_testkit::TestGpu> {
+    match wgmesh_gpu_testkit::TestGpu::new(wgpu::Backends::PRIMARY) {
+        Ok(gpu) => Some(gpu),
+        Err(err) if std::env::var_os("WGMESH_REQUIRE_GPU").is_some() => {
+            panic!("GPU required but testkit initialization failed: {err}");
+        }
+        Err(err) => {
+            eprintln!("skipping GPU test: {err}");
+            None
+        }
+    }
+}
+
 #[test]
 fn shader_key_is_content_addressed() {
-    let Ok(gpu) = wgmesh_gpu_testkit::TestGpu::new(wgpu::Backends::PRIMARY) else {
+    let Some(gpu) = test_gpu() else {
         return;
     };
     let mut cache = PipelineCache::new(&gpu.device);
@@ -66,4 +79,31 @@ fn pipeline_key_depends_on_source_entry_point_and_layout() {
     map.insert(base, 1u32);
     map.insert(same, 2u32);
     assert_eq!(map.len(), 1);
+}
+
+#[test]
+fn layout_cache_reuses_layouts_and_clear_resets_state() {
+    let Some(gpu) = test_gpu() else {
+        return;
+    };
+    let mut cache = PipelineCache::new(&gpu.device);
+    let bindings = [BindingSpec::uniform(0), BindingSpec::storage(1)];
+
+    let _first = cache.bind_group_layout(&bindings).expect("first layout");
+    let _second = cache
+        .bind_group_layout(&[bindings[1], bindings[0]])
+        .expect("permuted layout");
+    assert_eq!(cache.layouts.len(), 1);
+    assert_eq!(cache.pipeline_layouts.len(), 1);
+
+    cache
+        .compute_pipeline(TEST_WGSL, "main", &[])
+        .expect("pipeline");
+    assert_eq!(cache.cached_pipeline_count(), 1);
+
+    cache.clear();
+    assert_eq!(cache.modules.len(), 0);
+    assert_eq!(cache.layouts.len(), 0);
+    assert_eq!(cache.pipeline_layouts.len(), 0);
+    assert_eq!(cache.cached_pipeline_count(), 0);
 }

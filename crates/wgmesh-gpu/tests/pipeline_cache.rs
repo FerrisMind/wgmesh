@@ -80,6 +80,22 @@ fn invalid_wgsl_returns_error_without_panic() {
         Err(WgMeshError::InternalError(_)) => {}
         other => panic!("expected InternalError, got {other:?}"),
     }
+    assert_eq!(cache.cached_pipeline_count(), 0);
+}
+
+#[test]
+fn duplicate_binding_index_returns_invalid_input() {
+    let Some(ctx) = gpu_context() else {
+        return;
+    };
+    let mut cache = PipelineCache::new(ctx.device().expect("GPU context required"));
+    let duplicate = [BindingSpec::storage(1), BindingSpec::storage(1)];
+
+    match cache.compute_pipeline(TEST_WGSL, "main", &duplicate) {
+        Err(WgMeshError::InvalidInput(_)) => {}
+        other => panic!("expected InvalidInput, got {other:?}"),
+    }
+    assert_eq!(cache.cached_pipeline_count(), 0);
 }
 
 #[test]
