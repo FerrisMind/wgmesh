@@ -4,9 +4,10 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
-description = "WgMesh wgmesh-io crate"
+description = "WgMesh mesh file I/O for OBJ, PLY and STL"
 
 [lints]
 workspace = true
 
 [dependencies]
+wgmesh-core.workspace = true
