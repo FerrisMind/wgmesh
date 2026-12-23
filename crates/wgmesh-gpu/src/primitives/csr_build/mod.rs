@@ -102,6 +102,24 @@ fn validate_blocks(ctx: &GpuContext, n: u32, what: &str) -> Result<()> {
     Ok(())
 }
 
+fn validate_offsets_size(ctx: &GpuContext, n_rows: u32) -> Result<()> {
+    let bytes = u64::from(n_rows).saturating_add(1) * 4;
+    let limits = ctx.limits()?;
+    if bytes > limits.max_buffer_size {
+        return Err(WgMeshError::LimitExceeded(format!(
+            "csr offsets buffer size {bytes} exceeds max_buffer_size {}",
+            limits.max_buffer_size
+        )));
+    }
+    if bytes > limits.max_storage_buffer_binding_size {
+        return Err(WgMeshError::LimitExceeded(format!(
+            "csr offsets buffer size {bytes} exceeds max_storage_buffer_binding_size {}",
+            limits.max_storage_buffer_binding_size
+        )));
+    }
+    Ok(())
+}
+
 /// Build CSR adjacency from per-element `rows` and `values`.
 ///
 /// `rows.len() == values.len()`; every row must be `< n_rows`. The output `data` is stable with
@@ -127,13 +145,14 @@ pub fn csr_build_u32(
             data: Vec::new(),
         });
     }
+    validate_blocks(ctx, n_rows, "scan")?;
+    validate_offsets_size(ctx, n_rows)?;
     if m == 0 {
         return Ok(CsrResult {
             offsets: vec![0; n_rows as usize + 1],
             data: Vec::new(),
         });
     }
-    validate_blocks(ctx, n_rows, "scan")?;
     validate_blocks(ctx, m, "count/gather")?;
 
     let count_params = CsrCountParams {

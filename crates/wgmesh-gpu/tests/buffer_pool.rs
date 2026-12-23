@@ -120,6 +120,78 @@ fn empty_upload_and_readback_handled() {
 }
 
 #[test]
+fn upload_uniform_roundtrip_and_kind_separation() {
+    let Some(ctx) = gpu_context() else {
+        return;
+    };
+    let mut pool = BufferPool::from_context(&ctx).expect("GPU context required");
+    let params = [7u32, 11, 13, 17];
+    let uniform = pool.upload_uniform(&params).expect("upload uniform");
+    assert_eq!(uniform.size(), 16);
+    let out: Vec<u32> = pool.readback(&uniform, 4).expect("readback uniform");
+    assert_eq!(out, params);
+
+    pool.clear();
+    pool.release(BufferKind::Uniform, uniform);
+    assert_eq!(pool.free_buffer_count(), 1);
+
+    let storage = pool
+        .acquire(BufferKind::Storage, 16)
+        .expect("acquire storage");
+    assert_eq!(
+        pool.free_buffer_count(),
+        1,
+        "storage must not reuse a uniform bucket"
+    );
+    pool.release(BufferKind::Storage, storage);
+    assert_eq!(pool.free_buffer_count(), 2);
+
+    let reused = pool
+        .acquire(BufferKind::Uniform, 16)
+        .expect("reacquire uniform");
+    assert_eq!(reused.size(), 16);
+    assert_eq!(
+        pool.free_buffer_count(),
+        1,
+        "reacquiring the uniform must pop its bucket"
+    );
+}
+
+#[test]
+fn clear_empties_free_list() {
+    let Some(ctx) = gpu_context() else {
+        return;
+    };
+    let mut pool = BufferPool::from_context(&ctx).expect("GPU context required");
+    let first = pool
+        .acquire(BufferKind::Storage, 32)
+        .expect("acquire first");
+    let second = pool.upload(&[1u32, 2]).expect("upload second");
+    pool.release(BufferKind::Storage, first);
+    pool.release(BufferKind::Storage, second);
+    assert_eq!(pool.free_buffer_count(), 2);
+
+    pool.clear();
+    assert_eq!(pool.free_buffer_count(), 0);
+    let fresh = pool
+        .acquire(BufferKind::Storage, 32)
+        .expect("acquire after clear");
+    assert_eq!(fresh.size(), 32);
+}
+
+#[test]
+fn upload_uniform_rejects_zero_sized_type() {
+    let Some(ctx) = gpu_context() else {
+        return;
+    };
+    let mut pool = BufferPool::from_context(&ctx).expect("GPU context required");
+    match pool.upload_uniform(&()) {
+        Err(WgMeshError::InvalidInput(_)) => {}
+        other => panic!("expected InvalidInput, got {other:?}"),
+    }
+}
+
+#[test]
 fn readback_rejects_unaligned_length() {
     let Some(ctx) = gpu_context() else {
         return;

@@ -9,6 +9,14 @@ fn aligned_size_rounds_up_with_minimum() {
 }
 
 #[test]
+fn aligned_size_overflow_returns_limit_exceeded() {
+    assert!(matches!(
+        aligned_size(u64::MAX),
+        Err(WgMeshError::LimitExceeded(_))
+    ));
+}
+
+#[test]
 fn size_limit_checks_use_kind_limits() {
     let limits = wgpu::Limits::defaults();
 
