@@ -27,6 +27,7 @@
 
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::collections::VecDeque;
+use wgmesh_core::{Result, SimplifyOptions, WgMeshError};
 
 /// Result of an edit that may add, drop, or reorder vertices.
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -87,6 +88,40 @@ pub fn compact_mesh(vertices: &[f32], faces: &[u32]) -> MeshEditResult {
         faces: new_faces,
         vertex_remap,
     }
+}
+
+/// Drop faces selected by `face_mask` and compact the surviving vertices.
+///
+/// `face_mask` has one entry per face; faces with `face_mask[i] == false` are
+/// kept in input order, then [`compact_mesh`] renumbers the surviving vertices
+/// in ascending old-index order (matching the reference `_remove_faces`). Vertices are
+/// never removed manually: compaction handles unreferenced vertices.
+///
+/// # Errors
+///
+/// Returns [`WgMeshError::InvalidInput`] when `faces.len()` is not a multiple
+/// of three or when `face_mask.len()` does not equal the face count.
+pub fn remove_faces(vertices: &[f32], faces: &[u32], face_mask: &[bool]) -> Result<MeshEditResult> {
+    if !faces.len().is_multiple_of(3) {
+        return Err(WgMeshError::InvalidInput(format!(
+            "face slice length {} is not a multiple of 3",
+            faces.len()
+        )));
+    }
+    let face_count = faces.len() / 3;
+    if face_mask.len() != face_count {
+        return Err(WgMeshError::InvalidInput(format!(
+            "face mask length {} does not match face count {face_count}",
+            face_mask.len()
+        )));
+    }
+    let mut kept = Vec::with_capacity(faces.len());
+    for (face, &removed) in faces.as_chunks::<3>().0.iter().zip(face_mask) {
+        if !removed {
+            kept.extend_from_slice(face);
+        }
+    }
+    Ok(compact_mesh(vertices, &kept))
 }
 
 /// Drop only duplicate faces by unordered index triple; repeated-index faces
@@ -1253,6 +1288,35 @@ pub fn remove_degenerate_faces_default(vertices: &[f32], faces: &[u32]) -> MeshE
 /// - The simplifier never grows the mesh and is deterministic.
 pub fn simplify_mesh(vertices: &[f32], faces: &[u32], target_faces: usize) -> MeshEditResult {
     super::qem::simplify_cumesh(vertices, faces, target_faces)
+}
+
+/// [`simplify_mesh`] with explicit the reference QEM weights.
+///
+/// Forwards `target_faces`, `thresh`, `lambda_edge_length` and `lambda_skinny`
+/// from `options` to the parameterized the reference QEM port. The default options
+/// reproduce [`simplify_mesh`] with an unlimited target (no-op above any
+/// mesh).
+///
+/// # Errors
+///
+/// Returns [`WgMeshError::InvalidInput`] when `options` fails validation
+/// (zero `target_faces`, or a negative, NaN or infinite weight or threshold).
+pub fn simplify_mesh_with_options(
+    vertices: &[f32],
+    faces: &[u32],
+    options: &SimplifyOptions,
+) -> Result<MeshEditResult> {
+    options.validate()?;
+    Ok(super::qem::simplify_cumesh_with(
+        vertices,
+        faces,
+        super::qem::SimplifyParams {
+            target_faces: options.target_faces(),
+            thresh: options.thresh(),
+            lambda_edge_length: options.lambda_edge_length(),
+            lambda_skinny: options.lambda_skinny(),
+        },
+    ))
 }
 
 /// Full post-processing pipeline.

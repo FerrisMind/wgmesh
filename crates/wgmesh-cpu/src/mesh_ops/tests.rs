@@ -1052,3 +1052,39 @@ fn t17_merge_close_vertices_picks_lowest_index_representative() {
     assert_eq!(result.vertices.len() / 3, 3);
     assert_eq!(result.faces, vec![0u32, 2, 1]);
 }
+
+#[test]
+fn remove_faces_removes_mask_and_compacts_vertices() {
+    let vertices: Vec<f32> = (0..5)
+        .flat_map(|v| [v as f32, v as f32 * 10.0, v as f32 * 100.0])
+        .collect();
+    // Face 1 is dropped; survivors keep order and vertices compact in
+    // ascending old-index order (0 and 3 become unreferenced).
+    let faces = [2u32, 4, 1, 0, 1, 2, 4, 3, 1];
+    let mask = [false, true, false];
+    let result = remove_faces(&vertices, &faces, &mask).expect("valid mask");
+    assert_eq!(result.vertex_remap, vec![1, 2, 3, 4]);
+    assert_eq!(result.vertices.len() / 3, 4);
+    for (new, &old) in result.vertex_remap.iter().enumerate() {
+        assert_eq!(
+            &result.vertices[new * 3..new * 3 + 3],
+            &vertices[old as usize * 3..old as usize * 3 + 3]
+        );
+    }
+    // Kept faces: [2,4,1] -> [1,3,0], [4,3,1] -> [3,2,0].
+    assert_eq!(result.faces, vec![1u32, 3, 0, 3, 2, 0]);
+}
+
+#[test]
+fn remove_faces_rejects_mask_length_mismatch() {
+    let vertices = [0.0f32; 9];
+    let faces = [0u32, 1, 2, 0, 1, 2];
+    assert!(matches!(
+        remove_faces(&vertices, &faces, &[false]),
+        Err(WgMeshError::InvalidInput(_))
+    ));
+    assert!(matches!(
+        remove_faces(&vertices, &[0, 1], &[false]),
+        Err(WgMeshError::InvalidInput(_))
+    ));
+}

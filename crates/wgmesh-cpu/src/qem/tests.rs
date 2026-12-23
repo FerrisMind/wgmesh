@@ -62,3 +62,81 @@ fn degenerate_faces_stay_finite_and_deterministic() {
     assert!(first.faces.iter().all(|&i| (i as usize) < vc));
     assert_eq!(first.vertex_remap.len(), vc);
 }
+
+fn flat_grid() -> (Vec<[f32; 3]>, Vec<u32>, Vec<[u32; 3]>) {
+    // 3x3 flat grid (x, y in 0..=2, z = 0), 8 triangles.
+    let mut positions = Vec::new();
+    for j in 0..=2u32 {
+        for i in 0..=2u32 {
+            positions.push([i as f32, j as f32, 0.0]);
+        }
+    }
+    let mut flat_faces = Vec::new();
+    for j in 0..2u32 {
+        for i in 0..2u32 {
+            let v00 = j * 3 + i;
+            let v10 = v00 + 1;
+            let v01 = v00 + 3;
+            let v11 = v01 + 1;
+            flat_faces.extend_from_slice(&[v00, v01, v11, v00, v11, v10]);
+        }
+    }
+    let faces = flat_faces
+        .as_chunks::<3>()
+        .0
+        .iter()
+        .map(|f| [f[0], f[1], f[2]])
+        .collect();
+    (positions, flat_faces, faces)
+}
+
+#[test]
+fn simplify_pass_respects_lambda_edge_length() {
+    let (positions, _, faces) = flat_grid();
+    let origins: Vec<u32> = (0..positions.len() as u32).collect();
+    let threshold = 1e-8;
+
+    let without_penalty = simplify_pass(&positions, &origins, &faces, threshold, 0.0, 0.0);
+    assert!(
+        without_penalty.collapsed > 0,
+        "zero edge-length penalty collapses flat edges at threshold {threshold}"
+    );
+    assert!(without_penalty.faces.len() < faces.len());
+
+    let default = simplify_pass(&positions, &origins, &faces, threshold, 1e-2, 0.0);
+    assert_eq!(
+        default.collapsed, 0,
+        "default edge-length penalty exceeds threshold {threshold}"
+    );
+    assert_eq!(default.faces, faces);
+}
+
+#[test]
+fn simplify_pass_respects_lambda_skinny() {
+    // Non-planar two-triangle strip. Face [1,2,3] is nearly collinear (skinny
+    // after the [0,1] collapse) and mildly bent out of plane, so the QEM cost
+    // at the edge midpoint stays tiny while the skinny penalty dominates.
+    let positions = vec![
+        [0.0, 0.0, 0.0],    // 0
+        [1.0, 0.0, 0.0],    // 1
+        [2.0, 0.01, 0.001], // 2
+        [3.0, 0.0, 0.002],  // 3
+    ];
+    let origins: Vec<u32> = (0..positions.len() as u32).collect();
+    let faces = vec![[0u32, 1, 2], [1, 2, 3]];
+    let threshold = 1e-4;
+
+    let without_penalty = simplify_pass(&positions, &origins, &faces, threshold, 0.0, 0.0);
+    assert_eq!(
+        without_penalty.collapsed, 1,
+        "zero skinny penalty collapses edge [0,1] at threshold {threshold}"
+    );
+    assert_eq!(without_penalty.faces.len(), 1);
+
+    let default = simplify_pass(&positions, &origins, &faces, threshold, 0.0, 1e-3);
+    assert_eq!(
+        default.collapsed, 0,
+        "default skinny penalty rejects edge [0,1] at threshold {threshold}"
+    );
+    assert_eq!(default.faces, faces);
+}

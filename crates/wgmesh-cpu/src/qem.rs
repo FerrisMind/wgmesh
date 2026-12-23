@@ -192,8 +192,21 @@ struct PassOutput {
     collapsed: usize,
 }
 
-/// Simplify `vertices`/`faces` toward `target_faces` with the reference QEM
-/// collapse heuristic and return the final compacted mesh.
+/// Parameters of the reference QEM simplifier.
+#[derive(Clone, Copy)]
+pub(super) struct SimplifyParams {
+    /// Target face count.
+    pub target_faces: usize,
+    /// Initial collapse cost threshold.
+    pub thresh: f32,
+    /// Edge-length penalty weight (`1e-2` in the reference).
+    pub lambda_edge_length: f32,
+    /// Skinny-triangle penalty weight (`1e-3` in the reference).
+    pub lambda_skinny: f32,
+}
+
+/// Simplify `vertices`/`faces` toward `target_faces` with the default the reference
+/// QEM weights and return the final compacted mesh.
 ///
 /// The internal sweep keeps the input vertex and face numbering until the final
 /// compaction: the reference's parallel collapse tie-breaking (edge id pack, QEM
@@ -207,6 +220,27 @@ pub(super) fn simplify_cumesh(
     faces: &[u32],
     target_faces: usize,
 ) -> MeshEditResult {
+    simplify_cumesh_with(
+        vertices,
+        faces,
+        SimplifyParams {
+            target_faces,
+            thresh: INITIAL_THRESHOLD,
+            lambda_edge_length: LAMBDA_EDGE_LENGTH,
+            lambda_skinny: LAMBDA_SKINNY,
+        },
+    )
+}
+
+/// Parameterized reference QEM simplifier: same tie-breaking, barrier, pass
+/// caps and compaction rules as [`simplify_cumesh`], with explicit threshold
+/// and penalty weights.
+pub(super) fn simplify_cumesh_with(
+    vertices: &[f32],
+    faces: &[u32],
+    params: SimplifyParams,
+) -> MeshEditResult {
+    let target_faces = params.target_faces;
     let vertex_count = vertices.len() / 3;
     let mut valid_faces: Vec<u32> = Vec::with_capacity(faces.len());
     for face in faces.as_chunks::<3>().0 {
@@ -249,12 +283,19 @@ pub(super) fn simplify_cumesh(
     let mut origins: Vec<u32> = (0..vertex_count as u32).collect();
     let mut face_vec: Vec<[u32; 3]> = valid_faces.as_chunks::<3>().0.to_vec();
 
-    let mut threshold = INITIAL_THRESHOLD;
+    let mut threshold = params.thresh;
     let mut passes = 0usize;
     let mut zero_collapse_streak = 0usize;
     while face_vec.len() > target_faces && passes < MAX_PASSES {
         let before = face_vec.len();
-        let output = simplify_pass(&positions, &origins, &face_vec, threshold);
+        let output = simplify_pass(
+            &positions,
+            &origins,
+            &face_vec,
+            threshold,
+            params.lambda_edge_length,
+            params.lambda_skinny,
+        );
         passes += 1;
         let after = output.faces.len();
         let collapsed = output.collapsed;
@@ -321,6 +362,8 @@ fn simplify_pass(
     origins: &[u32],
     faces: &[[u32; 3]],
     threshold: f32,
+    lambda_edge_length: f32,
+    lambda_skinny: f32,
 ) -> PassOutput {
     let vertex_count = positions.len();
     let face_count = faces.len();
@@ -448,7 +491,7 @@ fn simplify_pass(
             let q = qems[e0i].add(&qems[e1i]);
             let mut cost = q.evaluate(v_new);
             let edge_length2 = norm2(sub(p1, p0));
-            cost += LAMBDA_EDGE_LENGTH * edge_length2;
+            cost += lambda_edge_length * edge_length2;
 
             let mut eval = IncidentEval {
                 positions,
@@ -480,7 +523,7 @@ fn simplify_pass(
                 eval.skinny_cost /= eval.num_tri as f32;
             }
             let skinny_cost = eval.skinny_cost;
-            cost += LAMBDA_SKINNY * skinny_cost * edge_length2;
+            cost += lambda_skinny * skinny_cost * edge_length2;
             *cost_out = if !cost.is_finite() {
                 f32::INFINITY
             } else {
