@@ -1,0 +1,123 @@
+mod common;
+
+use common::gpu_context;
+use wgmesh_core::WgMeshError;
+use wgmesh_gpu::{BufferKind, BufferPool};
+
+#[test]
+fn upload_and_readback_roundtrip_u32() {
+    let Some(ctx) = gpu_context() else {
+        return;
+    };
+    let mut pool = BufferPool::from_context(&ctx);
+    let buffer = pool.upload(&[10u32, 20, 30, 40]).expect("upload");
+    let out: Vec<u32> = pool.readback(&buffer, 4).expect("readback");
+    assert_eq!(out, [10, 20, 30, 40]);
+}
+
+#[test]
+fn released_buffer_is_reused_from_pool() {
+    let Some(ctx) = gpu_context() else {
+        return;
+    };
+    let mut pool = BufferPool::from_context(&ctx);
+    let buffer = pool
+        .acquire(BufferKind::Storage, 64)
+        .expect("acquire storage");
+    assert_eq!(buffer.size(), 64);
+    assert_eq!(pool.free_buffer_count(), 0);
+
+    pool.release(BufferKind::Storage, buffer);
+    assert_eq!(pool.free_buffer_count(), 1);
+
+    let buffer = pool
+        .acquire(BufferKind::Storage, 64)
+        .expect("reacquire storage");
+    assert_eq!(buffer.size(), 64);
+    assert_eq!(pool.free_buffer_count(), 0);
+
+    ctx.queue().write_buffer(&buffer, 0, &[1u8, 2, 3, 4]);
+    let out: Vec<u32> = pool.readback(&buffer, 1).expect("readback reused");
+    assert_eq!(out, [u32::from_le_bytes([1, 2, 3, 4])]);
+
+    pool.release(BufferKind::Storage, buffer);
+    let count_before = pool.free_buffer_count();
+    let bigger = pool
+        .acquire(BufferKind::Storage, 128)
+        .expect("acquire larger bucket");
+    assert_eq!(bigger.size(), 128);
+    assert_eq!(pool.free_buffer_count(), count_before);
+}
+
+#[test]
+fn oversized_acquire_returns_limit_exceeded() {
+    let Some(ctx) = gpu_context() else {
+        return;
+    };
+    let mut pool = BufferPool::from_context(&ctx);
+    let too_big = ctx.limits().max_buffer_size + 4;
+    match pool.acquire(BufferKind::Storage, too_big) {
+        Err(WgMeshError::LimitExceeded(_)) => {}
+        other => panic!("expected LimitExceeded, got {other:?}"),
+    }
+}
+
+#[test]
+fn oversized_storage_binding_returns_limit_exceeded() {
+    let Some(ctx) = gpu_context() else {
+        return;
+    };
+    let limits = ctx.limits();
+    let too_big = if limits.max_storage_buffer_binding_size < limits.max_buffer_size {
+        limits.max_storage_buffer_binding_size + 4
+    } else {
+        limits.max_buffer_size + 4
+    };
+    let mut pool = BufferPool::from_context(&ctx);
+    match pool.acquire(BufferKind::Storage, too_big) {
+        Err(WgMeshError::LimitExceeded(_)) => {}
+        other => panic!("expected LimitExceeded, got {other:?}"),
+    }
+}
+
+#[test]
+fn readback_out_of_bounds_returns_invalid_input() {
+    let Some(ctx) = gpu_context() else {
+        return;
+    };
+    let mut pool = BufferPool::from_context(&ctx);
+    let buffer = pool
+        .acquire(BufferKind::Storage, 16)
+        .expect("acquire storage");
+    match pool.readback::<u32>(&buffer, 5) {
+        Err(WgMeshError::InvalidInput(_)) => {}
+        other => panic!("expected InvalidInput, got {other:?}"),
+    }
+}
+
+#[test]
+fn empty_upload_and_readback_handled() {
+    let Some(ctx) = gpu_context() else {
+        return;
+    };
+    let mut pool = BufferPool::from_context(&ctx);
+    let buffer = pool.upload::<u32>(&[]).expect("empty upload");
+    assert_eq!(buffer.size(), 4);
+    let out: Vec<u32> = pool.readback(&buffer, 0).expect("empty readback");
+    assert!(out.is_empty());
+}
+
+#[test]
+fn readback_rejects_unaligned_length() {
+    let Some(ctx) = gpu_context() else {
+        return;
+    };
+    let mut pool = BufferPool::from_context(&ctx);
+    let buffer = pool
+        .upload_bytes(BufferKind::Storage, &[0u8; 8])
+        .expect("upload bytes");
+    match pool.readback_bytes(&buffer, 3) {
+        Err(WgMeshError::InvalidInput(_)) => {}
+        other => panic!("expected InvalidInput, got {other:?}"),
+    }
+}
