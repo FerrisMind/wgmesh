@@ -790,3 +790,65 @@ fn single_valid_triangle_produces_normalized_atlas() {
         assert_eq!(mesh.vertices[output_index].xref, TRI_FACES[0][corner]);
     }
 }
+
+/// Defense-in-depth: a zero-chart mesh returned by the wrapper (which the
+/// tested build should never produce for an admitted mesh) is rejected by
+/// `convert_mesh_output` instead of being emitted as an empty-chart success.
+#[test]
+fn convert_mesh_output_rejects_zero_chart_mesh() {
+    let mesh = xatlas_rs_v2::Mesh {
+        index_array: &[],
+        chart_array: Vec::new(),
+        vertex_array: Vec::new(),
+    };
+    let input = OwnedMesh {
+        positions: TRI_POSITIONS.iter().flatten().copied().collect(),
+        normals: None,
+        uvs: None,
+        indices: TRI_FACES.iter().flatten().copied().collect(),
+        face_count: TRI_FACES.len(),
+        vertex_count: TRI_POSITIONS.len(),
+    };
+    let error =
+        convert_mesh_output(&mesh, &input, 16, 16).expect_err("zero-chart mesh must be rejected");
+    assert!(matches!(error, WgMeshError::XatlasError(_)), "{error:?}");
+    assert!(error.to_string().contains("zero charts"), "{error}");
+}
+
+/// Every admitted mesh must report at least one chart, and the global chart
+/// count equals the sum of per-mesh chart counts (admission invariant used to
+/// justify calling `meshes()`).
+#[test]
+fn multiple_admitted_meshes_each_report_at_least_one_chart() {
+    let positions_a = [[0.0_f32, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]];
+    let positions_b = [[10.0_f32, 0.0, 0.0], [11.0, 0.0, 0.0], [10.0, 1.0, 0.0]];
+    let faces_mesh: [[u32; 3]; 1] = [[0, 1, 2]];
+    let inputs = [
+        AtlasInput {
+            positions: &positions_a,
+            normals: None,
+            uvs: None,
+            faces: &faces_mesh,
+        },
+        AtlasInput {
+            positions: &positions_b,
+            normals: None,
+            uvs: None,
+            faces: &faces_mesh,
+        },
+    ];
+    let output = run_atlas(&inputs, &ChartOptions::default(), &PackOptions::default())
+        .expect("two admitted meshes");
+    assert_eq!(1, output.atlas_count);
+    assert_eq!(2, output.meshes.len());
+    let sum: u32 = output.meshes.iter().map(|mesh| mesh.chart_count).sum();
+    assert_eq!(
+        sum, output.chart_count,
+        "global chart count is per-mesh sum"
+    );
+    for (index, mesh) in output.meshes.iter().enumerate() {
+        assert!(mesh.chart_count >= 1, "mesh {index} must have a chart");
+        assert!(!mesh.faces.is_empty());
+        assert!(!mesh.vertices.is_empty());
+    }
+}

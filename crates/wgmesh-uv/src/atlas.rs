@@ -127,7 +127,23 @@ use wgmesh_cpu::normal_cones::{NormalConeOptions, normal_cone_clusters};
 
 /// UV atlas product of [`uv_unwrap_robust`] (the reference
 /// `out_vertices/out_faces/out_uvs/out_vmaps` quartet, plus face provenance).
+///
+/// # Invariants
+///
+/// * `indices.len() == face_ids.len() * 3 == 3 * input face count` and
+///   `face_ids` is the identity permutation `0..input_face_count`.
+/// * Every index in `indices` is in `0..vmapping.len()`, and
+///   `uvs.len() == vmapping.len() == vertices.len()`.
+/// * Every UV is finite and in `[0, 1]^2`.
+/// * `atlas_count >= 1`; `clusters_fell_back` is true iff `atlas_count > 1`.
+/// * `chart_count > 0` whenever at least one normal-cone cluster was
+///   xatlas-chartable.
+///
+/// Construction is owned by this crate; fields are public for compatibility
+/// with existing callers. The struct is `#[non_exhaustive]` so adding fields
+/// is not a breaking change.
 #[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
 pub struct UvAtlas {
     /// Atlas UVs per ATLAS vertex, flat `[A, 2]` rows in `[0, 1]`. Row order
     /// matches `vmapping` / `vertices`. These are the pre-flip atlas UVs the
@@ -187,22 +203,36 @@ pub struct UvAtlas {
 /// scale (a 1536^3 reference grid cell is ~1e-3 of the diagonal).
 const UV_WELD_RELATIVE_EPSILON: f32 = 1e-6;
 
+/// Maximum absolute spatial-hash cell coordinate accepted by the bounded weld
+/// grid. Well below `i64::MAX`, leaving room for the +/-1 neighborhood scan.
+const WELD_CELL_LIMIT: f64 = 4.0e18;
+
 /// Weld distance for `vertices` (absolute, world units).
+///
+/// The bounding-box diagonal is computed in `f64` so huge finite coordinates
+/// (squared `f32` ranges overflow past ~`1.8e19`) still produce a
+/// scale-proportional epsilon instead of collapsing to the `1e-9` floor.
 fn weld_epsilon(vertices: &[[f32; 3]]) -> f32 {
-    let mut min = [f32::INFINITY; 3];
-    let mut max = [f32::NEG_INFINITY; 3];
+    let mut min = [f64::INFINITY; 3];
+    let mut max = [f64::NEG_INFINITY; 3];
     for vertex in vertices {
         for axis in 0..3 {
-            min[axis] = min[axis].min(vertex[axis]);
-            max[axis] = max[axis].max(vertex[axis]);
+            let value = vertex[axis] as f64;
+            if value < min[axis] {
+                min[axis] = value;
+            }
+            if value > max[axis] {
+                max[axis] = value;
+            }
         }
     }
-    let diagonal =
-        ((max[0] - min[0]).powi(2) + (max[1] - min[1]).powi(2) + (max[2] - min[2]).powi(2)).sqrt();
-    // Huge-but-finite input coordinates can overflow the squared diagonal;
-    // fall back to an absolute epsilon instead of merging the whole mesh.
-    if diagonal.is_finite() && diagonal > 0.0 {
-        (diagonal * UV_WELD_RELATIVE_EPSILON).max(1e-9)
+    let dx = max[0] - min[0];
+    let dy = max[1] - min[1];
+    let dz = max[2] - min[2];
+    let diagonal = (dx * dx + dy * dy + dz * dz).sqrt();
+    let epsilon = diagonal * UV_WELD_RELATIVE_EPSILON as f64;
+    if epsilon.is_finite() && epsilon > 0.0 {
+        (epsilon.max(1e-9)) as f32
     } else {
         1e-9
     }
@@ -223,6 +253,100 @@ fn weld_dist_sq(a: [f32; 3], b: [f32; 3]) -> f32 {
     dx * dx + dy * dy + dz * dz
 }
 
+/// Bounded spatial-hash grid for the position weld.
+///
+/// Normal-scale input keeps the legacy absolute `f32` cell grid (bit-for-bit
+/// compatible with `merge_close_vertices`). When the epsilon or cell
+/// coordinates would overflow / saturate `i64` (huge finite coordinates), the
+/// grid rebases on the bounding-box minimum in `f64` with a `2 * epsilon`
+/// cell and compares distances in `f64`; cell keys always stay within
+/// `[-WELD_CELL_LIMIT, WELD_CELL_LIMIT]`.
+struct WeldGrid {
+    legacy_f32: bool,
+    origin: [f64; 3],
+    cell_size_f64: f64,
+    epsilon_f32: f32,
+    epsilon_f64: f64,
+}
+
+impl WeldGrid {
+    fn new(vertices: &[[f32; 3]], epsilon_f32: f32) -> Self {
+        let epsilon_f64 = epsilon_f32 as f64;
+        let mut origin = [f64::INFINITY; 3];
+        for vertex in vertices {
+            for axis in 0..3 {
+                let value = vertex[axis] as f64;
+                if value < origin[axis] {
+                    origin[axis] = value;
+                }
+            }
+        }
+        for value in &mut origin {
+            if !value.is_finite() {
+                *value = 0.0;
+            }
+        }
+        let epsilon_sq = epsilon_f64 * epsilon_f64;
+        let mut legacy_f32 = epsilon_f32.is_finite()
+            && epsilon_f32 > 0.0
+            && epsilon_sq.is_finite()
+            && (epsilon_f32 * epsilon_f32).is_finite();
+        if legacy_f32 {
+            for vertex in vertices {
+                if vertex.iter().any(|value| !value.is_finite()) {
+                    continue;
+                }
+                if vertex.iter().any(|&value| {
+                    let scaled = (value / epsilon_f32).floor() as f64;
+                    !scaled.is_finite() || scaled.abs() > WELD_CELL_LIMIT
+                }) {
+                    legacy_f32 = false;
+                    break;
+                }
+            }
+        }
+        let cell_size_f64 = (epsilon_f64 * 2.0).max(f64::MIN_POSITIVE);
+        debug_assert!(cell_size_f64.is_finite() && cell_size_f64 > 0.0);
+        Self {
+            legacy_f32,
+            origin,
+            cell_size_f64,
+            epsilon_f32,
+            epsilon_f64,
+        }
+    }
+
+    fn cell(&self, point: [f32; 3]) -> [i64; 3] {
+        if self.legacy_f32 {
+            return weld_hash_cell(point, self.epsilon_f32);
+        }
+        let mut key = [0_i64; 3];
+        for axis in 0..3 {
+            let relative = (point[axis] as f64 - self.origin[axis]) / self.cell_size_f64;
+            let cell = relative.floor();
+            key[axis] = if cell.is_finite() {
+                cell.clamp(-WELD_CELL_LIMIT, WELD_CELL_LIMIT) as i64
+            } else {
+                0
+            };
+        }
+        key
+    }
+
+    fn within_epsilon(&self, a: [f32; 3], b: [f32; 3]) -> bool {
+        if self.legacy_f32 {
+            let epsilon_sq = self.epsilon_f32 * self.epsilon_f32;
+            return weld_dist_sq(a, b) <= epsilon_sq;
+        }
+        let (dx, dy, dz) = (
+            a[0] as f64 - b[0] as f64,
+            a[1] as f64 - b[1] as f64,
+            a[2] as f64 - b[2] as f64,
+        );
+        dx * dx + dy * dy + dz * dz <= self.epsilon_f64 * self.epsilon_f64
+    }
+}
+
 /// Weld duplicate positions for charting.
 ///
 /// Clustering is identical to `geometry::mesh_ops::merge_close_vertices`
@@ -239,8 +363,7 @@ fn weld_dist_sq(a: [f32; 3], b: [f32; 3]) -> f32 {
 /// supplied the representative position (used to keep [`UvAtlas::vmapping`]
 /// in the original index space).
 fn weld_uv_input(vertices: &[[f32; 3]], faces: &[u32]) -> (Vec<[f32; 3]>, Vec<u32>, Vec<u32>) {
-    let epsilon = weld_epsilon(vertices);
-    let epsilon_sq = epsilon * epsilon;
+    let grid = WeldGrid::new(vertices, weld_epsilon(vertices));
     // Spatial hash: cell key -> kept representative indices (insertion order).
     let mut cells: FxHashMap<[i64; 3], Vec<u32>> = FxHashMap::default();
     let mut welded: Vec<[f32; 3]> = Vec::with_capacity(vertices.len());
@@ -248,10 +371,11 @@ fn weld_uv_input(vertices: &[[f32; 3]], faces: &[u32]) -> (Vec<[f32; 3]>, Vec<u3
     // Original input vertex index -> welded representative index.
     let mut weld_of: Vec<u32> = Vec::with_capacity(vertices.len());
     for (index, &point) in vertices.iter().enumerate() {
-        let cell = weld_hash_cell(point, epsilon);
+        let finite = point.iter().all(|value| value.is_finite());
+        let cell = if finite { grid.cell(point) } else { [0; 3] };
         // First kept representative within epsilon wins (index-order scan).
         let mut target: Option<u32> = None;
-        if point.iter().all(|value| value.is_finite()) {
+        if finite {
             'search: for dx in -1_i64..=1 {
                 for dy in -1_i64..=1 {
                     for dz in -1_i64..=1 {
@@ -264,7 +388,7 @@ fn weld_uv_input(vertices: &[[f32; 3]], faces: &[u32]) -> (Vec<[f32; 3]>, Vec<u3
                             continue;
                         };
                         for &rep in reps {
-                            if weld_dist_sq(point, welded[rep as usize]) <= epsilon_sq {
+                            if grid.within_epsilon(point, welded[rep as usize]) {
                                 target = Some(rep);
                                 break 'search;
                             }
@@ -279,7 +403,9 @@ fn weld_uv_input(vertices: &[[f32; 3]], faces: &[u32]) -> (Vec<[f32; 3]>, Vec<u3
                 let target = welded.len() as u32;
                 welded.push(point);
                 weld_origin.push(index as u32);
-                cells.entry(cell).or_default().push(target);
+                if finite {
+                    cells.entry(cell).or_default().push(target);
+                }
                 target
             }
         };
@@ -700,31 +826,38 @@ pub fn uv_unwrap_robust(
     let width_f = packed_width.max(1) as f32;
     let height_f = packed_height.max(1) as f32;
     let atlas_count_f = atlas_count.max(1) as f32;
-    // Normalize one atlas vertex UV into the `[0, 1]^2` frame. On the
-    // multi-atlas fallback the per-atlas frames are stacked vertically
-    // (pre-Change-A behavior).
+    // Robust-extension contract: texel UVs are normalized to `[0, 1]^2` and
+    // clamped on both axes; on the multi-atlas fallback the per-atlas frames
+    // are stacked vertically (pre-Change-A behavior).
     let normalize = |uv: [f32; 2], atlas_index: u32| -> [f32; 2] {
-        let u = (uv[0] / width_f).clamp(0.0, 1.0);
-        let v = (uv[1] / height_f).clamp(0.0, 1.0);
-        if clusters_fell_back {
-            [
-                u,
-                ((v + atlas_index as f32) / atlas_count_f).clamp(0.0, 1.0),
-            ]
-        } else {
-            [u, v]
-        }
+        normalize_robust_uv(
+            uv,
+            atlas_index,
+            width_f,
+            height_f,
+            atlas_count_f,
+            clusters_fell_back,
+        )
     };
+    // Pre-call guard: the wrapper's `meshes()` builds per-mesh chart slices
+    // with `from_raw_parts`, so the per-mesh admission predicate above (every
+    // cluster has >= 1 AddMesh-accepted face) is what keeps every chart array
+    // non-empty; this aggregate count check is defense-in-depth only.
+    let mesh_count = atlas.mesh_count();
+    if mesh_count != cluster_meshes.len() as u32 {
+        return Err(WgMeshError::invalid_input(
+            "UV unwrap expected one output mesh per chart cluster (xatlas join)",
+        ));
+    }
     // Safety of this call rests on ADMISSION, not on the aggregate guard:
     // every mesh in `cluster_meshes` has at least one AddMesh-acceptable face,
     // so its chart array is non-empty and both the chart-array and
     // vertex/index slices in the wrapper are non-null.
     //
-    // The `chart_count < cluster_meshes.len()` check above is only coarse
-    // defense-in-depth (sum >= N does not imply each mesh >= 1). The wrapper
-    // remains unsound for any zero-chart mesh, so do not weaken
-    // `xatlas_accepts_face` or admit clusters by a different rule without
-    // adding the reference null checks.
+    // Dependency limitation: xatlas-rs-v2 0.1.4's safe wrapper exposes no
+    // per-mesh chart count before `meshes()`, so a corrupted per-mesh count
+    // cannot be rejected in safe code. The xatlas build preserves
+    // `chartCount >= 1` for admitted meshes (see xatlas_safe.rs docs).
     let meshes = atlas.meshes();
     if meshes.len() != cluster_meshes.len() {
         return Err(WgMeshError::invalid_input(
@@ -750,6 +883,13 @@ pub fn uv_unwrap_robust(
     // twin behavior.
     let mut twin: FxHashMap<u32, [f32; 2]> = FxHashMap::default();
     for (mesh, cluster) in meshes.iter().zip(&cluster_meshes) {
+        if mesh.chart_array.is_empty() {
+            // Defense-in-depth: the admission predicate guarantees at least
+            // one chart per admitted mesh; flag a contradiction explicitly.
+            return Err(WgMeshError::invalid_input(
+                "UV unwrap produced a chartless cluster mesh (xatlas)",
+            ));
+        }
         if !mesh.index_array.len().is_multiple_of(3)
             || mesh.index_array.len() / 3 != cluster.face_ids.len()
         {
@@ -927,6 +1067,33 @@ pub fn uv_unwrap_robust(
     Ok(out)
 }
 
+/// Normalize a robust-extension texel UV into the `[0, 1]^2` frame.
+///
+/// Unlike the reference-compatible `xatlas_safe::normalize_uv` (which divides by
+/// positive atlas dimensions and never clamps), the robust path clamps both
+/// axes to `[0, 1]` as part of its documented contract. On the multi-atlas
+/// fallback the per-atlas frames are stacked vertically and the combined V is
+/// clamped to `[0, 1]`.
+fn normalize_robust_uv(
+    uv: [f32; 2],
+    atlas_index: u32,
+    width_f: f32,
+    height_f: f32,
+    atlas_count_f: f32,
+    clusters_fell_back: bool,
+) -> [f32; 2] {
+    let u = (uv[0] / width_f).clamp(0.0, 1.0);
+    let v = (uv[1] / height_f).clamp(0.0, 1.0);
+    if clusters_fell_back {
+        [
+            u,
+            ((v + atlas_index as f32) / atlas_count_f).clamp(0.0, 1.0),
+        ]
+    } else {
+        [u, v]
+    }
+}
+
 /// Shared output invariants of [`uv_unwrap_robust`]: exactly one output triangle per
 /// input face, indices in range, and finite UVs.
 fn validate_uv_atlas(atlas: &UvAtlas, input_face_count: usize) -> Result<()> {
@@ -952,6 +1119,39 @@ fn validate_uv_atlas(atlas: &UvAtlas, input_face_count: usize) -> Result<()> {
     Ok(())
 }
 
+/// Validate the shared index/vertex input of the vertex-normal helpers.
+fn validate_vertex_normal_input(
+    vertices: &[[f32; 3]],
+    indices: &[u32],
+    function_name: &str,
+) -> Result<()> {
+    if !indices.len().is_multiple_of(3) {
+        return Err(WgMeshError::invalid_input(format!(
+            "{function_name} requires an index count divisible by 3, got {}",
+            indices.len()
+        )));
+    }
+    if let Some(&index) = indices
+        .iter()
+        .find(|&&index| index as usize >= vertices.len())
+    {
+        return Err(WgMeshError::invalid_input(format!(
+            "{function_name} rejected index {index} outside the {}-vertex buffer",
+            vertices.len()
+        )));
+    }
+    if let Some((vertex_index, _)) = vertices
+        .iter()
+        .enumerate()
+        .find(|(_, vertex)| vertex.iter().any(|component| !component.is_finite()))
+    {
+        return Err(WgMeshError::invalid_input(format!(
+            "{function_name} rejected non-finite vertex {vertex_index}"
+        )));
+    }
+    Ok(())
+}
+
 /// Area-weighted vertex normals (reference `mesh.compute_vertex_normals()` +
 /// `normals = mesh.read_vertex_normals()[vmaps]`):
 /// each face accumulates its unnormalized cross-product normal
@@ -959,7 +1159,18 @@ fn validate_uv_atlas(atlas: &UvAtlas, input_face_count: usize) -> Result<()> {
 /// normalized. Degenerate faces contribute zero; a vertex touched only by
 /// degenerate faces gets a zero normal. Deterministic (face order
 /// summation, same as the reference trimesh/the reference accumulation).
-pub fn area_weighted_vertex_normals(vertices: &[[f32; 3]], indices: &[u32]) -> Vec<[f32; 3]> {
+///
+/// # Errors
+///
+/// Returns [`WgMeshError::InvalidInput`] when `indices.len()` is not a
+/// multiple of 3, an index is outside `vertices`, or a vertex component is
+/// non-finite. Empty input (`vertices` and/or `indices` empty) is valid and
+/// returns one zero normal per vertex.
+pub fn area_weighted_vertex_normals(
+    vertices: &[[f32; 3]],
+    indices: &[u32],
+) -> Result<Vec<[f32; 3]>> {
+    validate_vertex_normal_input(vertices, indices, "area_weighted_vertex_normals")?;
     let mut normals = vec![[0.0_f32; 3]; vertices.len()];
     for face in indices.as_chunks::<3>().0 {
         let (a, b, c) = (
@@ -989,7 +1200,7 @@ pub fn area_weighted_vertex_normals(vertices: &[[f32; 3]], indices: &[u32]) -> V
             *normal = [0.0; 3];
         }
     }
-    normals
+    Ok(normals)
 }
 
 /// Area-weighted vertex normals computed on POSITION-WELDED topology, then
@@ -1002,7 +1213,14 @@ pub fn area_weighted_vertex_normals(vertices: &[[f32; 3]], indices: &[u32]) -> V
 /// so a per-copy normal would attach the representative copy's sheet normal
 /// to every chart at that position. Welding first makes the normal a property
 /// of the position, which is what the unwrapped atlas actually samples.
-pub fn welded_vertex_normals(vertices: &[[f32; 3]], indices: &[u32]) -> Vec<[f32; 3]> {
+///
+/// # Errors
+///
+/// Returns [`WgMeshError::InvalidInput`] when `indices.len()` is not a
+/// multiple of 3, an index is outside `vertices`, or a vertex component is
+/// non-finite. Empty input is valid and returns one zero normal per vertex.
+pub fn welded_vertex_normals(vertices: &[[f32; 3]], indices: &[u32]) -> Result<Vec<[f32; 3]>> {
+    validate_vertex_normal_input(vertices, indices, "welded_vertex_normals")?;
     let mut position_to_weld: FxHashMap<[u32; 3], u32> = FxHashMap::default();
     let mut weld_of: Vec<u32> = Vec::with_capacity(vertices.len());
     let mut weld_positions: Vec<[f32; 3]> = Vec::new();
@@ -1022,9 +1240,6 @@ pub fn welded_vertex_normals(vertices: &[[f32; 3]], indices: &[u32]) -> Vec<[f32
     let mut weld_normals = vec![[0.0_f32; 3]; weld_positions.len()];
     for face in indices.as_chunks::<3>().0 {
         let (a, b, c) = (face[0] as usize, face[1] as usize, face[2] as usize);
-        if a >= vertices.len() || b >= vertices.len() || c >= vertices.len() {
-            continue;
-        }
         let wa = weld_of[a] as usize;
         let wb = weld_of[b] as usize;
         let wc = weld_of[c] as usize;
@@ -1053,10 +1268,10 @@ pub fn welded_vertex_normals(vertices: &[[f32; 3]], indices: &[u32]) -> Vec<[f32
             *normal = [0.0; 3];
         }
     }
-    weld_of
+    Ok(weld_of
         .iter()
-        .map(|&id| weld_normals[id as usize])
-        .collect()
+        .map(|&welded| weld_normals[welded as usize])
+        .collect())
 }
 
 #[cfg(test)]

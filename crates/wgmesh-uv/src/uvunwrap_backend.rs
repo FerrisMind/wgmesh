@@ -8,9 +8,11 @@
 //!
 //! [`wgmesh_core::UvUnwrapData`] has no per-vertex atlas page or chart field.
 //! A successful result therefore always uses `vmapping = Some(...)` and
-//! carries only single-page output: if `uvunwrap` reports more than one page,
-//! or any output vertex has a page other than `None`/`Some(0)`, this module
-//! returns [`wgmesh_core::WgMeshError::InvalidInput`] and no partial output.
+//! carries only single-page output: for non-empty input, `uvunwrap` must
+//! report exactly one page. Zero pages for non-empty input is malformed output
+//! and maps to [`wgmesh_core::WgMeshError::InternalError`]; more than one page,
+//! or any output vertex with a page other than `None`/`Some(0)`, maps to
+//! [`wgmesh_core::WgMeshError::InvalidInput`] and no partial output.
 //! `uvunwrap::OutputVertex::chart` is not carried into the result.
 //!
 //! # Empty input
@@ -28,7 +30,8 @@
 //! [`wgmesh_core::WgMeshError::InvalidInput`]. Atlas and chart size limits
 //! (`AtlasTooLarge`, `ChartTooLarge`) map to
 //! [`wgmesh_core::WgMeshError::LimitExceeded`]. `Cancelled`, malformed output
-//! invariants and unexpected `uvunwrap` errors map to
+//! invariants (including non-zero pages for empty input and `page_count == 0`
+//! for non-empty input) and unexpected `uvunwrap` errors map to
 //! [`wgmesh_core::WgMeshError::InternalError`]. Multi-page rejection maps to
 //! [`wgmesh_core::WgMeshError::InvalidInput`]. No error maps to
 //! [`wgmesh_core::WgMeshError::XatlasError`].
@@ -52,9 +55,10 @@ pub use uvunwrap::{Density, MeshInput, Options, Packing};
 /// validation errors and for multi-page output, [`WgMeshError::LimitExceeded`]
 /// for atlas or chart size limits, and [`WgMeshError::InternalError`] for
 /// cancelled work or malformed output invariants (unexpected mesh count,
-/// non-triple index count, out-of-range `xref`, non-finite UV, or an
-/// unexpected empty-atlas shape). See the module documentation for the full
-/// mapping and the single-page and empty-input contracts.
+/// `page_count == 0` for non-empty input, non-triple index count, out-of-range
+/// `xref`, non-finite UV, or an unexpected empty-atlas shape). See the module
+/// documentation for the full mapping and the single-page and empty-input
+/// contracts.
 pub fn uv_unwrap_uvunwrap(
     vertices: &[[f32; 3]],
     faces: &[[u32; 3]],
@@ -73,13 +77,9 @@ pub fn uv_unwrap_uvunwrap(
         )));
     }
 
+    validate_page_contract(faces.is_empty(), atlas.chart_count, atlas.page_count)?;
+
     if faces.is_empty() {
-        if atlas.chart_count != 0 || atlas.page_count != 0 {
-            return Err(WgMeshError::InternalError(format!(
-                "uvunwrap empty input returned {} charts on {} pages",
-                atlas.chart_count, atlas.page_count
-            )));
-        }
         return UvUnwrapData::new(
             Vec::new(),
             Vec::new(),
@@ -89,13 +89,6 @@ pub fn uv_unwrap_uvunwrap(
             0,
             0,
         );
-    }
-
-    if atlas.page_count > 1 {
-        return Err(WgMeshError::invalid_input(format!(
-            "uvunwrap output uses {} atlas pages; the single-page contract accepts only one page",
-            atlas.page_count
-        )));
     }
 
     let output = &atlas.meshes[0];
@@ -162,6 +155,36 @@ pub fn uv_unwrap_uvunwrap(
     )
 }
 
+/// Enforce the single-page / empty-input output contract.
+///
+/// * Empty input must report zero charts and zero pages (otherwise malformed
+///   backend output: `InternalError`).
+/// * Non-empty input must report exactly one page. Zero pages is malformed
+///   backend output (`InternalError`); more than one page violates the
+///   single-page contract (`InvalidInput`).
+fn validate_page_contract(faces_empty: bool, chart_count: u32, page_count: u32) -> Result<()> {
+    if faces_empty {
+        if chart_count != 0 || page_count != 0 {
+            return Err(WgMeshError::InternalError(format!(
+                "uvunwrap empty input returned {chart_count} charts on {page_count} pages"
+            )));
+        }
+        return Ok(());
+    }
+    if page_count == 0 {
+        return Err(WgMeshError::InternalError(format!(
+            "uvunwrap non-empty input reported {chart_count} charts on 0 atlas pages"
+        )));
+    }
+    if page_count > 1 {
+        return Err(WgMeshError::invalid_input(format!(
+            "uvunwrap output uses {page_count} atlas pages; \
+             the single-page contract accepts only one page"
+        )));
+    }
+    Ok(())
+}
+
 fn map_error(error: uvunwrap::Error) -> WgMeshError {
     match error {
         uvunwrap::Error::InvalidIndexCount { .. }
@@ -184,3 +207,6 @@ fn map_error(error: uvunwrap::Error) -> WgMeshError {
         _ => WgMeshError::InternalError(format!("uvunwrap failed: {error}")),
     }
 }
+
+#[cfg(test)]
+mod tests;
