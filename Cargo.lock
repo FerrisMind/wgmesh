@@ -1479,6 +1479,10 @@ dependencies = [
 name = "wgmesh"
 version = "0.1.0"
 dependencies = [
+ "flate2",
+ "ndarray",
+ "ndarray-npy",
+ "serde_json",
  "wgmesh-bvh",
  "wgmesh-core",
  "wgmesh-cpu",

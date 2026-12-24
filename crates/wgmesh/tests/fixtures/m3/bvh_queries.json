@@ -1,0 +1,396 @@
+{
+  "schema_version": 1,
+  "provenance": {
+    "reference": "CuMesh/cuBVH",
+    "repository": "https://github.com/JeffreyXiang/CuMesh.git",
+    "cumesh_commit": "12289e1062f0603f2f0d0771b02e1395d247f26f",
+    "cubvh_commit": "ce92267a24ef6ad7d2c8ccbc2ae2c021a6597e70",
+    "cubvh_submodule_path": "WgMesh_refs/CuMesh/third_party/cubvh",
+    "source_files": [
+      "cumesh/bvh.py",
+      "cumesh/remeshing.py",
+      "examples/remesh.py",
+      "third_party/cubvh/include/gpu/triangle.cuh",
+      "third_party/cubvh/include/gpu/bounding_box.cuh",
+      "third_party/cubvh/include/gpu/common.h",
+      "third_party/cubvh/include/gpu/pcg32.h",
+      "third_party/cubvh/src/bvh.cu"
+    ],
+    "derivation": "Expected values were derived offline from the pinned cuBVH ray-triangle (two-sided Moller with safe_divide epsilon 1e-6), closest-point/UVW and signed-distance formulas plus analytical cube/tetrahedron geometry and brute-force enumeration over the committed meshes. No CUDA execution is claimed and no Python or CUDA is invoked by the tests; tests re-derive the same values with the brute-force reference in bvh_parity.rs and compare the CPU and GPU facade results against the committed JSON.",
+    "extension_notes": [
+      "Lower original face id wins exact (distance, face_id) and (t, face_id) ties; cuBVH instead keeps traversal-order ties. Golden distance queries project strictly into a triangle interior with a clear second-best distance margin and interior UVW, so their face ids are unambiguous; exact tie and edge behavior is covered by the dedicated facade tie, padded-leaf and signed-zero tests instead of golden points. Parity with cuBVH semantics is claimed for the unambiguous golden values.",
+      "Unsigned and signed distance queries are unbounded in WgMesh; cuBVH's 1000 distance cap and face-0/distance-0 no-hit sentinel are not used. Golden query points stay within 1000 of the mesh so the shared domain is preserved; unbounded behavior is covered by separate parity tests.",
+      "RayStab uses a deterministic order-independent point-bit hash offset instead of default-constructed pcg32 (WGSL has no u64); face ids and distances are identical for the golden points, and exact offset parity with pcg32 is not claimed.",
+      "Watertight signed distance averages unit normals of triangles within squared distance 1e-6 of the closest point. If no finite non-zero normal is accumulated, WgMesh falls back to the closest triangle's valid unit normal and then to positive distance; cuBVH would divide by zero and produce NaN.",
+      "The GPU BVH is a balanced Morton heap over Morton-sorted triangles with guarded padded leaves; this is an accepted internal deviation from the Karras tree label, and query results are tree-shape independent apart from fixed deterministic tie order.",
+      "Ray traces keep the CuMesh 1000.0 miss sentinel: face_id null, depth 1000.0 and position origin + 1000.0 * direction."
+    ],
+    "notes": [
+      "face_id is 0-based in original input face order; null face_id marks a ray miss and is never emitted for distance queries.",
+      "Ray cases include axis-parallel hits, a hit whose intersection lies on the back side of the outward face (a ray from inside the cube), open-sheet hits and misses and four miss sentinels across cube, tetrahedron, torus and square_with_hole.",
+      "Signed cases include both Watertight inside/outside signs and RayStab signs for closed meshes plus both sides of the open square_with_hole mesh, where at least one of the 32 Fibonacci stab rays always misses and therefore signs positive.",
+      "Expected uvw values are barycentric coordinates of the closest point on the reported face in original vertex order (u at face[0], v at face[1], w at face[2]) and sum to 1."
+    ]
+  },
+  "face_id_convention": "0-based original input face order; null means a ray miss",
+  "meshes": {
+    "cube": "cube.obj",
+    "tetra": "tetra.obj",
+    "torus": "torus.obj",
+    "square_with_hole": "square_with_hole.obj"
+  },
+  "cases": {
+    "unsigned_distance": [
+      {
+        "id": "cube_outside_right",
+        "mesh": "cube.obj",
+        "point": [1.25, 0.2, 0.7],
+        "distance": 0.25,
+        "face_id": 11,
+        "uvw": [0.300000042, 0.200000003, 0.499999970]
+      },
+      {
+        "id": "cube_outside_left",
+        "mesh": "cube.obj",
+        "point": [-0.2, 0.4, 0.25],
+        "distance": 0.200000003,
+        "face_id": 9,
+        "uvw": [0.600000024, 0.25, 0.150000006]
+      },
+      {
+        "id": "cube_inside_bottom",
+        "mesh": "cube.obj",
+        "point": [0.3, 0.6, 0.25],
+        "distance": 0.25,
+        "face_id": 1,
+        "uvw": [0.399999946, 0.300000012, 0.300000042]
+      },
+      {
+        "id": "cube_far_within_cap",
+        "mesh": "cube.obj",
+        "point": [50.0, 0.3, 0.7],
+        "distance": 49.0,
+        "face_id": 11,
+        "uvw": [0.3, 0.3, 0.39999998]
+      },
+      {
+        "id": "tetra_inside",
+        "mesh": "tetra.obj",
+        "point": [0.15, 0.25, 0.3],
+        "distance": 0.150000006,
+        "face_id": 2,
+        "uvw": [0.449999988, 0.300000012, 0.25]
+      },
+      {
+        "id": "tetra_outside_slant",
+        "mesh": "tetra.obj",
+        "point": [0.5, 0.5, 0.5],
+        "distance": 0.288675159,
+        "face_id": 3,
+        "uvw": [0.333333284, 0.333333343, 0.333333343]
+      },
+      {
+        "id": "torus_inside_tube",
+        "mesh": "torus.obj",
+        "point": [1.8, 0.4, 0.15],
+        "distance": 0.286335260,
+        "face_id": 49,
+        "uvw": [0.407016456, 0.450415403, 0.142568156]
+      },
+      {
+        "id": "torus_outside_hole",
+        "mesh": "torus.obj",
+        "point": [1.232915, 0.464333, 0.32857],
+        "distance": 0.24999955,
+        "face_id": 72,
+        "uvw": [0.33333343, 0.33333385, 0.33333272]
+      },
+      {
+        "id": "torus_outside_outer",
+        "mesh": "torus.obj",
+        "point": [2.458636, 0.869, 0.210719],
+        "distance": 0.2500001,
+        "face_id": 0,
+        "uvw": [0.33333367, 0.33333293, 0.33333343]
+      },
+      {
+        "id": "open_sheet_above",
+        "mesh": "square_with_hole.obj",
+        "point": [0.2, 0.1, 0.2],
+        "distance": 0.200000003,
+        "face_id": 0,
+        "uvw": [0.699999988, 0.095918395, 0.204081595]
+      }
+    ],
+    "signed_watertight": [
+      {
+        "id": "cube_outside_right",
+        "mesh": "cube.obj",
+        "point": [1.25, 0.2, 0.7],
+        "distance": 0.25,
+        "face_id": 11,
+        "uvw": [0.300000042, 0.200000003, 0.499999970]
+      },
+      {
+        "id": "cube_outside_left",
+        "mesh": "cube.obj",
+        "point": [-0.2, 0.4, 0.25],
+        "distance": 0.200000003,
+        "face_id": 9,
+        "uvw": [0.600000024, 0.25, 0.150000006]
+      },
+      {
+        "id": "cube_inside_bottom",
+        "mesh": "cube.obj",
+        "point": [0.3, 0.6, 0.25],
+        "distance": -0.25,
+        "face_id": 1,
+        "uvw": [0.399999946, 0.300000012, 0.300000042]
+      },
+      {
+        "id": "cube_far_within_cap",
+        "mesh": "cube.obj",
+        "point": [50.0, 0.3, 0.7],
+        "distance": 49.0,
+        "face_id": 11,
+        "uvw": [0.3, 0.3, 0.39999998]
+      },
+      {
+        "id": "tetra_inside",
+        "mesh": "tetra.obj",
+        "point": [0.15, 0.25, 0.3],
+        "distance": -0.150000006,
+        "face_id": 2,
+        "uvw": [0.449999988, 0.300000012, 0.25]
+      },
+      {
+        "id": "tetra_outside_slant",
+        "mesh": "tetra.obj",
+        "point": [0.5, 0.5, 0.5],
+        "distance": 0.288675159,
+        "face_id": 3,
+        "uvw": [0.333333284, 0.333333343, 0.333333343]
+      },
+      {
+        "id": "torus_inside_tube",
+        "mesh": "torus.obj",
+        "point": [1.8, 0.4, 0.15],
+        "distance": -0.286335260,
+        "face_id": 49,
+        "uvw": [0.407016456, 0.450415403, 0.142568156]
+      },
+      {
+        "id": "torus_outside_hole",
+        "mesh": "torus.obj",
+        "point": [1.232915, 0.464333, 0.32857],
+        "distance": 0.24999955,
+        "face_id": 72,
+        "uvw": [0.33333343, 0.33333385, 0.33333272]
+      },
+      {
+        "id": "torus_outside_outer",
+        "mesh": "torus.obj",
+        "point": [2.458636, 0.869, 0.210719],
+        "distance": 0.2500001,
+        "face_id": 0,
+        "uvw": [0.33333367, 0.33333293, 0.33333343]
+      },
+      {
+        "id": "open_sheet_above",
+        "mesh": "square_with_hole.obj",
+        "point": [0.2, 0.1, 0.2],
+        "distance": 0.200000003,
+        "face_id": 0,
+        "uvw": [0.699999988, 0.095918395, 0.204081595]
+      }
+    ],
+    "signed_raystab": [
+      {
+        "id": "cube_inside_bottom",
+        "mesh": "cube.obj",
+        "point": [0.3, 0.6, 0.25],
+        "distance": -0.25,
+        "face_id": 1,
+        "uvw": [0.399999946, 0.300000012, 0.300000042]
+      },
+      {
+        "id": "cube_outside_right",
+        "mesh": "cube.obj",
+        "point": [1.25, 0.2, 0.7],
+        "distance": 0.25,
+        "face_id": 11,
+        "uvw": [0.300000042, 0.200000003, 0.499999970]
+      },
+      {
+        "id": "tetra_inside",
+        "mesh": "tetra.obj",
+        "point": [0.15, 0.25, 0.3],
+        "distance": -0.150000006,
+        "face_id": 2,
+        "uvw": [0.449999988, 0.300000012, 0.25]
+      },
+      {
+        "id": "tetra_outside_slant",
+        "mesh": "tetra.obj",
+        "point": [0.5, 0.5, 0.5],
+        "distance": 0.288675159,
+        "face_id": 3,
+        "uvw": [0.333333284, 0.333333343, 0.333333343]
+      },
+      {
+        "id": "torus_inside_tube",
+        "mesh": "torus.obj",
+        "point": [1.8, 0.4, 0.15],
+        "distance": -0.286335260,
+        "face_id": 49,
+        "uvw": [0.407016456, 0.450415403, 0.142568156]
+      },
+      {
+        "id": "torus_outside_hole",
+        "mesh": "torus.obj",
+        "point": [1.232915, 0.464333, 0.32857],
+        "distance": 0.24999955,
+        "face_id": 72,
+        "uvw": [0.33333343, 0.33333385, 0.33333272]
+      },
+      {
+        "id": "open_sheet_above",
+        "mesh": "square_with_hole.obj",
+        "point": [0.2, 0.1, 0.2],
+        "distance": 0.200000003,
+        "face_id": 0,
+        "uvw": [0.699999988, 0.095918395, 0.204081595]
+      },
+      {
+        "id": "open_sheet_below",
+        "mesh": "square_with_hole.obj",
+        "point": [0.2, 0.1, -0.2],
+        "distance": 0.200000003,
+        "face_id": 0,
+        "uvw": [0.699999988, 0.095918395, 0.204081595]
+      }
+    ],
+    "ray_trace": [
+      {
+        "id": "cube_top_axis_parallel",
+        "mesh": "cube.obj",
+        "origin": [0.3, 0.6, 2.0],
+        "direction": [0.0, 0.0, -1.0],
+        "hit": true,
+        "face_id": 3,
+        "depth": 1.0,
+        "position": [0.300000012, 0.600000024, 1.0]
+      },
+      {
+        "id": "cube_inside_bottom_back_side",
+        "mesh": "cube.obj",
+        "origin": [0.3, 0.6, 0.25],
+        "direction": [0.0, 0.0, -1.0],
+        "hit": true,
+        "face_id": 1,
+        "depth": 0.25,
+        "position": [0.300000012, 0.600000024, 0.0]
+      },
+      {
+        "id": "cube_below_up_axis_parallel",
+        "mesh": "cube.obj",
+        "origin": [0.3, 0.6, -1.0],
+        "direction": [0.0, 0.0, 1.0],
+        "hit": true,
+        "face_id": 1,
+        "depth": 1.0,
+        "position": [0.300000012, 0.600000024, 0.0]
+      },
+      {
+        "id": "cube_miss_side",
+        "mesh": "cube.obj",
+        "origin": [5.0, 5.0, 5.0],
+        "direction": [1.0, 0.0, 0.0],
+        "hit": false,
+        "face_id": null,
+        "depth": 1000.0,
+        "position": [1005.0, 5.0, 5.0]
+      },
+      {
+        "id": "tetra_slant_axis_parallel",
+        "mesh": "tetra.obj",
+        "origin": [0.6, 0.2, 2.0],
+        "direction": [0.0, 0.0, -1.0],
+        "hit": true,
+        "face_id": 3,
+        "depth": 1.800000072,
+        "position": [0.600000024, 0.200000003, 0.199999928]
+      },
+      {
+        "id": "tetra_x_zero_face",
+        "mesh": "tetra.obj",
+        "origin": [-2.0, 0.25, 0.3],
+        "direction": [1.0, 0.0, 0.0],
+        "hit": true,
+        "face_id": 2,
+        "depth": 2.0,
+        "position": [0.0, 0.25, 0.300000012]
+      },
+      {
+        "id": "tetra_miss_side",
+        "mesh": "tetra.obj",
+        "origin": [5.0, 5.0, 5.0],
+        "direction": [1.0, 0.0, 0.0],
+        "hit": false,
+        "face_id": null,
+        "depth": 1000.0,
+        "position": [1005.0, 5.0, 5.0]
+      },
+      {
+        "id": "torus_top_axis_parallel",
+        "mesh": "torus.obj",
+        "origin": [2.0, 0.2, 5.0],
+        "direction": [0.0, 0.0, -1.0],
+        "hit": true,
+        "face_id": 25,
+        "depth": 4.522197723,
+        "position": [2.0, 0.200000003, 0.477802277]
+      },
+      {
+        "id": "torus_side_hit",
+        "mesh": "torus.obj",
+        "origin": [5.0, 0.2, 0.1],
+        "direction": [-1.0, 0.0, 0.0],
+        "hit": true,
+        "face_id": 1,
+        "depth": 2.595011234,
+        "position": [2.404988766, 0.200000003, 0.100000001]
+      },
+      {
+        "id": "torus_miss_through_hole",
+        "mesh": "torus.obj",
+        "origin": [0.0, 0.0, 5.0],
+        "direction": [0.0, 0.0, -1.0],
+        "hit": false,
+        "face_id": null,
+        "depth": 1000.0,
+        "position": [0.0, 0.0, -995.0]
+      },
+      {
+        "id": "open_sheet_hit",
+        "mesh": "square_with_hole.obj",
+        "origin": [0.2, 0.1, 1.0],
+        "direction": [0.0, 0.0, -1.0],
+        "hit": true,
+        "face_id": 0,
+        "depth": 1.0,
+        "position": [0.200000003, 0.100000001, 0.0]
+      },
+      {
+        "id": "open_sheet_miss_through_hole",
+        "mesh": "square_with_hole.obj",
+        "origin": [0.5, 0.5, 1.0],
+        "direction": [0.0, 0.0, -1.0],
+        "hit": false,
+        "face_id": null,
+        "depth": 1000.0,
+        "position": [0.5, 0.5, -999.0]
+      }
+    ]
+  }
+}
