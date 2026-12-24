@@ -4,9 +4,10 @@ use std::fmt;
 use std::time::Instant;
 
 use wgmesh_core::{
-    Backend, Connectivity, DistanceOptions, DistanceResult, FillHolesOptions, Geometry, MeshData,
-    OpStats, RayTraceResult, RemeshOptions, RemoveDegenerateOptions, RemoveSmallComponentsOptions,
-    Result, SignedDistanceOptions, SimplifyOptions, WgMeshError, connectivity, geometry,
+    Backend, ChartData, ComputeChartsOptions, Connectivity, DistanceOptions, DistanceResult,
+    FillHolesOptions, Geometry, MeshData, OpStats, RayTraceResult, RemeshOptions,
+    RemoveDegenerateOptions, RemoveSmallComponentsOptions, Result, SignedDistanceOptions,
+    SimplifyOptions, UvUnwrapOptions, UvUnwrapResult, WgMeshError, connectivity, geometry,
 };
 use wgmesh_cpu::ops;
 use wgmesh_gpu::GpuContext;
@@ -84,6 +85,7 @@ pub struct Mesh {
     effective_backend: Backend,
     geometry: Option<Geometry>,
     connectivity: Option<Connectivity>,
+    charts: Option<ChartData>,
 }
 
 impl Mesh {
@@ -152,6 +154,7 @@ impl Mesh {
             effective_backend,
             geometry: None,
             connectivity: None,
+            charts: None,
         })
     }
 
@@ -214,8 +217,8 @@ impl Mesh {
         self.requested_backend
     }
 
-    /// Drops cached connectivity, geometry and GPU BVH so they are recomputed
-    /// on demand.
+    /// Drops cached connectivity, geometry, chart data and GPU BVH so they
+    /// are recomputed on demand.
     ///
     /// Mesh data is untouched. Caches are also cleared automatically after
     /// every successful mutation and after an [`Backend::Auto`] GPU-to-CPU
@@ -223,6 +226,7 @@ impl Mesh {
     pub fn clear_cache(&mut self) {
         self.geometry = None;
         self.connectivity = None;
+        self.charts = None;
         if let MeshStorage::Gpu { bvh, .. } = &mut self.storage {
             *bvh = None;
         }
@@ -284,6 +288,189 @@ impl Mesh {
         self.connectivity.as_ref().ok_or_else(|| {
             WgMeshError::InternalError("connectivity cache missing after compute".into())
         })
+    }
+
+    /// Computes chart partition data and caches it, replacing any previous
+    /// chart cache.
+    ///
+    /// `options` are validated before any backend work; invalid options leave
+    /// the mesh, its backend, its caches and the previous chart cache
+    /// unchanged. On success only the chart cache changes: mesh geometry and
+    /// connectivity caches are kept because the mesh is not mutated.
+    ///
+    /// CPU-backed meshes compute charts with the deterministic CPU reference
+    /// and report [`Backend::Cpu`] statistics with one stage and zero
+    /// dispatches. GPU-backed meshes compute charts on the GPU and report the
+    /// effective GPU backend, adapter name and GPU pass accounting; an empty
+    /// mesh returns the empty chart representation with zero passes and no
+    /// dispatch. Under [`Backend::Auto`], an unsupported or device-limit
+    /// preflight failure converts the mesh to CPU storage permanently, clears
+    /// all caches and recomputes on the CPU with CPU statistics; explicit
+    /// [`Backend::Gpu`] errors and other GPU failures propagate without
+    /// falling back.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`WgMeshError::InvalidInput`] for invalid options or a mesh
+    /// with faces and no vertices, and propagates CPU or GPU chart computation
+    /// and readback errors. On failure the previous chart cache and all other
+    /// state are left unchanged.
+    pub fn compute_charts(&mut self, options: ComputeChartsOptions) -> Result<OpStats> {
+        options.validate()?;
+        let started = Instant::now();
+        let requested_backend = self.requested_backend;
+        let outcome = match &mut self.storage {
+            MeshStorage::Cpu(data) => {
+                let charts = wgmesh_cpu::charts::compute_charts(data, &options)?;
+                ChartsOutcome::Cpu(charts)
+            }
+            MeshStorage::Gpu { executor, data, .. } => {
+                match executor.compute_charts(data, &options) {
+                    Ok(result) => {
+                        let (charts, passes) = result.into_parts();
+                        let adapter = gpu_adapter_name(executor);
+                        ChartsOutcome::Gpu {
+                            charts,
+                            passes,
+                            adapter,
+                        }
+                    }
+                    Err(err) if should_fallback_to_cpu(requested_backend, &err) => {
+                        let cpu_data = data.to_mesh_data(executor.context())?;
+                        let charts = wgmesh_cpu::charts::compute_charts(&cpu_data, &options)?;
+                        ChartsOutcome::Fallback { cpu_data, charts }
+                    }
+                    Err(err) => return Err(err),
+                }
+            }
+        };
+        let elapsed = started.elapsed();
+        match outcome {
+            ChartsOutcome::Cpu(charts) => {
+                self.charts = Some(charts);
+                Ok(OpStats::new(Backend::Cpu, None, 1, 0, elapsed))
+            }
+            ChartsOutcome::Gpu {
+                charts,
+                passes,
+                adapter,
+            } => {
+                self.charts = Some(charts);
+                Ok(OpStats::new(
+                    self.effective_backend,
+                    adapter,
+                    passes.stages(),
+                    passes.dispatches(),
+                    elapsed,
+                ))
+            }
+            ChartsOutcome::Fallback { cpu_data, charts } => {
+                self.storage = MeshStorage::Cpu(cpu_data);
+                self.effective_backend = Backend::Cpu;
+                self.clear_cache();
+                self.charts = Some(charts);
+                Ok(OpStats::new(Backend::Cpu, None, 1, 0, elapsed))
+            }
+        }
+    }
+
+    /// Returns the chart partition cached by the last successful
+    /// [`Mesh::compute_charts`] or [`Mesh::uv_unwrap`] call.
+    ///
+    /// This accessor never computes charts implicitly. Mutating operations,
+    /// [`Mesh::clear_cache`] and [`Backend::Auto`] GPU-to-CPU fallbacks clear
+    /// the cached charts.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`WgMeshError::InvalidInput`] when no chart partition has been
+    /// computed or cached.
+    pub fn charts(&self) -> Result<&ChartData> {
+        self.charts.as_ref().ok_or_else(|| {
+            WgMeshError::invalid_input("compute_charts must be called before charts")
+        })
+    }
+
+    /// Removes degenerate faces, computes charts and unwraps UVs in place.
+    ///
+    /// This is the reference-compatible default UV unwrap flow. All options are
+    /// validated before any mutation; invalid options leave the mesh, its
+    /// backend, its caches and the chart cache unchanged. The flow then:
+    ///
+    /// 1. Removes degenerate faces in place with the fixed default
+    ///    [`RemoveDegenerateOptions`] using the mesh's backend policy. This
+    ///    compacts vertices, drops unreferenced vertices, mutates the mesh and
+    ///    clears all caches. The cleanup arithmetic is WgMesh's existing CPU/GPU
+    ///    arithmetic (extension E7) and is not an exact reference cleanup parity
+    ///    claim.
+    /// 2. Computes charts on the cleaned mesh with `options.compute_charts()`
+    ///    using [`Mesh::compute_charts`] policy, populating the chart cache.
+    /// 3. Reads the cleaned mesh positions/faces (a validated readback for GPU
+    ///    storage) and runs [`wgmesh_uv::uv_unwrap_with_charts`] with the
+    ///    cached chart partition and `options`.
+    ///
+    /// If a later phase fails after cleanup, the error is propagated and the
+    /// mesh remains in the consistent cleaned state; this in-place cleanup
+    /// behavior is part of the public contract. For a non-mutating extension
+    /// path that does its own normal-cone charting without cleanup, use
+    /// [`uv_unwrap_robust`](crate::uv_unwrap_robust) instead.
+    ///
+    /// Combined statistics report the final effective backend, the final GPU
+    /// adapter name (`None` for CPU), `cleanup.stages() + chart stages + 1`
+    /// for the xatlas/assembly host stage, `cleanup dispatches + chart
+    /// dispatches`, and elapsed time covering the whole call. An empty cleaned
+    /// mesh still returns a valid empty [`UvUnwrapResult`] with chart count 0,
+    /// zero atlas dimensions and the accumulated statistics.
+    ///
+    /// # Errors
+    ///
+    /// Propagates [`WgMeshError::InvalidInput`] for invalid options, cleanup
+    /// errors, chart computation errors and UV unwrap validation errors, and
+    /// propagates xatlas or readback errors from the later phases.
+    pub fn uv_unwrap(&mut self, options: UvUnwrapOptions) -> Result<UvUnwrapResult> {
+        options.validate()?;
+        let started = Instant::now();
+        let cleanup_stats = self.remove_degenerate_faces(RemoveDegenerateOptions::default())?;
+        let chart_stats = self.compute_charts(options.compute_charts())?;
+        let charts = self.charts.as_ref().ok_or_else(|| {
+            WgMeshError::InternalError("chart cache missing after compute_charts".into())
+        })?;
+        let data = match &self.storage {
+            MeshStorage::Cpu(mesh_data) => wgmesh_uv::uv_unwrap_with_charts(
+                mesh_data.positions(),
+                mesh_data.faces(),
+                charts,
+                &options,
+            )?,
+            MeshStorage::Gpu { executor, data, .. } => {
+                let cpu_data = data.to_mesh_data(executor.context())?;
+                wgmesh_uv::uv_unwrap_with_charts(
+                    cpu_data.positions(),
+                    cpu_data.faces(),
+                    charts,
+                    &options,
+                )?
+            }
+        };
+        let adapter = match &self.storage {
+            MeshStorage::Cpu(_) => None,
+            MeshStorage::Gpu { executor, .. } => gpu_adapter_name(executor),
+        };
+        let stages = cleanup_stats
+            .stages()
+            .saturating_add(chart_stats.stages())
+            .saturating_add(1);
+        let dispatches = cleanup_stats
+            .dispatches()
+            .saturating_add(chart_stats.dispatches());
+        let stats = OpStats::new(
+            self.effective_backend,
+            adapter,
+            stages,
+            dispatches,
+            started.elapsed(),
+        );
+        Ok(UvUnwrapResult::new(data, stats))
     }
 
     /// Simplifies the mesh toward `options.target_faces()` using QEM.
@@ -779,6 +966,20 @@ enum QueryOutcome<T> {
     Fallback { cpu_data: MeshData, result: T },
 }
 
+/// Outcome of a chart computation stage before it is committed to the mesh.
+enum ChartsOutcome {
+    Cpu(ChartData),
+    Gpu {
+        charts: ChartData,
+        passes: PassStats,
+        adapter: Option<String>,
+    },
+    Fallback {
+        cpu_data: MeshData,
+        charts: ChartData,
+    },
+}
+
 /// Next mesh state produced by [`Mesh::run_op`].
 enum NextState {
     Cpu(MeshData),
@@ -805,6 +1006,7 @@ impl fmt::Debug for Mesh {
             .field("faces", &self.num_faces())
             .field("geometry_cached", &self.geometry.is_some())
             .field("connectivity_cached", &self.connectivity.is_some())
+            .field("charts_cached", &self.charts.is_some())
             .finish()
     }
 }

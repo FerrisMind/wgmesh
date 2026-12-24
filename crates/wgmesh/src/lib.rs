@@ -2,8 +2,9 @@
 //!
 //! The facade exposes the supported public surface: backend and error types,
 //! [`GpuContext`], validated [`MeshData`] and geometry/connectivity analysis
-//! types, operation options and statistics, the [`Mesh`] handle, and mesh file
-//! I/O re-exported as [`io`].
+//! types, chart and UV unwrap options and results, operation options and
+//! statistics, the [`Mesh`] handle, the robust UV unwrap extension from
+//! `wgmesh-uv`, and mesh file I/O re-exported as [`io`].
 //!
 //! # Examples
 //! ```
@@ -28,12 +29,19 @@ mod queries;
 
 pub use mesh::Mesh;
 pub use wgmesh_core::{
-    AdapterPreference, Backend, BoundaryLoops, ComponentIds, Connectivity, Csr, DistanceOptions,
-    DistanceResult, FillHolesOptions, Geometry, GpuFace, GpuVertex, MeshData, OpStats,
-    RayTraceResult, RemeshGrid, RemeshOptions, RemoveDegenerateOptions,
-    RemoveSmallComponentsOptions, Result, SignedDistanceMode, SignedDistanceOptions,
-    SimplifyOptions, WgMeshError,
+    AdapterPreference, Backend, BoundaryLoops, ChartData, ChartOptions, ComponentIds,
+    ComputeChartsOptions, Connectivity, Csr, DistanceOptions, DistanceResult, FillHolesOptions,
+    Geometry, GpuFace, GpuVertex, MeshData, OpStats, PackOptions, RayTraceResult, RemeshGrid,
+    RemeshOptions, RemoveDegenerateOptions, RemoveSmallComponentsOptions, Result,
+    SignedDistanceMode, SignedDistanceOptions, SimplifyOptions, UvUnwrapData, UvUnwrapOptions,
+    UvUnwrapResult, WgMeshError,
 };
 pub use wgmesh_gpu::GpuContext;
 /// Mesh file I/O for OBJ, PLY and STL, re-exported from `wgmesh-io`.
 pub use wgmesh_io as io;
+#[cfg(feature = "uvunwrap")]
+pub use wgmesh_uv::{Density, MeshInput, Options as UvunwrapOptions, Packing, uv_unwrap_uvunwrap};
+pub use wgmesh_uv::{
+    UvAtlas, area_weighted_vertex_normals, uv_unwrap_robust, uv_unwrap_with_charts,
+    welded_vertex_normals,
+};
