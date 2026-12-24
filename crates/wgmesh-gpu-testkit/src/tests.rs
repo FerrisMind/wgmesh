@@ -1,6 +1,96 @@
 use super::*;
 
 #[test]
+fn backend_parser_maps_names_and_lists() {
+    assert_eq!(
+        parse_test_backends("vulkan").ok(),
+        Some(wgpu::Backends::VULKAN)
+    );
+    assert_eq!(parse_test_backends("dx12").ok(), Some(wgpu::Backends::DX12));
+    assert_eq!(
+        parse_test_backends("metal").ok(),
+        Some(wgpu::Backends::METAL)
+    );
+    assert_eq!(
+        parse_test_backends("primary").ok(),
+        Some(wgpu::Backends::PRIMARY)
+    );
+    assert_eq!(
+        parse_test_backends(" VULKAN, dx12 ").ok(),
+        Some(wgpu::Backends::VULKAN | wgpu::Backends::DX12)
+    );
+    assert_eq!(
+        parse_test_backends("metal,vulkan").ok(),
+        Some(wgpu::Backends::METAL | wgpu::Backends::VULKAN)
+    );
+}
+
+#[test]
+fn backend_parser_defaults_blank_to_primary() {
+    assert_eq!(parse_test_backends("").ok(), Some(wgpu::Backends::PRIMARY));
+    assert_eq!(
+        parse_test_backends("  ").ok(),
+        Some(wgpu::Backends::PRIMARY)
+    );
+    assert_eq!(
+        parse_test_backends(" , ").ok(),
+        Some(wgpu::Backends::PRIMARY),
+        "empty list entries should behave like a blank spec"
+    );
+    assert_eq!(
+        TestSelection::from_parts(None, None).expect("default selection"),
+        TestSelection {
+            backends: wgpu::Backends::PRIMARY,
+            adapter_filter: None,
+        }
+    );
+}
+
+#[test]
+fn backend_parser_rejects_unknown_names() {
+    for spec in ["gl", "vulkan,opengl", "primary,unknown", "vulkan,,bogus"] {
+        assert!(
+            matches!(parse_test_backends(spec), Err(WgMeshError::InvalidInput(_))),
+            "expected InvalidInput for {spec:?}, got {:?}",
+            parse_test_backends(spec)
+        );
+    }
+}
+
+#[test]
+fn selector_normalizes_adapter_filter() {
+    let none = TestSelection::from_parts(Some("vulkan"), Some("   ")).expect("blank filter");
+    assert_eq!(none.adapter_filter, None);
+    assert_eq!(none.backends, wgpu::Backends::VULKAN);
+
+    let filtered =
+        TestSelection::from_parts(Some("dx12,metal"), Some("  Alpha GPU ")).expect("filtered");
+    assert_eq!(filtered.adapter_filter.as_deref(), Some("Alpha GPU"));
+    assert_eq!(
+        filtered.backends,
+        wgpu::Backends::DX12 | wgpu::Backends::METAL
+    );
+}
+
+#[test]
+fn adapter_matching_is_unique_case_insensitive_substring() {
+    let names = ["Example Compute 100", "Example Compute 200"];
+    assert_eq!(select_adapter_index(names, "compute 100").ok(), Some(0));
+    assert_eq!(
+        select_adapter_index(names, "EXAMPLE COMPUTE 200").ok(),
+        Some(1)
+    );
+    assert!(matches!(
+        select_adapter_index(names, "absent"),
+        Err(WgMeshError::NoAdapter(_))
+    ));
+    assert!(matches!(
+        select_adapter_index(names, "example"),
+        Err(WgMeshError::NoAdapter(_))
+    ));
+}
+
+#[test]
 fn testkit_initializes_or_reports_explicit_skip() {
     match TestGpu::new(wgpu::Backends::PRIMARY) {
         Ok(gpu) => assert!(!gpu.adapter_info.name.is_empty()),
@@ -11,5 +101,44 @@ fn testkit_initializes_or_reports_explicit_skip() {
             eprintln!("skipping GPU testkit smoke: no adapter ({reason})");
         }
         Err(other) => panic!("unexpected GPU testkit error: {other}"),
+    }
+}
+
+#[test]
+fn testkit_initializes_with_environment_selection_or_reports_skip() {
+    let selection = TestSelection::from_env();
+    assert!(
+        selection.is_ok(),
+        "matrix selector environment is invalid: {:?}",
+        selection.err()
+    );
+    let Ok(selection) = selection else {
+        return;
+    };
+    match TestGpu::with_selection(&selection) {
+        Ok(gpu) => {
+            assert!(!gpu.adapter_info.name.is_empty());
+            if let Some(filter) = &selection.adapter_filter {
+                assert!(
+                    gpu.adapter_info
+                        .name
+                        .to_ascii_lowercase()
+                        .contains(&filter.to_ascii_lowercase()),
+                    "selected adapter {:?} does not match filter {filter:?}",
+                    gpu.adapter_info.name
+                );
+            }
+        }
+        Err(err) if std::env::var_os("WGMESH_REQUIRE_GPU").is_some() => {
+            panic!("GPU required but selected initialization failed: {err}");
+        }
+        Err(
+            WgMeshError::NoAdapter(reason)
+            | WgMeshError::BackendUnsupported(reason)
+            | WgMeshError::DeviceLost(reason),
+        ) => {
+            eprintln!("skipping GPU testkit selection smoke: {reason}");
+        }
+        Err(other) => panic!("unexpected selected GPU testkit error: {other}"),
     }
 }

@@ -87,6 +87,51 @@ impl GpuContext {
         }
     }
 
+    /// Create an execution context with an explicit wgpu backend mask and optional adapter
+    /// name filter.
+    ///
+    /// When `adapter_filter` is `None` or blank, this behaves exactly like
+    /// [`GpuContext::with_backends`] (including `Backend::Auto` CPU fallback).
+    ///
+    /// When a non-blank filter is supplied, adapters for `backends` are enumerated and their
+    /// reported names are matched by case-insensitive substring against the trimmed filter.
+    /// Exactly one matching adapter is required and no CPU fallback is performed, including for
+    /// `Backend::Auto`. The selected adapter must support compute shaders and the WebGPU default
+    /// limits; the device is created with the same descriptor and validation as other GPU
+    /// contexts.
+    ///
+    /// # Errors
+    /// - `BackendUnsupported` when the selected adapter lacks compute shaders or default limits.
+    /// - `NoAdapter` when no adapter matches the filter, when more than one adapter matches it,
+    ///   or when device/backend setup cannot yield an adapter.
+    /// - `DeviceLost` when device creation fails.
+    pub fn with_adapter(
+        backend: Backend,
+        backends: wgpu::Backends,
+        adapter_filter: Option<&str>,
+    ) -> Result<Self> {
+        let Some(filter) = normalize_adapter_filter(adapter_filter) else {
+            return Self::with_backends(backend, backends);
+        };
+        if backend == Backend::Cpu {
+            return Ok(Self::cpu_context(Backend::Cpu));
+        }
+
+        let gpu = create_filtered_gpu_resources(backends, filter)?;
+        let effective = match backend {
+            Backend::Auto => Backend::Gpu(AdapterPreference::Auto),
+            Backend::Gpu(_) => backend,
+            Backend::Cpu => Backend::Cpu,
+        };
+        Ok(Self {
+            inner: Arc::new(GpuContextInner {
+                requested: backend,
+                effective,
+                gpu: Some(gpu),
+            }),
+        })
+    }
+
     fn cpu_context(requested: Backend) -> Self {
         Self {
             inner: Arc::new(GpuContextInner {
@@ -230,6 +275,77 @@ fn select_power_preference(backend: Backend) -> Result<wgpu::PowerPreference> {
             Ok(wgpu::PowerPreference::HighPerformance)
         }
         Backend::Gpu(AdapterPreference::LowPower) => Ok(wgpu::PowerPreference::LowPower),
+    }
+}
+
+fn create_filtered_gpu_resources(backends: wgpu::Backends, filter: &str) -> Result<GpuResources> {
+    let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
+    desc.backends = backends;
+    let instance = wgpu::Instance::new(desc);
+
+    let adapters = pollster::block_on(instance.enumerate_adapters(backends));
+    let adapter_infos: Vec<wgpu::AdapterInfo> =
+        adapters.iter().map(wgpu::Adapter::get_info).collect();
+    let index = select_adapter_index(adapter_infos.iter().map(|info| info.name.as_str()), filter)?;
+    let adapter_info = adapter_infos[index].clone();
+    let adapter = &adapters[index];
+    let downlevel_flags = adapter.get_downlevel_capabilities().flags;
+    if !downlevel_flags.contains(wgpu::DownlevelFlags::COMPUTE_SHADERS) {
+        return Err(WgMeshError::BackendUnsupported(
+            "adapter does not support compute shaders".to_owned(),
+        ));
+    }
+
+    let required = wgpu::Limits::defaults();
+    validate_adapter_limits(&required, &adapter.limits())?;
+
+    let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+        label: Some("wgmesh-gpu"),
+        required_features: wgpu::Features::empty(),
+        required_limits: required.clone(),
+        ..Default::default()
+    }))
+    .map_err(map_request_device_error)?;
+
+    debug!(?adapter_info, "created filtered wgpu context");
+
+    Ok(GpuResources {
+        _instance: instance,
+        device,
+        queue,
+        adapter_info,
+        limits: required,
+        downlevel_flags,
+    })
+}
+
+fn normalize_adapter_filter(filter: Option<&str>) -> Option<&str> {
+    filter.map(str::trim).filter(|filter| !filter.is_empty())
+}
+
+fn select_adapter_index<'a>(
+    names: impl IntoIterator<Item = &'a str>,
+    filter: &str,
+) -> Result<usize> {
+    let needle = filter.to_ascii_lowercase();
+    let mut selected = None;
+    let mut matched = 0usize;
+    for (index, name) in names.into_iter().enumerate() {
+        if name.to_ascii_lowercase().contains(&needle) {
+            matched += 1;
+            if selected.is_none() {
+                selected = Some(index);
+            }
+        }
+    }
+    match (matched, selected) {
+        (0, _) => Err(WgMeshError::NoAdapter(format!(
+            "no adapter name contains {filter:?}"
+        ))),
+        (1, Some(index)) => Ok(index),
+        _ => Err(WgMeshError::NoAdapter(format!(
+            "adapter name filter {filter:?} matched {matched} adapters; require exactly one"
+        ))),
     }
 }
 

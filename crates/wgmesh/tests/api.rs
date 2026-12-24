@@ -1,3 +1,5 @@
+mod common;
+
 use std::sync::{Mutex, OnceLock};
 
 use wgmesh::{
@@ -25,10 +27,12 @@ fn shared_auto_context() -> &'static GpuContext {
     let _guard = GPU_INIT_LOCK
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    AUTO_CONTEXT.get_or_init(|| match GpuContext::new(Backend::Auto) {
-        Ok(ctx) => ctx,
-        Err(err) => panic!("auto context creation failed: {err}"),
-    })
+    AUTO_CONTEXT.get_or_init(
+        || match common::create_selected_gpu_context(Backend::Auto) {
+            Ok(ctx) => ctx,
+            Err(err) => panic!("auto context creation failed: {err}"),
+        },
+    )
 }
 
 /// Cached result of creating the shared explicit-GPU context.
@@ -47,15 +51,15 @@ fn shared_explicit_gpu_context() -> ExplicitGpuOutcome {
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     GPU_CONTEXT
-        .get_or_init(
-            || match GpuContext::new(Backend::Gpu(AdapterPreference::Auto)) {
+        .get_or_init(|| {
+            match common::create_selected_gpu_context(Backend::Gpu(AdapterPreference::Auto)) {
                 Ok(ctx) => ExplicitGpuOutcome::Ready(ctx),
                 Err(WgMeshError::NoAdapter(_)) => ExplicitGpuOutcome::NoAdapter,
                 Err(WgMeshError::BackendUnsupported(_)) => ExplicitGpuOutcome::BackendUnsupported,
                 Err(WgMeshError::DeviceLost(message)) => ExplicitGpuOutcome::DeviceLost(message),
                 Err(err) => ExplicitGpuOutcome::Unexpected(err.to_string()),
-            },
-        )
+            }
+        })
         .clone()
 }
 

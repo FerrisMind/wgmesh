@@ -24,8 +24,8 @@ mod common;
 
 #[allow(unused_imports)]
 pub use common::{
-    assert_caches, assert_valid_mesh, cpu_ctx, cube, grid, mesh_from, populate_caches, square,
-    tetra, torus,
+    assert_caches, assert_valid_mesh, cpu_ctx, create_selected_gpu_context, cube, grid, mesh_from,
+    populate_caches, square, tetra, torus,
 };
 
 /// Directory containing the committed reference fixtures and goldens.
@@ -1023,7 +1023,7 @@ pub fn gpu_context() -> Option<GpuContext> {
 }
 
 fn create_gpu_context() -> Option<GpuContext> {
-    match GpuContext::new(Backend::Gpu(AdapterPreference::Auto)) {
+    match create_selected_gpu_context(Backend::Gpu(AdapterPreference::Auto)) {
         Ok(ctx) => Some(ctx),
         Err(err) if require_flag("WGMESH_REQUIRE_GPU") => {
             panic!("GPU required but context creation failed: {err}");

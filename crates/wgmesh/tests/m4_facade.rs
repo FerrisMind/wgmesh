@@ -5,8 +5,8 @@ mod parity_common;
 use std::sync::{Mutex, OnceLock};
 
 use parity_common::{
-    assert_caches, assert_cpu_stats, assert_gpu_stats, cpu_context, cube, grid, populate_caches,
-    require_flag, square, tetra,
+    assert_caches, assert_cpu_stats, assert_gpu_stats, cpu_context, create_selected_gpu_context,
+    cube, grid, populate_caches, require_flag, square, tetra,
 };
 use wgmesh::{
     Backend, ChartData, ChartOptions, ComputeChartsOptions, GpuContext, Mesh, MeshData, OpStats,
@@ -35,7 +35,7 @@ fn auto_gpu_context() -> Option<GpuContext> {
 }
 
 fn create_auto_gpu_context() -> Option<GpuContext> {
-    match GpuContext::new(Backend::Auto) {
+    match create_selected_gpu_context(Backend::Auto) {
         Ok(ctx) if ctx.supports_compute() => Some(ctx),
         Ok(_) if require_flag("WGMESH_REQUIRE_GPU") => {
             panic!("GPU required but no adapter is available (Auto fell back to CPU)");

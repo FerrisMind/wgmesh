@@ -29,6 +29,95 @@ pub fn require_flag(name: &str) -> bool {
     })
 }
 
+/// Environment variable selecting the test backend mask.
+pub const TEST_BACKEND_ENV: &str = "WGMESH_TEST_BACKEND";
+/// Environment variable selecting an adapter-name substring.
+pub const TEST_ADAPTER_ENV: &str = "WGMESH_TEST_ADAPTER";
+
+/// Parses `WGMESH_TEST_BACKEND` syntax: `vulkan`, `dx12`, `metal`, `primary`,
+/// or a comma-separated list of those names (case-insensitive).
+///
+/// A blank spec defaults to `wgpu::Backends::PRIMARY`.
+pub fn parse_test_backends(spec: &str) -> Result<wgpu::Backends, String> {
+    let mut backends = wgpu::Backends::empty();
+    let mut parsed_any = false;
+    for raw in spec.split(',') {
+        let token = raw.trim();
+        if token.is_empty() {
+            continue;
+        }
+        let backend = match token.to_ascii_lowercase().as_str() {
+            "vulkan" => wgpu::Backends::VULKAN,
+            "dx12" => wgpu::Backends::DX12,
+            "metal" => wgpu::Backends::METAL,
+            "primary" => wgpu::Backends::PRIMARY,
+            _ => {
+                return Err(format!(
+                    "unknown {TEST_BACKEND_ENV} backend {token:?}; expected vulkan, dx12, metal or primary"
+                ));
+            }
+        };
+        backends |= backend;
+        parsed_any = true;
+    }
+    if !parsed_any {
+        return Ok(wgpu::Backends::PRIMARY);
+    }
+    Ok(backends)
+}
+
+/// Reads the matrix selector from the environment, defaulting to `primary`
+/// with no adapter filter.
+pub fn test_selection() -> Result<(wgpu::Backends, Option<String>), String> {
+    let backends = match std::env::var(TEST_BACKEND_ENV) {
+        Ok(spec) => parse_test_backends(&spec)?,
+        Err(std::env::VarError::NotPresent) => wgpu::Backends::PRIMARY,
+        Err(std::env::VarError::NotUnicode(_)) => {
+            return Err(format!("{TEST_BACKEND_ENV} is not valid UTF-8"));
+        }
+    };
+    let adapter_filter = match std::env::var(TEST_ADAPTER_ENV) {
+        Ok(filter) => {
+            let filter = filter.trim();
+            if filter.is_empty() {
+                None
+            } else {
+                Some(filter.to_owned())
+            }
+        }
+        Err(std::env::VarError::NotPresent) => None,
+        Err(std::env::VarError::NotUnicode(_)) => {
+            return Err(format!("{TEST_ADAPTER_ENV} is not valid UTF-8"));
+        }
+    };
+    Ok((backends, adapter_filter))
+}
+
+/// Creates a GPU context using the explicit matrix selector and logs the
+/// selected adapter once per test binary.
+pub fn create_selected_gpu_context(backend: Backend) -> Result<GpuContext, WgMeshError> {
+    let (backends, adapter_filter) =
+        test_selection().unwrap_or_else(|err| panic!("invalid GPU test selection: {err}"));
+    let ctx = GpuContext::with_adapter(backend, backends, adapter_filter.as_deref())?;
+    log_selected_adapter(&ctx);
+    Ok(ctx)
+}
+
+/// Serializes the one-time selection log for this test binary.
+static SELECTION_LOGGED: OnceLock<()> = OnceLock::new();
+
+fn log_selected_adapter(ctx: &GpuContext) {
+    if let Ok(info) = ctx.adapter_info() {
+        SELECTION_LOGGED.get_or_init(|| {
+            eprintln!(
+                "wgmesh test GPU adapter: {} (wgpu backend: {:?})",
+                info.name,
+                ctx.wgpu_backend()
+            );
+        });
+    }
+}
+
 /// Serializes lazy creation of the shared GPU contexts for this test binary.
 static GPU_INIT_LOCK: Mutex<()> = Mutex::new(());
 static SHARED_AUTO_GPU_CONTEXT: OnceLock<Option<GpuContext>> = OnceLock::new();
@@ -45,7 +134,7 @@ fn shared_gpu_context(
 }
 
 fn create_gpu_context(backend: Backend) -> Option<GpuContext> {
-    match GpuContext::new(backend) {
+    match create_selected_gpu_context(backend) {
         Ok(ctx) if ctx.supports_compute() => Some(ctx),
         Ok(_) if require_flag("WGMESH_REQUIRE_GPU") => {
             panic!("GPU required but no adapter is available (Auto fell back to CPU)");

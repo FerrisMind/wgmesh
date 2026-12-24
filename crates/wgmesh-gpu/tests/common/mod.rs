@@ -4,6 +4,7 @@ use std::sync::OnceLock;
 
 use wgmesh_core::{Backend, WgMeshError};
 use wgmesh_gpu::GpuContext;
+use wgmesh_gpu_testkit::TestSelection;
 
 /// Returns whether an environment flag is enabled.
 ///
@@ -31,8 +32,23 @@ pub fn gpu_context() -> Option<GpuContext> {
 }
 
 fn create_gpu_context() -> Option<GpuContext> {
-    match GpuContext::new(Backend::Auto) {
-        Ok(ctx) if ctx.supports_compute() => Some(ctx),
+    let selection =
+        TestSelection::from_env().unwrap_or_else(|err| panic!("invalid GPU test selection: {err}"));
+    match GpuContext::with_adapter(
+        Backend::Auto,
+        selection.backends,
+        selection.adapter_filter.as_deref(),
+    ) {
+        Ok(ctx) if ctx.supports_compute() => {
+            if let Ok(info) = ctx.adapter_info() {
+                eprintln!(
+                    "wgmesh-gpu integration test adapter: {} (wgpu backend: {:?})",
+                    info.name,
+                    ctx.wgpu_backend()
+                );
+            }
+            Some(ctx)
+        }
         Ok(_) if require_flag("WGMESH_REQUIRE_GPU") => {
             panic!("GPU required but no adapter is available (Auto fell back to CPU)");
         }
