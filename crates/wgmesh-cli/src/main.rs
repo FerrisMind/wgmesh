@@ -1,8 +1,8 @@
 //! `wgmesh` command line interface.
 //!
 //! Provides mesh inspection, ordered cleanup stages and QEM simplification,
-//! with global backend selection, JSON reporting and explicit unsupported
-//! stubs for future commands.
+//! with global backend selection, JSON reporting and an explicit unsupported
+//! stub for the remaining bench command.
 
 #![forbid(unsafe_code)]
 

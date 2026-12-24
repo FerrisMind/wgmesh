@@ -1,5 +1,8 @@
 //! BVH implementations for WgMesh.
 //!
+//! This crate is an internal implementation detail. Use the `wgmesh` facade
+//! for the supported public API.
+//!
 //! The CPU reference BVH builds a deterministic median-split tree over
 //! borrowed `(vertices, faces)` buffers and answers closest-point, ray,
 //! unsigned-distance, and signed-distance queries. All query results use

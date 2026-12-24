@@ -7,7 +7,7 @@ license.workspace = true
 authors.workspace = true
 repository.workspace = true
 publish = false
-description = "CPU and GPU BVH for WgMesh"
+description = "Deterministic CPU BVH for WgMesh"
 
 [lints]
 workspace = true
