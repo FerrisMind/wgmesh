@@ -18,6 +18,10 @@ wgmesh-io.workspace = true
 
 [dev-dependencies]
 wgpu.workspace = true
+flate2.workspace = true
+ndarray.workspace = true
+ndarray-npy.workspace = true
+serde_json.workspace = true
 
 [features]
 default = []
