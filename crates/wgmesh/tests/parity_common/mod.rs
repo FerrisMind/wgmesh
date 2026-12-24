@@ -1589,10 +1589,12 @@ pub fn read_npy_gz_u32(path: &Path) -> Vec<u32> {
     array.iter().map(|&value| value as u32).collect()
 }
 
-/// Divergence-theorem signed volume of flat triangle data in `f64`.
+/// Divergence-theorem net signed volume of flat triangle data in `f64`.
 ///
-/// Outputs of the reference dual-contouring pipeline are closed and outward
-/// wound, so the signed volume is positive and matches the absolute volume.
+/// Outputs of the reference dual-contouring pipeline are closed nested shells
+/// with consistent winding (outer shell positive, inner cavity negative), so
+/// this returns the net signed volume matching the reference goldens rather than
+/// the sum of absolute shell volumes.
 pub fn signed_volume_flat(vertices: &[f32], faces: &[u32]) -> f64 {
     assert_eq!(vertices.len() % 3, 0, "vertex buffer must hold xyz triples");
     assert_eq!(faces.len() % 3, 0, "face buffer must hold triangles");

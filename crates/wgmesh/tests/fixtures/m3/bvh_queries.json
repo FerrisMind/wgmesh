@@ -18,7 +18,7 @@
     ],
     "derivation": "Expected values were derived offline from the pinned cuBVH ray-triangle (two-sided Moller with safe_divide epsilon 1e-6), closest-point/UVW and signed-distance formulas plus analytical cube/tetrahedron geometry and brute-force enumeration over the committed meshes. No CUDA execution is claimed and no Python or CUDA is invoked by the tests; tests re-derive the same values with the brute-force reference in bvh_parity.rs and compare the CPU and GPU facade results against the committed JSON.",
     "extension_notes": [
-      "Lower original face id wins exact (distance, face_id) and (t, face_id) ties; cuBVH instead keeps traversal-order ties. Golden queries are chosen away from exact ties and mesh edges, so face ids are unambiguous and parity with cuBVH semantics is claimed for these values.",
+      "Lower original face id wins exact (distance, face_id) and (t, face_id) ties; cuBVH instead keeps traversal-order ties. Golden distance queries project strictly into a triangle interior with a clear second-best distance margin and interior UVW, so their face ids are unambiguous; exact tie and edge behavior is covered by the dedicated facade tie, padded-leaf and signed-zero tests instead of golden points. Parity with cuBVH semantics is claimed for the unambiguous golden values.",
       "Unsigned and signed distance queries are unbounded in WgMesh; cuBVH's 1000 distance cap and face-0/distance-0 no-hit sentinel are not used. Golden query points stay within 1000 of the mesh so the shared domain is preserved; unbounded behavior is covered by separate parity tests.",
       "RayStab uses a deterministic order-independent point-bit hash offset instead of default-constructed pcg32 (WGSL has no u64); face ids and distances are identical for the golden points, and exact offset parity with pcg32 is not claimed.",
       "Watertight signed distance averages unit normals of triangles within squared distance 1e-6 of the closest point. If no finite non-zero normal is accumulated, WgMesh falls back to the closest triangle's valid unit normal and then to positive distance; cuBVH would divide by zero and produce NaN.",
@@ -27,7 +27,7 @@
     ],
     "notes": [
       "face_id is 0-based in original input face order; null face_id marks a ray miss and is never emitted for distance queries.",
-      "Ray cases include axis-parallel hits, a hit whose intersection lies on the back side of the outward face (a ray from inside the cube), open-sheet hits and misses and three miss sentinels across cube, tetrahedron, torus and square_with_hole.",
+      "Ray cases include axis-parallel hits, a hit whose intersection lies on the back side of the outward face (a ray from inside the cube), open-sheet hits and misses and four miss sentinels across cube, tetrahedron, torus and square_with_hole.",
       "Signed cases include both Watertight inside/outside signs and RayStab signs for closed meshes plus both sides of the open square_with_hole mesh, where at least one of the 32 Fibonacci stab rays always misses and therefore signs positive.",
       "Expected uvw values are barycentric coordinates of the closest point on the reported face in original vertex order (u at face[0], v at face[1], w at face[2]) and sum to 1."
     ]
@@ -68,10 +68,10 @@
       {
         "id": "cube_far_within_cap",
         "mesh": "cube.obj",
-        "point": [500.0, 0.3, 0.7],
-        "distance": 499.0,
+        "point": [50.0, 0.3, 0.7],
+        "distance": 49.0,
         "face_id": 11,
-        "uvw": [0.300000012, 0.300000012, 0.399999976]
+        "uvw": [0.3, 0.3, 0.39999998]
       },
       {
         "id": "tetra_inside",
@@ -100,18 +100,18 @@
       {
         "id": "torus_outside_hole",
         "mesh": "torus.obj",
-        "point": [0.3, 0.2, 0.4],
-        "distance": 1.166087270,
-        "face_id": 75,
-        "uvw": [0.0, 0.408931553, 0.591068447]
+        "point": [1.232915, 0.464333, 0.32857],
+        "distance": 0.24999955,
+        "face_id": 72,
+        "uvw": [0.33333343, 0.33333385, 0.33333272]
       },
       {
         "id": "torus_outside_outer",
         "mesh": "torus.obj",
-        "point": [3.0, 0.2, 0.1],
-        "distance": 0.543996751,
+        "point": [2.458636, 0.869, 0.210719],
+        "distance": 0.2500001,
         "face_id": 0,
-        "uvw": [0.950717807, 0.049282219, 0.0]
+        "uvw": [0.33333367, 0.33333293, 0.33333343]
       },
       {
         "id": "open_sheet_above",
@@ -150,10 +150,10 @@
       {
         "id": "cube_far_within_cap",
         "mesh": "cube.obj",
-        "point": [500.0, 0.3, 0.7],
-        "distance": 499.0,
+        "point": [50.0, 0.3, 0.7],
+        "distance": 49.0,
         "face_id": 11,
-        "uvw": [0.300000012, 0.300000012, 0.399999976]
+        "uvw": [0.3, 0.3, 0.39999998]
       },
       {
         "id": "tetra_inside",
@@ -182,18 +182,18 @@
       {
         "id": "torus_outside_hole",
         "mesh": "torus.obj",
-        "point": [0.3, 0.2, 0.4],
-        "distance": 1.166087270,
-        "face_id": 75,
-        "uvw": [0.0, 0.408931553, 0.591068447]
+        "point": [1.232915, 0.464333, 0.32857],
+        "distance": 0.24999955,
+        "face_id": 72,
+        "uvw": [0.33333343, 0.33333385, 0.33333272]
       },
       {
         "id": "torus_outside_outer",
         "mesh": "torus.obj",
-        "point": [3.0, 0.2, 0.1],
-        "distance": 0.543996751,
+        "point": [2.458636, 0.869, 0.210719],
+        "distance": 0.2500001,
         "face_id": 0,
-        "uvw": [0.950717807, 0.049282219, 0.0]
+        "uvw": [0.33333367, 0.33333293, 0.33333343]
       },
       {
         "id": "open_sheet_above",
@@ -248,10 +248,10 @@
       {
         "id": "torus_outside_hole",
         "mesh": "torus.obj",
-        "point": [0.3, 0.2, 0.4],
-        "distance": 1.166087270,
-        "face_id": 75,
-        "uvw": [0.0, 0.408931553, 0.591068447]
+        "point": [1.232915, 0.464333, 0.32857],
+        "distance": 0.24999955,
+        "face_id": 72,
+        "uvw": [0.33333343, 0.33333385, 0.33333272]
       },
       {
         "id": "open_sheet_above",
