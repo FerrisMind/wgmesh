@@ -261,28 +261,16 @@ fn clean_negative_fill_holes_exits_one_without_output() {
 fn unsupported_stubs_exit_one_without_output() {
     let temp = TempDir::new("stubs");
     let input = fixture("triangle.obj");
-    let output_path = temp.file_arg("out.obj");
-    let cases: [(&str, Vec<String>); 2] = [
-        (
-            "unwrap",
-            vec![
-                input.clone(),
-                output_path.clone(),
-                "--page-size".to_owned(),
-                "1024".to_owned(),
-            ],
-        ),
-        (
-            "bench",
-            vec![
-                input.clone(),
-                "--op".to_owned(),
-                "simplify".to_owned(),
-                "--backend".to_owned(),
-                "cpu".to_owned(),
-            ],
-        ),
-    ];
+    let cases: [(&str, Vec<String>); 1] = [(
+        "bench",
+        vec![
+            input.clone(),
+            "--op".to_owned(),
+            "simplify".to_owned(),
+            "--backend".to_owned(),
+            "cpu".to_owned(),
+        ],
+    )];
     for (command, extra) in cases {
         let mut args = vec![command.to_owned()];
         args.extend(extra);

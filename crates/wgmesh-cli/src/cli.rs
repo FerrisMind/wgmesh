@@ -8,6 +8,7 @@ mod remesh;
 mod report;
 mod simplify;
 mod stubs;
+mod unwrap;
 
 use clap::{Args, CommandFactory, Parser, Subcommand, ValueEnum, error::ErrorKind};
 use wgmesh::{AdapterPreference, Backend, Result};
@@ -143,8 +144,8 @@ pub enum Command {
     Simplify(simplify::SimplifyArgs),
     /// Remesh a mesh with narrow-band dual contouring.
     Remesh(remesh::RemeshArgs),
-    /// Reserved for a future release.
-    Unwrap(stubs::StubArgs),
+    /// Unwrap UVs into a packed atlas and write an OBJ with UVs.
+    Unwrap(unwrap::UnwrapArgs),
     /// Query distances or ray hits through the mesh BVH.
     Bvh(bvh::BvhArgs),
     /// Reserved for a future release.
@@ -170,7 +171,7 @@ pub fn run(cli: Cli) -> Result<()> {
         Command::Clean(args) => clean::run(&cli.global, requested, args),
         Command::Simplify(args) => simplify::run(&cli.global, requested, args),
         Command::Remesh(args) => remesh::run(&cli.global, requested, args),
-        Command::Unwrap(_) => stubs::unsupported("unwrap"),
+        Command::Unwrap(args) => unwrap::run(&cli.global, requested, args),
         Command::Bvh(args) => bvh::run(&cli.global, requested, args),
         Command::Bench(_) => stubs::unsupported("bench"),
     }
