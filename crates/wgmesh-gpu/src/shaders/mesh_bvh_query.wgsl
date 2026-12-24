@@ -1,14 +1,15 @@
 // GPU unsigned-distance and UVW query over the built LBVH.
 //
-// Concatenated after `mesh_bvh_common.wgsl`; declares the module-scope
-// `bvh_nodes`/`bvh_triangles` storage bindings read by the common traversal.
-// No distance cap (unbounded closest search), lexicographic `(dist_sq,
-// face_id)` tie with lower face id winning, conservative node pruning, and
-// the Ericson region UVW from the common closest-point helper.
+// Concatenated after `mesh_exact_math.wgsl` and `mesh_bvh_common.wgsl`;
+// declares the module-scope `bvh_nodes`/`bvh_triangles` storage bindings read
+// by the common traversal. No distance cap (unbounded closest search),
+// lexicographic `(dist_sq, face_id)` tie with lower face id winning,
+// conservative node pruning, and the Ericson region UVW from the common
+// closest-point helper.
 
 struct UnsignedDistanceParams {
     point_count: u32,
-    _pad0: u32,
+    zero: f32,
     _pad1: u32,
     _pad2: u32,
 };
@@ -27,12 +28,13 @@ fn unsigned_distance(@builtin(global_invocation_id) global_id: vec3<u32>) {
     if (index >= params.point_count) {
         return;
     }
+    let z = bitcast<u32>(params.zero);
     let point = points[index].xyz;
-    let hit = bvh_closest_hit(point);
+    let hit = bvh_closest_hit(point, z);
     let dist_sq = hit.dist_sq;
     var distance = 0.0;
     if (dist_sq > 0.0) {
-        distance = sqrt(dist_sq);
+        distance = xm_sqrt(dist_sq, z);
     }
     out_distances[index] = distance;
     out_face_ids[index] = hit.face_id;

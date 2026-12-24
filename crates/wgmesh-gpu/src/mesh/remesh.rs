@@ -22,6 +22,7 @@ use wgmesh_core::{RemeshOptions, Result, WgMeshError};
 
 use super::bvh::GpuBvh;
 use super::dispatch::checked_blocks;
+use super::exact_math::exact_math_source;
 use super::sort::{GpuSortedLexPairs, stable_sort_pairs_lex_u32_gpu};
 use super::storage::{
     GpuMeshData, GpuOpResult, PassStats, canonical_buffer_len, validate_storage_buffer_len,
@@ -36,7 +37,7 @@ const REMESH_WGSL: &str = include_str!("../shaders/mesh_remesh.wgsl");
 
 fn remesh_source() -> &'static str {
     static SOURCE: OnceLock<String> = OnceLock::new();
-    SOURCE.get_or_init(|| concatenate_sources(&[COMMON_WGSL, REMESH_WGSL]))
+    SOURCE.get_or_init(|| concatenate_sources(&[exact_math_source(), COMMON_WGSL, REMESH_WGSL]))
 }
 
 /// Largest supported grid resolution per axis.
@@ -58,7 +59,8 @@ struct RemeshParams {
     threshold: f32,
     scale: f32,
     project_back: f32,
-    _pad0: f32,
+    /// Runtime-loaded zero (`+0.0`), read by held exact WGSL helpers as `z`.
+    zero: f32,
     _pad1: f32,
     _pad2: f32,
     center: [f32; 4],
@@ -76,7 +78,7 @@ impl Default for RemeshParams {
             threshold: 0.0,
             scale: 0.0,
             project_back: 0.0,
-            _pad0: 0.0,
+            zero: 0.0,
             _pad1: 0.0,
             _pad2: 0.0,
             center: [0.0; 4],
