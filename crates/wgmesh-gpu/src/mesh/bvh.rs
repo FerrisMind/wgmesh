@@ -28,12 +28,33 @@
 //! pruning and Ericson-region UVW output. This balanced Morton heap is a
 //! locked internal deviation from the Karras tree label; tree shape is not
 //! observable in query results.
+//!
+//! [`GpuBvh::ray_trace`] uses the same bounded-stack traversal with the
+//! two-sided Möller test from the shared WGSL helpers, a strict `t < 1000.0`
+//! hit cap, lexicographic `(t, face_id)` ties (lower original face id wins),
+//! equality-allowed child slab entries and the reference BVH miss sentinel
+//! (`face_id = None`, depth `1000.0`, position `origin + 1000 * direction`).
+//! Inputs must satisfy the finite-output bound `abs(origin) + 1000 *
+//! abs(direction) <= f32::MAX` before dispatch.
+//!
+//! [`GpuBvh::signed_distance`] starts from the unbounded closest hit and
+//! supports [`SignedDistanceMode::Watertight`] (averaged unit normals of
+//! triangles within squared distance `< 1e-6` of the closest point, signed
+//! with a bitwise `copy_sign` including signed zero) and
+//! [`SignedDistanceMode::RayStab`] (32 Fibonacci-lattice directions cast in
+//! both signs with the ray predicates). Locked WgMesh extensions: lower-face-id
+//! ties, the closest-triangle-normal then positive fallback when no valid
+//! normal exists (reference BVH divides by zero), and the deterministic point-bit hash
+//! lattice offset instead of PCG32.
 
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use bytemuck::{Pod, Zeroable};
-use wgmesh_core::{DistanceOptions, DistanceResult, OpStats, Result, WgMeshError};
+use wgmesh_core::{
+    DistanceOptions, DistanceResult, OpStats, RayTraceResult, Result, SignedDistanceMode,
+    SignedDistanceOptions, WgMeshError,
+};
 
 use super::dispatch::checked_blocks;
 use super::sort::stable_sort_pairs_u32_gpu;
@@ -45,6 +66,13 @@ use crate::{BindingSpec, BufferKind, BufferPool, GpuContext, PipelineCache};
 const COMMON_WGSL: &str = include_str!("../shaders/mesh_bvh_common.wgsl");
 const BUILD_WGSL: &str = include_str!("../shaders/mesh_bvh_build.wgsl");
 const QUERY_WGSL: &str = include_str!("../shaders/mesh_bvh_query.wgsl");
+const RAY_WGSL: &str = include_str!("../shaders/mesh_bvh_ray.wgsl");
+const SIGNED_WGSL: &str = include_str!("../shaders/mesh_bvh_signed.wgsl");
+
+/// Exclusive maximum hit distance for rays (reference BVH `MAX_DIST`).
+const RAY_MAX_DISTANCE: f32 = 1000.0;
+/// Absolute `f64` bound on `abs(origin) + 1000 * abs(direction)`.
+const MAX_RAY_OUTPUT_BOUND: f64 = f32::MAX as f64;
 
 /// Triangles per LBVH leaf.
 pub const BVH_LEAF_SIZE: u32 = 4;
@@ -156,7 +184,22 @@ struct UnsignedDistanceParams {
     _pad: [u32; 3],
 }
 
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Pod, Zeroable)]
+struct RayTraceParams {
+    ray_count: u32,
+    _pad: [u32; 3],
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Pod, Zeroable)]
+struct SignedDistanceParams {
+    point_count: u32,
+    _pad: [u32; 3],
+}
+
 type QueryOutputs = (Vec<f32>, Vec<u32>, Option<Vec<[f32; 3]>>);
+type RayOutputs = (Vec<[f32; 3]>, Vec<Option<u32>>, Vec<f32>);
 
 /// Pure host layout arithmetic for a face count.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -764,6 +807,324 @@ impl GpuBvh {
         let stats = OpStats::new(backend, Some(adapter_name), 1, 1, started.elapsed());
         DistanceResult::new(distances, face_ids, uvw, stats)
     }
+
+    /// Traces rays against the tree using two-sided Möller intersection.
+    ///
+    /// Hits require a strict `0 <= t < 1000.0`; exact `t` ties choose the
+    /// lower original face id. Misses return the reference BVH sentinel: face id
+    /// `None`, depth `1000.0`, position `origin + 1000.0 * direction`.
+    /// Empty input returns an empty result with zero stages/dispatches and no
+    /// GPU work.
+    ///
+    /// # Errors
+    ///
+    /// - `InvalidInput` for mismatched slice lengths, non-finite origins or
+    ///   directions, zero directions, or an origin/direction pair whose
+    ///   finite-output bound `abs(origin) + 1000 * abs(direction)` exceeds
+    ///   `f32::MAX`.
+    /// - `LimitExceeded` when the ray count, buffers, or dispatch workgroups
+    ///   exceed device limits.
+    /// - GPU mapping/validation errors mapped per the buffer pool/cache.
+    pub fn ray_trace(
+        &mut self,
+        origins: &[[f32; 3]],
+        directions: &[[f32; 3]],
+    ) -> Result<RayTraceResult> {
+        let started = Instant::now();
+        validate_ray_inputs(origins, directions)?;
+        let backend = self.context.backend();
+        let adapter_name = self.context.adapter_info()?.name.clone();
+        let count = u32::try_from(origins.len()).map_err(|_| {
+            WgMeshError::LimitExceeded(format!("ray count {} exceeds u32 limits", origins.len()))
+        })?;
+        if count == 0 {
+            let stats = OpStats::new(backend, Some(adapter_name), 0, 0, started.elapsed());
+            return RayTraceResult::new(Vec::new(), Vec::new(), Vec::new(), stats);
+        }
+
+        let limits = self.context.limits()?;
+        let blocks = preflight_query_count(count, limits)?;
+        let device = self.context.device()?;
+        let queue = self.context.queue()?;
+        let scalar_bytes = u64::from(count) * 4;
+        let vec4_bytes = u64::from(count) * 16;
+        validate_storage_buffer_len(vec4_bytes, limits, "ray trace origins")?;
+        validate_storage_buffer_len(vec4_bytes, limits, "ray trace directions")?;
+        validate_storage_buffer_len(vec4_bytes, limits, "ray trace positions")?;
+        validate_storage_buffer_len(scalar_bytes, limits, "ray trace face ids")?;
+        validate_storage_buffer_len(scalar_bytes, limits, "ray trace depths")?;
+        let ray_source = concatenate_sources(&[COMMON_WGSL, RAY_WGSL]);
+        let nodes = self.nodes.clone();
+        let triangles = self.triangles.clone();
+
+        let mut tracked: Vec<(BufferKind, wgpu::Buffer)> = Vec::new();
+        let result = (|| -> Result<RayOutputs> {
+            let origin_vec4: Vec<[f32; 4]> = origins
+                .iter()
+                .map(|origin| [origin[0], origin[1], origin[2], 0.0])
+                .collect();
+            let direction_vec4: Vec<[f32; 4]> = directions
+                .iter()
+                .map(|direction| [direction[0], direction[1], direction[2], 0.0])
+                .collect();
+            let origin_buf = {
+                let buffer = self.pool.upload(&origin_vec4)?;
+                tracked.push((BufferKind::Storage, buffer.clone()));
+                buffer
+            };
+            let direction_buf = {
+                let buffer = self.pool.upload(&direction_vec4)?;
+                tracked.push((BufferKind::Storage, buffer.clone()));
+                buffer
+            };
+            let params_buf = {
+                let buffer = self.pool.upload_uniform(&RayTraceParams {
+                    ray_count: count,
+                    _pad: [0; 3],
+                })?;
+                tracked.push((BufferKind::Uniform, buffer.clone()));
+                buffer
+            };
+            let out_positions = acquire_query_buffer(&mut self.pool, vec4_bytes, &mut tracked)?;
+            let out_faces = acquire_query_buffer(&mut self.pool, scalar_bytes, &mut tracked)?;
+            let out_depths = acquire_query_buffer(&mut self.pool, scalar_bytes, &mut tracked)?;
+
+            let specs = [
+                BindingSpec::uniform(0),
+                BindingSpec::storage_read_only(1),
+                BindingSpec::storage_read_only(2),
+                BindingSpec::storage_read_only(3),
+                BindingSpec::storage_read_only(4),
+                BindingSpec::storage(5),
+                BindingSpec::storage(6),
+                BindingSpec::storage(7),
+            ];
+            let layout = self.cache.bind_group_layout(&specs)?;
+            let pipeline = self
+                .cache
+                .compute_pipeline(&ray_source, "ray_trace", &specs)?;
+            let entries = [
+                (0, &params_buf),
+                (1, &nodes),
+                (2, &triangles),
+                (3, &origin_buf),
+                (4, &direction_buf),
+                (5, &out_positions),
+                (6, &out_faces),
+                (7, &out_depths),
+            ];
+            let bind_entries: Vec<wgpu::BindGroupEntry<'_>> = entries
+                .iter()
+                .map(|(binding, buffer)| wgpu::BindGroupEntry {
+                    binding: *binding,
+                    resource: buffer.as_entire_binding(),
+                })
+                .collect();
+            let group = capture_gpu_errors(device, || {
+                device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("wgmesh-bvh-ray-trace"),
+                    layout: &layout,
+                    entries: &bind_entries,
+                })
+            })?;
+            let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("wgmesh-bvh-ray-trace"),
+            });
+            {
+                let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                    label: Some("wgmesh-bvh-ray-trace-pass"),
+                    timestamp_writes: None,
+                });
+                pass.set_pipeline(&pipeline);
+                pass.set_bind_group(0, &group, &[]);
+                pass.dispatch_workgroups(blocks, 1, 1);
+            }
+            let _ = queue.submit([encoder.finish()]);
+
+            let raw = readback_combined(
+                &mut self.pool,
+                device,
+                queue,
+                &[
+                    (&out_positions, vec4_bytes),
+                    (&out_faces, scalar_bytes),
+                    (&out_depths, scalar_bytes),
+                ],
+            )?;
+            let positions = decode_vec4_xyz(&raw[..vec4_bytes as usize]);
+            let face_start = vec4_bytes as usize;
+            let depth_start = face_start + scalar_bytes as usize;
+            let face_ids = decode_u32s(&raw[face_start..depth_start])
+                .into_iter()
+                .map(ray_face_id_from_gpu)
+                .collect();
+            let depths = decode_f32s(&raw[depth_start..]);
+            Ok((positions, face_ids, depths))
+        })();
+
+        for (kind, buffer) in tracked {
+            self.pool.release(kind, buffer);
+        }
+        let (positions, face_ids, depths) = result?;
+        let stats = OpStats::new(backend, Some(adapter_name), 1, 1, started.elapsed());
+        RayTraceResult::new(positions, face_ids, depths, stats)
+    }
+
+    /// Computes signed distances, closest face ids, and optional UVW using
+    /// the requested [`SignedDistanceMode`].
+    ///
+    /// Empty queries return empty results with zero stages/dispatches and no
+    /// GPU work. Non-empty queries issue one compute dispatch and read back
+    /// the three output buffers once.
+    ///
+    /// # Errors
+    ///
+    /// - `InvalidInput` when any query point has a non-finite coordinate.
+    /// - `LimitExceeded` when the point count, buffers, or dispatch workgroups
+    ///   exceed device limits.
+    /// - GPU mapping/validation errors mapped per the buffer pool/cache.
+    pub fn signed_distance(
+        &mut self,
+        points: &[[f32; 3]],
+        options: SignedDistanceOptions,
+    ) -> Result<DistanceResult> {
+        let started = Instant::now();
+        for (index, point) in points.iter().enumerate() {
+            if !point.iter().all(|coordinate| coordinate.is_finite()) {
+                return Err(WgMeshError::InvalidInput(format!(
+                    "query point {index} has a non-finite coordinate"
+                )));
+            }
+        }
+        let backend = self.context.backend();
+        let adapter_name = self.context.adapter_info()?.name.clone();
+        let count = u32::try_from(points.len()).map_err(|_| {
+            WgMeshError::LimitExceeded(format!(
+                "query point count {} exceeds u32 limits",
+                points.len()
+            ))
+        })?;
+        if count == 0 {
+            let stats = OpStats::new(backend, Some(adapter_name), 0, 0, started.elapsed());
+            let uvw = options.return_uvw().then(Vec::new);
+            return DistanceResult::new(Vec::new(), Vec::new(), uvw, stats);
+        }
+
+        let limits = self.context.limits()?;
+        let blocks = preflight_query_count(count, limits)?;
+        let device = self.context.device()?;
+        let queue = self.context.queue()?;
+        let scalar_bytes = u64::from(count) * 4;
+        let vec4_bytes = u64::from(count) * 16;
+        validate_storage_buffer_len(vec4_bytes, limits, "signed distance points")?;
+        validate_storage_buffer_len(scalar_bytes, limits, "signed distance distances")?;
+        validate_storage_buffer_len(scalar_bytes, limits, "signed distance face ids")?;
+        validate_storage_buffer_len(vec4_bytes, limits, "signed distance uvw")?;
+        let signed_source = concatenate_sources(&[COMMON_WGSL, SIGNED_WGSL]);
+        let entry = signed_entry_name(options.mode());
+        let nodes = self.nodes.clone();
+        let triangles = self.triangles.clone();
+
+        let mut tracked: Vec<(BufferKind, wgpu::Buffer)> = Vec::new();
+        let result = (|| -> Result<QueryOutputs> {
+            let point_vec4: Vec<[f32; 4]> = points
+                .iter()
+                .map(|point| [point[0], point[1], point[2], 0.0])
+                .collect();
+            let point_buf = {
+                let buffer = self.pool.upload(&point_vec4)?;
+                tracked.push((BufferKind::Storage, buffer.clone()));
+                buffer
+            };
+            let params_buf = {
+                let buffer = self.pool.upload_uniform(&SignedDistanceParams {
+                    point_count: count,
+                    _pad: [0; 3],
+                })?;
+                tracked.push((BufferKind::Uniform, buffer.clone()));
+                buffer
+            };
+            let out_distances = acquire_query_buffer(&mut self.pool, scalar_bytes, &mut tracked)?;
+            let out_faces = acquire_query_buffer(&mut self.pool, scalar_bytes, &mut tracked)?;
+            let out_uvw = acquire_query_buffer(&mut self.pool, vec4_bytes, &mut tracked)?;
+
+            let specs = [
+                BindingSpec::uniform(0),
+                BindingSpec::storage_read_only(1),
+                BindingSpec::storage_read_only(2),
+                BindingSpec::storage_read_only(3),
+                BindingSpec::storage(4),
+                BindingSpec::storage(5),
+                BindingSpec::storage(6),
+            ];
+            let layout = self.cache.bind_group_layout(&specs)?;
+            let pipeline = self.cache.compute_pipeline(&signed_source, entry, &specs)?;
+            let entries = [
+                (0, &params_buf),
+                (1, &nodes),
+                (2, &triangles),
+                (3, &point_buf),
+                (4, &out_distances),
+                (5, &out_faces),
+                (6, &out_uvw),
+            ];
+            let bind_entries: Vec<wgpu::BindGroupEntry<'_>> = entries
+                .iter()
+                .map(|(binding, buffer)| wgpu::BindGroupEntry {
+                    binding: *binding,
+                    resource: buffer.as_entire_binding(),
+                })
+                .collect();
+            let group = capture_gpu_errors(device, || {
+                device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("wgmesh-bvh-signed-distance"),
+                    layout: &layout,
+                    entries: &bind_entries,
+                })
+            })?;
+            let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("wgmesh-bvh-signed-distance"),
+            });
+            {
+                let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                    label: Some("wgmesh-bvh-signed-distance-pass"),
+                    timestamp_writes: None,
+                });
+                pass.set_pipeline(&pipeline);
+                pass.set_bind_group(0, &group, &[]);
+                pass.dispatch_workgroups(blocks, 1, 1);
+            }
+            let _ = queue.submit([encoder.finish()]);
+
+            let raw = readback_combined(
+                &mut self.pool,
+                device,
+                queue,
+                &[
+                    (&out_distances, scalar_bytes),
+                    (&out_faces, scalar_bytes),
+                    (&out_uvw, vec4_bytes),
+                ],
+            )?;
+            let distances = decode_f32s(&raw[..scalar_bytes as usize]);
+            let face_start = scalar_bytes as usize;
+            let faces_end = face_start + scalar_bytes as usize;
+            let face_ids = decode_u32s(&raw[face_start..faces_end]);
+            let uvw = if options.return_uvw() {
+                Some(decode_uvw_triples(&raw[faces_end..]))
+            } else {
+                None
+            };
+            Ok((distances, face_ids, uvw))
+        })();
+
+        for (kind, buffer) in tracked {
+            self.pool.release(kind, buffer);
+        }
+        let (distances, face_ids, uvw) = result?;
+        let stats = OpStats::new(backend, Some(adapter_name), 1, 1, started.elapsed());
+        DistanceResult::new(distances, face_ids, uvw, stats)
+    }
 }
 
 /// Preflight seam shared by the distance query paths: validates the query
@@ -775,6 +1136,73 @@ impl GpuBvh {
 /// `limits.max_compute_workgroups_per_dimension`.
 pub(crate) fn preflight_query_count(count: u32, limits: &wgpu::Limits) -> Result<u32> {
     checked_blocks(count, limits)
+}
+
+/// Maps a GPU ray face-id output to the public hit face id.
+///
+/// The shader writes `u32::MAX` for a missed ray; every real original face id
+/// is reported as `Some`.
+fn ray_face_id_from_gpu(raw: u32) -> Option<u32> {
+    if raw == u32::MAX { None } else { Some(raw) }
+}
+
+/// Entry point name for a signed-distance mode.
+fn signed_entry_name(mode: SignedDistanceMode) -> &'static str {
+    match mode {
+        SignedDistanceMode::Watertight => "signed_watertight",
+        SignedDistanceMode::RayStab => "signed_raystab",
+    }
+}
+
+/// Validates ray inputs before dispatch.
+///
+/// Requires equal slice lengths, finite origins and directions, non-zero
+/// directions, and the finite-output bound `abs(origin) + 1000 *
+/// abs(direction) <= f32::MAX` on every axis, matching the CPU reference.
+fn validate_ray_inputs(origins: &[[f32; 3]], directions: &[[f32; 3]]) -> Result<()> {
+    if origins.len() != directions.len() {
+        return Err(WgMeshError::InvalidInput(
+            "ray origins and directions must have the same length".to_owned(),
+        ));
+    }
+    let max_distance = f64::from(RAY_MAX_DISTANCE);
+    for (index, (&origin, &direction)) in origins.iter().zip(directions.iter()).enumerate() {
+        if !origin.iter().all(|value| value.is_finite()) {
+            return Err(WgMeshError::InvalidInput(format!(
+                "ray {index} origin has a non-finite coordinate"
+            )));
+        }
+        if !direction.iter().all(|value| value.is_finite()) {
+            return Err(WgMeshError::InvalidInput(format!(
+                "ray {index} direction has a non-finite coordinate"
+            )));
+        }
+        if direction[0] == 0.0 && direction[1] == 0.0 && direction[2] == 0.0 {
+            return Err(WgMeshError::InvalidInput(format!(
+                "ray {index} direction must be non-zero"
+            )));
+        }
+        for axis in 0..3 {
+            let origin_abs = f64::from(origin[axis]).abs();
+            let direction_abs = f64::from(direction[axis]).abs();
+            // Compare without adding in `f64`, where a small direction term
+            // would be rounded away next to a near-`f32::MAX` origin.
+            if origin_abs > MAX_RAY_OUTPUT_BOUND
+                || direction_abs > (MAX_RAY_OUTPUT_BOUND - origin_abs) / max_distance
+            {
+                return Err(WgMeshError::InvalidInput(format!(
+                    "ray {index} origin and direction exceed the finite output range"
+                )));
+            }
+            let miss = origin[axis] + RAY_MAX_DISTANCE * direction[axis];
+            if !miss.is_finite() {
+                return Err(WgMeshError::InvalidInput(format!(
+                    "ray {index} origin and direction exceed the finite output range"
+                )));
+            }
+        }
+    }
+    Ok(())
 }
 
 fn acquire_query_buffer(
@@ -908,5 +1336,11 @@ fn decode_uvw_triples(bytes: &[u8]) -> Vec<[f32; 3]> {
         .collect()
 }
 
+fn decode_vec4_xyz(bytes: &[u8]) -> Vec<[f32; 3]> {
+    decode_uvw_triples(bytes)
+}
+
+#[cfg(test)]
+mod ray_signed_tests;
 #[cfg(test)]
 mod tests;
