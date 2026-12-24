@@ -12,6 +12,7 @@ pub mod cleanup_basic;
 pub mod cleanup_structural;
 pub mod connectivity;
 pub(crate) mod dispatch;
+pub mod exact_math;
 pub mod geometry;
 pub mod params;
 pub mod remesh;
