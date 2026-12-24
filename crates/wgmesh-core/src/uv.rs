@@ -609,7 +609,7 @@ impl UvUnwrapOptions {
 /// assert_eq!(charts.num_faces(), 1);
 /// # Ok::<(), wgmesh_core::WgMeshError>(())
 /// ```
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct ChartData {
     chart_ids: Vec<u32>,
     vertex_map: Vec<u32>,

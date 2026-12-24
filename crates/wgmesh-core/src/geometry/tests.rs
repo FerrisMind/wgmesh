@@ -244,7 +244,7 @@ fn degenerate_face_geometry_is_zero_not_nan() {
 }
 
 #[test]
-fn canceling_vertex_normals_fall_back_to_first_face_direction() {
+fn canceling_vertex_normals_fall_back_to_raw_first_cross() {
     let data = mesh(
         vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 2.0, 0.0]],
         vec![[0, 1, 2], [0, 2, 1]],
@@ -253,9 +253,23 @@ fn canceling_vertex_normals_fall_back_to_first_face_direction() {
 
     assert_vec3_close(geometry.face_normals()[0], [0.0, 0.0, 1.0]);
     assert_vec3_close(geometry.face_normals()[1], [0.0, 0.0, -1.0]);
+    // the reference's fallback assigns the raw first cross `(0, 0, 2)` without
+    // normalizing it after the canceling sum normalizes to NaN.
     for normal in geometry.vertex_normals() {
-        assert_vec3_close(*normal, [0.0, 0.0, 1.0]);
+        assert_vec3_close(*normal, [0.0, 0.0, 2.0]);
     }
+}
+
+#[test]
+fn non_finite_fallback_cross_yields_zero_vertex_normal() {
+    let data = mesh(
+        vec![[0.0, 0.0, 0.0], [3.0e38, 0.0, 0.0], [0.0, 3.0e38, 0.0]],
+        vec![[0, 1, 2]],
+    );
+    let geometry = compute(&data).expect("finite positions are valid input");
+
+    assert_eq!(geometry.face_normals(), &[[0.0; 3]]);
+    assert_eq!(geometry.vertex_normals(), &[[0.0; 3]; 3]);
 }
 
 #[test]

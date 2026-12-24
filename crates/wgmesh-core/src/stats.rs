@@ -22,7 +22,7 @@ use crate::backend::Backend;
 /// assert_eq!(stats.backend(), Backend::Cpu);
 /// assert_eq!(stats.stages(), 1);
 /// ```
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct OpStats {
     backend: Backend,
     adapter_name: Option<String>,

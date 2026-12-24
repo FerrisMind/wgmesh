@@ -1,8 +1,9 @@
 use std::time::Duration;
 
 use wgmesh_core::{
-    Backend, FillHolesOptions, GpuFace, GpuVertex, MeshData, OpStats, RemoveDegenerateOptions,
-    RemoveSmallComponentsOptions, SignedDistanceMode, SimplifyOptions, WgMeshError,
+    Backend, BoundaryLoops, ChartData, ComponentIds, Connectivity, Csr, FillHolesOptions, GpuFace,
+    GpuVertex, MeshData, OpStats, RemoveDegenerateOptions, RemoveSmallComponentsOptions,
+    SignedDistanceMode, SimplifyOptions, WgMeshError,
 };
 
 fn assert_value_traits<T: std::fmt::Debug + Clone + PartialEq + Default + Send + Sync>() {}
@@ -24,6 +25,27 @@ fn options_common_traits() {
     assert_copy_option_traits::<FillHolesOptions>();
     assert_copy_option_traits::<RemoveSmallComponentsOptions>();
     assert_copy_option_traits::<SignedDistanceMode>();
+}
+
+#[test]
+fn connectivity_and_stats_common_traits() {
+    fn assert_eq_hash_value<T>()
+    where
+        T: std::fmt::Debug + Clone + PartialEq + Eq + std::hash::Hash + Default + Send + Sync,
+    {
+    }
+    fn assert_eq_hash<T>()
+    where
+        T: std::fmt::Debug + Clone + PartialEq + Eq + std::hash::Hash + Send + Sync,
+    {
+    }
+
+    assert_eq_hash_value::<Csr>();
+    assert_eq_hash_value::<ComponentIds>();
+    assert_eq_hash_value::<BoundaryLoops>();
+    assert_eq_hash_value::<Connectivity>();
+    assert_eq_hash::<ChartData>();
+    assert_eq_hash::<OpStats>();
 }
 
 #[test]
@@ -321,4 +343,21 @@ fn serde_mesh_data_roundtrip() {
     let json = serde_json::to_string(&mesh).expect("serialize mesh");
     let decoded: MeshData = serde_json::from_str(&json).expect("deserialize mesh");
     assert_eq!(decoded, mesh);
+}
+
+#[cfg(feature = "serde")]
+#[test]
+fn serde_mesh_data_rejects_invalid_indices() {
+    let json = r#"{"positions":[[0.0,0.0,0.0],[1.0,0.0,0.0],[0.0,1.0,0.0]],"faces":[[0,1,3]]}"#;
+    let error = serde_json::from_str::<MeshData>(json)
+        .expect_err("deserialization must reject an out-of-range face index");
+    assert!(
+        error.to_string().contains("out of bounds"),
+        "unexpected error: {error}"
+    );
+    assert!(error.to_string().contains("index 3"));
+
+    // Rejection also covers an isolated index check on an empty vertex list.
+    let empty_positions = r#"{"positions":[],"faces":[[0,0,0]]}"#;
+    assert!(serde_json::from_str::<MeshData>(empty_positions).is_err());
 }

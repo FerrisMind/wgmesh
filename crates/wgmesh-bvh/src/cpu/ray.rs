@@ -227,8 +227,10 @@ pub(super) fn safe_divide(numerator: f32, denominator: f32) -> f32 {
 
 /// Two-sided Möller test matching the reference triangle intersection.
 ///
-/// Returns the hit distance or `1e6` for a rejected intersection
-/// (`u < 0`, `u > 1`, `v < 0`, `u + v > 1`, or `t < 0`).
+/// Uses the same single positive acceptance predicate as reference BVH:
+/// `u >= 0 && u <= 1 && v >= 0 && u + v <= 1 && t >= 0`. It returns the hit
+/// distance, or `1e6` when that predicate is false (including any NaN
+/// component).
 fn ray_triangle_t(
     origin: [f32; 3],
     direction: [f32; 3],
@@ -245,10 +247,10 @@ fn ray_triangle_t(
     let u = d * -dot(q, v2v0);
     let v = d * dot(q, v1v0);
     let t = d * -dot(n, rov0);
-    if u < 0.0 || u > 1.0 || v < 0.0 || (u + v) > 1.0 || t < 0.0 {
-        REJECTED_RAY_T
-    } else {
+    if (0.0..=1.0).contains(&u) && (0.0..=1.0).contains(&v) && (u + v) <= 1.0 && t >= 0.0 {
         t
+    } else {
+        REJECTED_RAY_T
     }
 }
 

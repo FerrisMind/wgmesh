@@ -70,6 +70,10 @@
 //! * Query points MUST be finite: [`MeshBvh::closest_point`] /
 //!   [`MeshBvh::closest_points`] assert the contract in every build profile
 //!   instead of returning the internal sentinel triangle id.
+//! * Extreme finite coordinates use an overflow-safe f64 closest-point path
+//!   instead of producing NaN/`inf` or panicking. Infallible closest-point
+//!   APIs saturate an unrepresentable distance at `f32::MAX`; fallible
+//!   distance APIs reject it with [`WgMeshError::InvalidInput`].
 
 use std::cmp::Ordering;
 
@@ -92,8 +96,13 @@ const MAX_LEAF_TRIANGLES: usize = 8;
 const PRUNE_RELATIVE_SLACK: f32 = 1e-5;
 
 /// Absolute companion of [`PRUNE_RELATIVE_SLACK`] (handles a zero best
-/// distance, e.g. a query point lying exactly on the surface).
+/// distance, e.g a query point lying exactly on the surface).
 const PRUNE_ABSOLUTE_SLACK: f32 = 1e-9;
+
+/// Largest coordinate magnitude for which the f32 closest-point arithmetic
+/// cannot overflow its squared/triple products. Queries involving larger
+/// finite coordinates use the f64 path instead.
+const SAFE_F32_COORDINATE: f32 = 1e8;
 
 /// Result of a closest-point query against a [`MeshBvh`].
 ///
@@ -111,6 +120,43 @@ pub struct ClosestPoint {
     pub position: [f32; 3],
     /// Unsigned distance from the query point to `position`.
     pub unsigned_distance: f32,
+}
+
+/// Internal closest-point result retaining an f64 distance so extreme finite
+/// inputs can be converted or rejected without turning into `inf`.
+#[derive(Debug, Clone, Copy)]
+struct ClosestQuery {
+    tri_id: u32,
+    uvw: [f32; 3],
+    position: [f32; 3],
+    unsigned_distance: f64,
+}
+
+impl ClosestQuery {
+    /// Converts to the public result, saturating an unrepresentable distance
+    /// at `f32::MAX` for the infallible closest-point APIs.
+    fn into_closest_point(self) -> ClosestPoint {
+        let distance = if self.unsigned_distance.is_finite() {
+            self.unsigned_distance.min(f64::from(f32::MAX)) as f32
+        } else {
+            f32::MAX
+        };
+        ClosestPoint {
+            tri_id: self.tri_id,
+            uvw: self.uvw,
+            position: self.position,
+            unsigned_distance: distance,
+        }
+    }
+
+    /// Returns the unsigned distance when it fits the finite f32 range.
+    fn finite_distance(&self) -> Option<f32> {
+        if self.unsigned_distance.is_finite() && self.unsigned_distance <= f64::from(f32::MAX) {
+            Some(self.unsigned_distance as f32)
+        } else {
+            None
+        }
+    }
 }
 
 /// One BVH node. `count > 0` marks a leaf whose triangles live at
@@ -136,6 +182,9 @@ pub struct MeshBvh<'a> {
     nodes: Vec<BvhNode>,
     /// Triangle ids grouped by leaf; leaves index contiguous ranges.
     tri_order: Vec<u32>,
+    /// Largest absolute vertex coordinate, used to select the overflow-safe
+    /// f64 query path for extreme finite meshes.
+    max_coordinate: f32,
 }
 
 impl<'a> MeshBvh<'a> {
@@ -183,6 +232,10 @@ impl<'a> MeshBvh<'a> {
             ));
         }
 
+        let max_coordinate = vertices
+            .iter()
+            .fold(0.0f32, |maximum, &value| maximum.max(value.abs()));
+
         let mut centroids = Vec::with_capacity(triangle_count);
         for triangle in faces.as_chunks::<3>().0 {
             let a = vertex(vertices, triangle[0] as usize);
@@ -203,6 +256,7 @@ impl<'a> MeshBvh<'a> {
             faces,
             nodes,
             tri_order: order,
+            max_coordinate,
         })
     }
 
@@ -219,14 +273,22 @@ impl<'a> MeshBvh<'a> {
     /// triangle and would otherwise return the internal sentinel triangle
     /// id. Every in-tree caller validates its positions (remesh checks the
     /// input vertices; the bake path interpolates validated atlas vertices).
+    ///
+    /// Extreme finite coordinates are evaluated in f64 instead of producing
+    /// NaN or panicking. If the closest distance is larger than `f32::MAX`
+    /// and therefore not representable, `unsigned_distance` saturates at
+    /// `f32::MAX`; the fallible distance APIs report that case as
+    /// [`WgMeshError::InvalidInput`] instead.
     pub fn closest_point(&self, point: [f32; 3]) -> ClosestPoint {
         let mut stack = Vec::with_capacity(64);
         self.query(point, None, &mut stack)
             .expect("unlimited query yields a hit")
+            .into_closest_point()
     }
 
     /// Batched [`Self::closest_point`]: one result per input point, in input
-    /// order. Every point must satisfy the same finite-input contract.
+    /// order. Every point must satisfy the same finite-input contract and
+    /// extreme-coordinate saturation rule.
     pub fn closest_points(&self, points: &[[f32; 3]]) -> Vec<ClosestPoint> {
         let mut stack = Vec::with_capacity(64);
         points
@@ -234,6 +296,7 @@ impl<'a> MeshBvh<'a> {
             .map(|&point| {
                 self.query(point, None, &mut stack)
                     .expect("unlimited query yields a hit")
+                    .into_closest_point()
             })
             .collect()
     }
@@ -247,6 +310,8 @@ impl<'a> MeshBvh<'a> {
     /// makes narrow-band distance tests on ambient grid samples cheap.
     ///
     /// `max_distance` must be finite and non-negative; points must be finite.
+    /// The cutoff and extreme finite coordinates are compared in f64, so a
+    /// cutoff at or near `f32::MAX` remains meaningful.
     pub fn closest_points_within(
         &self,
         points: &[[f32; 3]],
@@ -256,24 +321,42 @@ impl<'a> MeshBvh<'a> {
             max_distance.is_finite() && max_distance >= 0.0,
             "MeshBvh::closest_points_within requires a finite non-negative cutoff, got {max_distance}"
         );
+        let max_distance = f64::from(max_distance);
         let cutoff_sq = max_distance * max_distance;
         let mut stack = Vec::with_capacity(64);
         points
             .iter()
-            .map(|&point| self.query(point, Some(cutoff_sq), &mut stack))
+            .map(|&point| {
+                self.query(point, Some(cutoff_sq), &mut stack)
+                    .map(ClosestQuery::into_closest_point)
+            })
             .collect()
     }
 
     fn query(
         &self,
         point: [f32; 3],
-        cutoff_sq: Option<f32>,
+        cutoff_sq: Option<f64>,
         stack: &mut Vec<u32>,
-    ) -> Option<ClosestPoint> {
+    ) -> Option<ClosestQuery> {
         assert!(
             point.iter().all(|value| value.is_finite()),
             "MeshBvh::closest_point requires a finite query point, got {point:?}"
         );
+        let point_is_safe = point.iter().all(|value| value.abs() <= SAFE_F32_COORDINATE);
+        if self.max_coordinate <= SAFE_F32_COORDINATE && point_is_safe {
+            self.query_f32(point, cutoff_sq, stack)
+        } else {
+            self.query_f64(point, cutoff_sq, stack)
+        }
+    }
+
+    fn query_f32(
+        &self,
+        point: [f32; 3],
+        cutoff_sq: Option<f64>,
+        stack: &mut Vec<u32>,
+    ) -> Option<ClosestQuery> {
         stack.clear();
         stack.push(0);
 
@@ -285,7 +368,13 @@ impl<'a> MeshBvh<'a> {
         let prune_limit_for = |best_distance_sq: f32| -> f32 {
             let mut limit = best_distance_sq * (1.0 + PRUNE_RELATIVE_SLACK) + PRUNE_ABSOLUTE_SLACK;
             if let Some(cutoff_sq) = cutoff_sq {
-                limit = limit.min(cutoff_sq * (1.0 + PRUNE_RELATIVE_SLACK) + PRUNE_ABSOLUTE_SLACK);
+                let cutoff_limit = if cutoff_sq >= f64::from(f32::MAX) {
+                    f32::INFINITY
+                } else {
+                    let cutoff_sq = cutoff_sq as f32;
+                    cutoff_sq * (1.0 + PRUNE_RELATIVE_SLACK) + PRUNE_ABSOLUTE_SLACK
+                };
+                limit = limit.min(cutoff_limit);
             }
             limit
         };
@@ -349,15 +438,113 @@ impl<'a> MeshBvh<'a> {
             return None;
         }
         if let Some(cutoff_sq) = cutoff_sq
-            && best_distance_sq > cutoff_sq
+            && f64::from(best_distance_sq) > cutoff_sq
         {
             return None;
         }
         debug_assert_ne!(best_tri_id, u32::MAX, "a built mesh bvh has a hit");
-        Some(ClosestPoint {
+        let unsigned_distance = f64::from(best_distance_sq.sqrt());
+        Some(ClosestQuery {
             tri_id: best_tri_id,
             uvw: best_uvw,
             position: best_position,
+            unsigned_distance,
+        })
+    }
+
+    /// Overflow-safe f64 traversal for extreme finite coordinates.
+    fn query_f64(
+        &self,
+        point: [f32; 3],
+        cutoff_sq: Option<f64>,
+        stack: &mut Vec<u32>,
+    ) -> Option<ClosestQuery> {
+        stack.clear();
+        stack.push(0);
+
+        let query_point = f64_point(point);
+        let mut best_distance_sq = f64::INFINITY;
+        let mut best_tri_id = u32::MAX;
+        let mut best_position = [0.0f64; 3];
+        let mut best_uvw = [0.0f64; 3];
+
+        let prune_limit_for = |best_distance_sq: f64| -> f64 {
+            let mut limit = best_distance_sq * (1.0 + f64::from(PRUNE_RELATIVE_SLACK))
+                + f64::from(PRUNE_ABSOLUTE_SLACK);
+            if let Some(cutoff_sq) = cutoff_sq {
+                limit = limit.min(
+                    cutoff_sq * (1.0 + f64::from(PRUNE_RELATIVE_SLACK))
+                        + f64::from(PRUNE_ABSOLUTE_SLACK),
+                );
+            }
+            limit
+        };
+
+        while let Some(node_index) = stack.pop() {
+            let node = self.nodes[node_index as usize];
+            let node_distance_sq = aabb_distance_sq_f64(query_point, node.min, node.max);
+            if node_distance_sq > prune_limit_for(best_distance_sq) {
+                continue;
+            }
+            if node.count > 0 {
+                let start = node.left as usize;
+                let end = start + node.count as usize;
+                for &tri_id in &self.tri_order[start..end] {
+                    let base = tri_id as usize * 3;
+                    let a = f64_point(vertex(self.vertices, self.faces[base] as usize));
+                    let b = f64_point(vertex(self.vertices, self.faces[base + 1] as usize));
+                    let c = f64_point(vertex(self.vertices, self.faces[base + 2] as usize));
+                    let (position, uvw) = closest_point_on_triangle_f64(query_point, a, b, c);
+                    let candidate_distance_sq = dist_sq_f64(query_point, position);
+                    if candidate_distance_sq < best_distance_sq
+                        || (candidate_distance_sq == best_distance_sq && tri_id < best_tri_id)
+                    {
+                        best_distance_sq = candidate_distance_sq;
+                        best_tri_id = tri_id;
+                        best_position = position;
+                        best_uvw = uvw;
+                    }
+                }
+            } else {
+                let left = node.left;
+                let right = node.right;
+                let left_node = self.nodes[left as usize];
+                let right_node = self.nodes[right as usize];
+                let left_distance_sq =
+                    aabb_distance_sq_f64(query_point, left_node.min, left_node.max);
+                let right_distance_sq =
+                    aabb_distance_sq_f64(query_point, right_node.min, right_node.max);
+                let limit = prune_limit_for(best_distance_sq);
+                if left_distance_sq <= right_distance_sq {
+                    if right_distance_sq <= limit {
+                        stack.push(right);
+                    }
+                    if left_distance_sq <= limit {
+                        stack.push(left);
+                    }
+                } else {
+                    if left_distance_sq <= limit {
+                        stack.push(left);
+                    }
+                    if right_distance_sq <= limit {
+                        stack.push(right);
+                    }
+                }
+            }
+        }
+
+        if best_tri_id == u32::MAX {
+            return None;
+        }
+        if let Some(cutoff_sq) = cutoff_sq
+            && best_distance_sq > cutoff_sq
+        {
+            return None;
+        }
+        Some(ClosestQuery {
+            tri_id: best_tri_id,
+            uvw: best_uvw.map(finite_f32),
+            position: best_position.map(finite_f32),
             unsigned_distance: best_distance_sq.sqrt(),
         })
     }
@@ -642,6 +829,195 @@ fn cross(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
 fn dist_sq(a: [f32; 3], b: [f32; 3]) -> f32 {
     let difference = sub(a, b);
     dot(difference, difference)
+}
+
+fn f64_point(point: [f32; 3]) -> [f64; 3] {
+    [
+        f64::from(point[0]),
+        f64::from(point[1]),
+        f64::from(point[2]),
+    ]
+}
+
+/// Converts an f64 result back to finite f32, saturating at the representable
+/// range instead of producing `inf` or `NaN`.
+fn finite_f32(value: f64) -> f32 {
+    if value.is_nan() {
+        return 0.0;
+    }
+    if value >= f64::from(f32::MAX) {
+        f32::MAX
+    } else if value <= f64::from(f32::MIN) {
+        f32::MIN
+    } else {
+        value as f32
+    }
+}
+
+/// Squared distance from a point to an axis-aligned box in f64.
+fn aabb_distance_sq_f64(point: [f64; 3], min: [f32; 3], max: [f32; 3]) -> f64 {
+    let mut distance_sq = 0.0;
+    for axis in 0..3 {
+        let minimum = f64::from(min[axis]);
+        let maximum = f64::from(max[axis]);
+        let offset = if point[axis] < minimum {
+            minimum - point[axis]
+        } else if point[axis] > maximum {
+            point[axis] - maximum
+        } else {
+            0.0
+        };
+        distance_sq += offset * offset;
+    }
+    distance_sq
+}
+
+fn closest_point_on_triangle_f64(
+    point: [f64; 3],
+    a: [f64; 3],
+    b: [f64; 3],
+    c: [f64; 3],
+) -> ([f64; 3], [f64; 3]) {
+    let uvw = triangle_uvw_f64(point, a, b, c);
+    let position = [
+        uvw[0] * a[0] + uvw[1] * b[0] + uvw[2] * c[0],
+        uvw[0] * a[1] + uvw[1] * b[1] + uvw[2] * c[1],
+        uvw[0] * a[2] + uvw[1] * b[2] + uvw[2] * c[2],
+    ];
+    (position, uvw)
+}
+
+/// f64 mirror of [`triangle_uvw`]; f64 cannot overflow for any finite f32
+/// input range.
+fn triangle_uvw_f64(point: [f64; 3], a: [f64; 3], b: [f64; 3], c: [f64; 3]) -> [f64; 3] {
+    let ab = sub_f64(b, a);
+    let ac = sub_f64(c, a);
+    let ap = sub_f64(point, a);
+
+    let d1 = dot_f64(ab, ap);
+    let d2 = dot_f64(ac, ap);
+    if d1 <= 0.0 && d2 <= 0.0 {
+        return [1.0, 0.0, 0.0];
+    }
+
+    let bp = sub_f64(point, b);
+    let d3 = dot_f64(ab, bp);
+    let d4 = dot_f64(ac, bp);
+    if d3 >= 0.0 && d4 <= d3 {
+        return [0.0, 1.0, 0.0];
+    }
+
+    let vc = d1 * d4 - d3 * d2;
+    if vc <= 0.0 && d1 >= 0.0 && d3 <= 0.0 {
+        let denominator = d1 - d3;
+        let v = if denominator != 0.0 {
+            d1 / denominator
+        } else {
+            0.0
+        };
+        return [1.0 - v, v, 0.0];
+    }
+
+    let cp = sub_f64(point, c);
+    let d5 = dot_f64(ab, cp);
+    let d6 = dot_f64(ac, cp);
+    if d6 >= 0.0 && d5 <= d6 {
+        return [0.0, 0.0, 1.0];
+    }
+
+    let vb = d5 * d2 - d1 * d6;
+    if vb <= 0.0 && d2 >= 0.0 && d6 <= 0.0 {
+        let denominator = d2 - d6;
+        let w = if denominator != 0.0 {
+            d2 / denominator
+        } else {
+            0.0
+        };
+        return [1.0 - w, 0.0, w];
+    }
+
+    let va = d3 * d6 - d5 * d4;
+    if va <= 0.0 && (d4 - d3) >= 0.0 && (d5 - d6) >= 0.0 {
+        let denominator = (d4 - d3) + (d5 - d6);
+        let w = if denominator != 0.0 {
+            (d4 - d3) / denominator
+        } else {
+            0.0
+        };
+        return [0.0, 1.0 - w, w];
+    }
+
+    let denominator = va + vb + vc;
+    if denominator > 0.0 && denominator.is_finite() {
+        let inverse = 1.0 / denominator;
+        let v = vb * inverse;
+        let w = vc * inverse;
+        return [1.0 - v - w, v, w];
+    }
+
+    degenerate_triangle_uvw_f64(point, a, b, c)
+}
+
+fn degenerate_triangle_uvw_f64(point: [f64; 3], a: [f64; 3], b: [f64; 3], c: [f64; 3]) -> [f64; 3] {
+    let candidates = [
+        edge_candidate_f64(point, a, b, [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]),
+        edge_candidate_f64(point, b, c, [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]),
+        edge_candidate_f64(point, c, a, [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]),
+    ];
+    let mut best = candidates[0];
+    let mut best_distance_sq = dist_sq_f64(point, best.0);
+    for &candidate in &candidates[1..] {
+        let candidate_distance_sq = dist_sq_f64(point, candidate.0);
+        if candidate_distance_sq < best_distance_sq {
+            best = candidate;
+            best_distance_sq = candidate_distance_sq;
+        }
+    }
+    best.1
+}
+
+fn edge_candidate_f64(
+    point: [f64; 3],
+    start: [f64; 3],
+    end: [f64; 3],
+    start_uvw: [f64; 3],
+    end_uvw: [f64; 3],
+) -> ([f64; 3], [f64; 3]) {
+    let direction = sub_f64(end, start);
+    let length_sq = dot_f64(direction, direction);
+    let t = if length_sq > 0.0 && length_sq.is_finite() {
+        (dot_f64(sub_f64(point, start), direction) / length_sq).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let position = add_f64(start, scale_f64(direction, t));
+    let uvw = [
+        start_uvw[0] + (end_uvw[0] - start_uvw[0]) * t,
+        start_uvw[1] + (end_uvw[1] - start_uvw[1]) * t,
+        start_uvw[2] + (end_uvw[2] - start_uvw[2]) * t,
+    ];
+    (position, uvw)
+}
+
+fn add_f64(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [a[0] + b[0], a[1] + b[1], a[2] + b[2]]
+}
+
+fn sub_f64(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+}
+
+fn scale_f64(vector: [f64; 3], factor: f64) -> [f64; 3] {
+    [vector[0] * factor, vector[1] * factor, vector[2] * factor]
+}
+
+fn dot_f64(a: [f64; 3], b: [f64; 3]) -> f64 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+fn dist_sq_f64(a: [f64; 3], b: [f64; 3]) -> f64 {
+    let difference = sub_f64(a, b);
+    dot_f64(difference, difference)
 }
 
 #[cfg(test)]

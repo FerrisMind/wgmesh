@@ -24,7 +24,7 @@ use crate::mesh_data::MeshData;
 /// `offsets` has one more element than the number of rows: row `i` spans
 /// `indices[offsets[i]..offsets[i + 1]]`. All rows produced by this module are
 /// sorted in ascending id order.
-#[derive(Debug, Clone, PartialEq, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Default)]
 pub struct Csr {
     offsets: Vec<u32>,
     indices: Vec<u32>,
@@ -86,7 +86,7 @@ impl Csr {
 ///
 /// `count` is the number of components and `ids` holds one identifier per
 /// element. Identifiers are compressed by ascending root id (`0..count`).
-#[derive(Debug, Clone, PartialEq, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Default)]
 pub struct ComponentIds {
     count: u32,
     ids: Vec<u32>,
@@ -134,7 +134,7 @@ impl ComponentIds {
 /// delimited by [`BoundaryLoops::offsets`]. Loop runs are ordered by ascending
 /// boundary component id; within a loop, edge ids are ascending because
 /// boundary ordinals follow ascending edge ids.
-#[derive(Debug, Clone, PartialEq, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Default)]
 pub struct BoundaryLoops {
     offsets: Vec<u32>,
     edges: Vec<u32>,
@@ -192,7 +192,7 @@ impl BoundaryLoops {
 /// All indices and offsets are `u32`. Edges are canonically oriented as
 /// `[min, max]` and sorted by that key; edge ids are positions in the sorted
 /// edge list. CSR rows and adjacency pairs are listed in ascending id order.
-#[derive(Debug, Clone, PartialEq, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Default)]
 pub struct Connectivity {
     edges: Vec<[u32; 2]>,
     boundaries: Vec<u32>,

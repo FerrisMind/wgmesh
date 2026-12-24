@@ -271,7 +271,7 @@ const MAX_REMESH_RESOLUTION: u32 = 4096;
 /// ```
 /// use wgmesh_core::RemeshGrid;
 ///
-/// let grid = RemeshGrid::new([0.0, 0.0, 0.0], 2.0);
+/// let grid = RemeshGrid::try_new([0.0, 0.0, 0.0], 2.0)?;
 /// assert_eq!(grid.center(), [0.0, 0.0, 0.0]);
 /// assert_eq!(grid.scale(), 2.0);
 /// grid.validate()?;
@@ -284,9 +284,31 @@ pub struct RemeshGrid {
 }
 
 impl RemeshGrid {
-    /// Creates a grid cube with the given center and side length.
+    /// Creates a grid cube with the given center and side length without
+    /// validating it.
+    ///
+    /// This constructor is retained for compatibility with code that builds a
+    /// grid and validates it explicitly. New code should prefer
+    /// [`RemeshGrid::try_new`], which enforces the same contract as
+    /// [`RemeshGrid::validate`]. Values built with `new` are still rejected by
+    /// [`RemeshGrid::validate`], [`RemeshOptions::validate`] and
+    /// [`RemeshOptions::resolve_grid`] before they are sampled.
     pub fn new(center: [f32; 3], scale: f32) -> Self {
         Self { center, scale }
+    }
+
+    /// Creates and validates a grid cube with the given center and side
+    /// length.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`WgMeshError::InvalidInput`] under the same conditions as
+    /// [`RemeshGrid::validate`]: non-finite center, non-finite or non-positive
+    /// scale, or a grid cube whose bounds overflow the finite `f32` range.
+    pub fn try_new(center: [f32; 3], scale: f32) -> Result<Self> {
+        let grid = Self::new(center, scale);
+        grid.validate()?;
+        Ok(grid)
     }
 
     /// Returns the grid cube center.
@@ -412,9 +434,25 @@ impl RemeshOptions {
     }
 
     /// Returns a copy with an explicit grid cube.
+    ///
+    /// The grid is created with the unchecked [`RemeshGrid::new`] constructor;
+    /// call [`RemeshOptions::validate`] or [`RemeshOptions::resolve_grid`]
+    /// before use, or use [`RemeshOptions::try_with_grid`] to validate
+    /// immediately.
     pub fn with_grid(mut self, center: [f32; 3], scale: f32) -> Self {
         self.grid = Some(RemeshGrid::new(center, scale));
         self
+    }
+
+    /// Returns a copy with an explicit grid cube after validating it.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`WgMeshError::InvalidInput`] when the grid fails
+    /// [`RemeshGrid::validate`].
+    pub fn try_with_grid(mut self, center: [f32; 3], scale: f32) -> Result<Self> {
+        self.grid = Some(RemeshGrid::try_new(center, scale)?);
+        Ok(self)
     }
 
     /// Validates the resolution, band, project-back factor and explicit grid.
@@ -511,8 +549,7 @@ impl RemeshOptions {
         ];
         let resolution = self.resolution as f32;
         let scale = ((resolution + 3.0 * self.band) / resolution) * extent;
-        let grid = RemeshGrid::new(center, scale);
-        grid.validate()?;
+        let grid = RemeshGrid::try_new(center, scale)?;
         Ok(grid)
     }
 }

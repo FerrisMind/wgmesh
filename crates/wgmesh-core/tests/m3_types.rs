@@ -184,6 +184,43 @@ fn remesh_grid_validation() {
 }
 
 #[test]
+fn remesh_grid_try_new_matches_validate() {
+    let grid = RemeshGrid::try_new([1.0, -2.0, 3.0], 4.0).expect("valid grid accepted");
+    assert_eq!(grid.center(), [1.0, -2.0, 3.0]);
+    assert_eq!(grid.scale(), 4.0);
+    grid.validate().expect("try_new result validates");
+
+    for center in [[f32::NAN, 0.0, 0.0], [0.0, f32::INFINITY, 0.0]] {
+        assert!(matches!(
+            RemeshGrid::try_new(center, 1.0).expect_err("non-finite center rejected"),
+            WgMeshError::InvalidInput(_)
+        ));
+    }
+    for scale in [0.0, -1.0, f32::NAN, f32::INFINITY] {
+        assert!(matches!(
+            RemeshGrid::try_new([0.0; 3], scale).expect_err("invalid scale rejected"),
+            WgMeshError::InvalidInput(_)
+        ));
+    }
+    assert!(matches!(
+        RemeshGrid::try_new([f32::MAX, 0.0, 0.0], f32::MAX)
+            .expect_err("out-of-range cube rejected"),
+        WgMeshError::InvalidInput(_)
+    ));
+
+    let options = RemeshOptions::default()
+        .try_with_grid([1.0, 2.0, 3.0], 4.0)
+        .expect("checked builder accepts valid grid");
+    assert_eq!(options.grid(), Some(RemeshGrid::new([1.0, 2.0, 3.0], 4.0)));
+    assert!(matches!(
+        RemeshOptions::default()
+            .try_with_grid([0.0; 3], 0.0)
+            .expect_err("checked builder rejects invalid grid"),
+        WgMeshError::InvalidInput(_)
+    ));
+}
+
+#[test]
 fn resolve_grid_returns_explicit_grid() {
     let options = RemeshOptions::default().with_grid([10.0, -2.0, 3.5], 8.0);
     let grid = options
