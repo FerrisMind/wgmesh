@@ -9,12 +9,14 @@
 //! None of these functions panic on malformed or empty input; failures surface
 //! as [`wgmesh_core::WgMeshError`].
 
+use wgmesh_bvh::MeshBvh;
 use wgmesh_core::{
-    FillHolesOptions, MeshData, RemoveDegenerateOptions, RemoveSmallComponentsOptions, Result,
-    SimplifyOptions,
+    FillHolesOptions, MeshData, RemeshOptions, RemoveDegenerateOptions,
+    RemoveSmallComponentsOptions, Result, SimplifyOptions, WgMeshError,
 };
 
 use super::mesh_ops;
+use crate::remesh_dc::{RemeshDcOptions, remesh_narrow_band_dc};
 
 /// Rebuilds validated [`MeshData`] from flat CPU buffers.
 fn from_flat(vertices: &[f32], faces: &[u32]) -> Result<MeshData> {
@@ -191,6 +193,60 @@ pub fn simplify(data: &MeshData, options: &SimplifyOptions) -> Result<MeshData> 
         data.as_flat_faces(),
         options,
     )?;
+    from_flat(&result.vertices, &result.faces)
+}
+
+/// Remeshes `data` with the reference narrow-band dual-contouring algorithm
+/// (`remesh_narrow_band_dc`).
+///
+/// The grid is resolved from `options` and the AABB over every input vertex
+/// position: an explicit grid is used unchanged, otherwise the grid center is
+/// the AABB midpoint and the side length is
+/// `((resolution + 3 * band) / resolution) * max_extent`, matching
+/// [`RemeshDcOptions::from_aabb`]. The output preserves the exact vertex order
+/// and triangle order of [`remesh_narrow_band_dc`].
+///
+/// With `band == 0` the reference algorithm emits an empty mesh, which is
+/// returned as a valid empty [`MeshData`].
+///
+/// # Errors
+///
+/// Returns [`wgmesh_core::WgMeshError::InvalidInput`] when `options` fails
+/// validation, when `data` has no vertices or no faces, when the AABB has a
+/// degenerate (non-positive) extent and no explicit grid is set, when the
+/// resolved grid cube is not finite, or when the underlying remesher rejects
+/// the mesh. Propagates errors from building the BVH and validating the output
+/// mesh.
+pub fn remesh(data: &MeshData, options: &RemeshOptions) -> Result<MeshData> {
+    options.validate()?;
+    data.validate()?;
+    if data.num_vertices() == 0 || data.num_faces() == 0 {
+        return Err(WgMeshError::invalid_input(
+            "remesh requires a non-empty mesh",
+        ));
+    }
+
+    let mut min = [f32::INFINITY; 3];
+    let mut max = [f32::NEG_INFINITY; 3];
+    for position in data.positions() {
+        for axis in 0..3 {
+            min[axis] = min[axis].min(position[axis]);
+            max[axis] = max[axis].max(position[axis]);
+        }
+    }
+    let grid = options.resolve_grid([min, max])?;
+    let remesh_options = RemeshDcOptions {
+        center: grid.center(),
+        scale: grid.scale(),
+        resolution: options.resolution(),
+        band: options.band(),
+        project_back: options.project_back(),
+    };
+
+    let vertices = data.as_flat_vertices();
+    let faces = data.as_flat_faces();
+    let bvh = MeshBvh::build(vertices, faces)?;
+    let result = remesh_narrow_band_dc(vertices, faces, &bvh, &remesh_options)?;
     from_flat(&result.vertices, &result.faces)
 }
 
