@@ -40,12 +40,15 @@
 //! All WGSL kernels use workgroup size 64, at most eight storage bindings per
 //! entry point, fixed loop order and no `u64`/`f64`/floating-point atomics.
 
+use std::sync::OnceLock;
+
 use bytemuck::{Pod, Zeroable};
 use wgmesh_core::{Result, SimplifyOptions, WgMeshError};
 
 use super::connectivity::{build_edges, build_vert2face, read_counts};
+use super::exact_math::exact_math_source;
 use super::storage::{GpuMeshData, GpuOpResult, PassStats};
-use super::wgsl::MESH_WORKGROUP_SIZE;
+use super::wgsl::{MESH_WORKGROUP_SIZE, concatenate_sources};
 use crate::error::capture_gpu_errors;
 use crate::primitives::scan::{ScanParams, ScanScratch, encode_scan};
 use crate::{BindingSpec, BufferKind, BufferPool, GpuContext, PipelineCache};
@@ -53,6 +56,96 @@ use crate::{BindingSpec, BufferKind, BufferPool, GpuContext, PipelineCache};
 const QEM_WGSL: &str = include_str!("../shaders/mesh_simplify_qem.wgsl");
 const SELECT_WGSL: &str = include_str!("../shaders/mesh_simplify_select.wgsl");
 const COMPACT_WGSL: &str = include_str!("../shaders/mesh_simplify_compact.wgsl");
+
+/// Exact comparison and collapse-placement helpers shared by the QEM cost and
+/// apply-collapse shaders. Comparisons use an unsigned bit key with signed
+/// zeros normalized so subnormals and signed zeros match host IEEE `f32`
+/// semantics without relying on device float comparison or `min`/`max`.
+const SIMPLIFY_COMMON_WGSL: &str = r#"
+fn simpl_order_key(value: f32) -> u32 {
+    let bits = bitcast<u32>(value);
+    if ((bits & 0x7fffffffu) == 0u) {
+        return 0x80000000u;
+    }
+    if ((bits & 0x80000000u) != 0u) {
+        return bits ^ 0xffffffffu;
+    }
+    return bits | 0x80000000u;
+}
+
+fn simpl_lt(a: f32, b: f32) -> bool {
+    if (xm_is_nan(a) || xm_is_nan(b)) {
+        return false;
+    }
+    return simpl_order_key(a) < simpl_order_key(b);
+}
+
+fn simpl_le(a: f32, b: f32) -> bool {
+    if (xm_is_nan(a) || xm_is_nan(b)) {
+        return false;
+    }
+    return simpl_order_key(a) <= simpl_order_key(b);
+}
+
+fn simpl_gt(a: f32, b: f32) -> bool {
+    if (xm_is_nan(a) || xm_is_nan(b)) {
+        return false;
+    }
+    return simpl_order_key(a) > simpl_order_key(b);
+}
+
+// Matches Rust `value.clamp(0.0, 1.0)` including NaN (`NaN` returns NaN),
+// signed zero and subnormal inputs.
+fn simpl_clamp01(value: f32) -> f32 {
+    if (simpl_lt(value, 0.0)) {
+        return 0.0;
+    }
+    if (simpl_gt(value, 1.0)) {
+        return 1.0;
+    }
+    return value;
+}
+
+// Exact unfused collapse placement shared by the QEM cost and apply kernels.
+fn simpl_collapse_placement(
+    p0: vec3<f32>,
+    p1: vec3<f32>,
+    b0: bool,
+    b1: bool,
+    z: u32,
+) -> vec3<f32> {
+    var w0 = 0.5;
+    var w1 = 0.5;
+    if (b0 && !b1) {
+        w0 = 1.0;
+        w1 = 0.0;
+    } else if (!b0 && b1) {
+        w0 = 0.0;
+        w1 = 1.0;
+    }
+    let p0a = array<f32, 3>(p0.x, p0.y, p0.z);
+    let p1a = array<f32, 3>(p1.x, p1.y, p1.z);
+    var out = array<f32, 3>(0.0, 0.0, 0.0);
+    let count = z + 3u;
+    for (var i = 0u; i < count; i = i + 1u) {
+        out[i] = xm_add(xm_mul(p0a[i], w0, z), xm_mul(p1a[i], w1, z), z);
+    }
+    return vec3<f32>(out[0], out[1], out[2]);
+}
+"#;
+
+fn qem_source() -> &'static str {
+    static SOURCE: OnceLock<String> = OnceLock::new();
+    SOURCE
+        .get_or_init(|| concatenate_sources(&[exact_math_source(), SIMPLIFY_COMMON_WGSL, QEM_WGSL]))
+}
+
+fn select_source() -> &'static str {
+    static SOURCE: OnceLock<String> = OnceLock::new();
+    SOURCE.get_or_init(|| {
+        concatenate_sources(&[exact_math_source(), SIMPLIFY_COMMON_WGSL, SELECT_WGSL])
+    })
+}
 
 /// Hard upper bound on simplification passes (CPU safety net).
 const MAX_PASSES: usize = 512;
@@ -69,30 +162,36 @@ struct SimplifyParams {
     n: u32,
     vertex_count: u32,
     face_count: u32,
-    edge_count: u32,
+    target_faces: u32,
     lambda_edge_length: f32,
     lambda_skinny: f32,
     threshold: f32,
-    _pad: u32,
+    exact_zero: u32,
 }
 
 fn make_params(
     n: u32,
     vertex_count: u32,
     face_count: u32,
-    edge_count: u32,
+    _edge_count: u32,
     options: &SimplifyOptions,
     threshold: f32,
 ) -> SimplifyParams {
+    // Zero is the sentinel for "no positive-target fallback" (default
+    // `usize::MAX` target), matching CPU `target_faces: Option<usize>`.
+    let target_faces = match options.target_faces() {
+        usize::MAX => 0,
+        target => u32::try_from(target).unwrap_or(0),
+    };
     SimplifyParams {
         n,
         vertex_count,
         face_count,
-        edge_count,
+        target_faces,
         lambda_edge_length: options.lambda_edge_length(),
         lambda_skinny: options.lambda_skinny(),
         threshold,
-        _pad: 0,
+        exact_zero: 0,
     }
 }
 
@@ -234,6 +333,8 @@ struct Work {
     quadrics: wgpu::Buffer,
     boundary: wgpu::Buffer,
     edge_face_counts: wgpu::Buffer,
+    edge_skinny: wgpu::Buffer,
+    fallback_state: wgpu::Buffer,
     costs: wgpu::Buffer,
     vertex_min_pairs: wgpu::Buffer,
     face_propagated: wgpu::Buffer,
@@ -426,7 +527,7 @@ fn run_simplify_pass(
                     ctx,
                     cache,
                     &mut encoder,
-                    QEM_WGSL,
+                    qem_source(),
                     "clear_u32",
                     &[BindingSpec::uniform(0), BindingSpec::storage(12)],
                     &[(0, &clear_buf), (12, &work.edge_face_counts)],
@@ -448,7 +549,7 @@ fn run_simplify_pass(
                     ctx,
                     cache,
                     &mut encoder,
-                    QEM_WGSL,
+                    qem_source(),
                     "count_edge_faces",
                     &[
                         BindingSpec::uniform(0),
@@ -479,7 +580,7 @@ fn run_simplify_pass(
                 ctx,
                 cache,
                 &mut encoder,
-                QEM_WGSL,
+                qem_source(),
                 "clear_u32",
                 &[BindingSpec::uniform(0), BindingSpec::storage(12)],
                 &[(0, &boundary_buf), (12, &work.boundary)],
@@ -490,7 +591,7 @@ fn run_simplify_pass(
                 ctx,
                 cache,
                 &mut encoder,
-                QEM_WGSL,
+                qem_source(),
                 "vertex_boundary_flags",
                 &[
                     BindingSpec::uniform(0),
@@ -530,7 +631,7 @@ fn run_simplify_pass(
                 ctx,
                 cache,
                 &mut encoder,
-                QEM_WGSL,
+                qem_source(),
                 "build_face_planes",
                 &[
                     BindingSpec::uniform(0),
@@ -551,7 +652,7 @@ fn run_simplify_pass(
                 ctx,
                 cache,
                 &mut encoder,
-                QEM_WGSL,
+                qem_source(),
                 "normalize_face_planes",
                 &[
                     BindingSpec::uniform(0),
@@ -582,7 +683,7 @@ fn run_simplify_pass(
                 ctx,
                 cache,
                 &mut encoder,
-                QEM_WGSL,
+                qem_source(),
                 "vertex_quadrics",
                 &[
                     BindingSpec::uniform(0),
@@ -617,8 +718,8 @@ fn run_simplify_pass(
                     ctx,
                     cache,
                     &mut encoder,
-                    QEM_WGSL,
-                    "edge_cost",
+                    qem_source(),
+                    "edge_incident",
                     &[
                         BindingSpec::uniform(0),
                         BindingSpec::storage_read_only(1),
@@ -627,8 +728,7 @@ fn run_simplify_pass(
                         BindingSpec::storage_read_only(5),
                         BindingSpec::storage_read_only(7),
                         BindingSpec::storage(8),
-                        BindingSpec::storage(6),
-                        BindingSpec::storage(9),
+                        BindingSpec::storage(14),
                     ],
                     &[
                         (0, &cost_buf),
@@ -638,8 +738,34 @@ fn run_simplify_pass(
                         (5, &vert2face.csr.indices),
                         (7, &edges.edge_endpoints),
                         (8, &work.boundary),
+                        (14, &work.edge_skinny),
+                    ],
+                    blocks_for(edge_count),
+                    &mut passes,
+                )?;
+                encode_kernel(
+                    ctx,
+                    cache,
+                    &mut encoder,
+                    qem_source(),
+                    "edge_cost",
+                    &[
+                        BindingSpec::uniform(0),
+                        BindingSpec::storage_read_only(1),
+                        BindingSpec::storage_read_only(7),
+                        BindingSpec::storage(8),
+                        BindingSpec::storage(6),
+                        BindingSpec::storage(9),
+                        BindingSpec::storage(14),
+                    ],
+                    &[
+                        (0, &cost_buf),
+                        (1, current_positions),
+                        (7, &edges.edge_endpoints),
+                        (8, &work.boundary),
                         (6, &work.quadrics),
                         (9, &work.costs),
+                        (14, &work.edge_skinny),
                     ],
                     blocks_for(edge_count),
                     &mut passes,
@@ -660,7 +786,7 @@ fn run_simplify_pass(
                 ctx,
                 cache,
                 &mut encoder,
-                SELECT_WGSL,
+                select_source(),
                 "vertex_min_pack",
                 &[
                     BindingSpec::uniform(0),
@@ -697,7 +823,7 @@ fn run_simplify_pass(
                 ctx,
                 cache,
                 &mut encoder,
-                SELECT_WGSL,
+                select_source(),
                 "propagate_face_min",
                 &[
                     BindingSpec::uniform(0),
@@ -726,11 +852,12 @@ fn run_simplify_pass(
                     threshold,
                 );
                 let select_buf = local.uniform(pool, &select_params)?;
+                encoder.clear_buffer(&work.fallback_state, 0, None);
                 encode_kernel(
                     ctx,
                     cache,
                     &mut encoder,
-                    SELECT_WGSL,
+                    select_source(),
                     "edge_select",
                     &[
                         BindingSpec::uniform(0),
@@ -740,6 +867,8 @@ fn run_simplify_pass(
                         BindingSpec::storage_read_only(6),
                         BindingSpec::storage(8),
                         BindingSpec::storage(9),
+                        BindingSpec::storage(16),
+                        BindingSpec::storage_read_only(17),
                     ],
                     &[
                         (0, &select_buf),
@@ -749,8 +878,31 @@ fn run_simplify_pass(
                         (6, &work.costs),
                         (8, &work.face_propagated),
                         (9, &work.selected),
+                        (16, &work.fallback_state),
+                        (17, &work.edge_face_counts),
                     ],
                     blocks_for(edge_count),
+                    &mut passes,
+                )?;
+                encode_kernel(
+                    ctx,
+                    cache,
+                    &mut encoder,
+                    select_source(),
+                    "edge_fallback",
+                    &[
+                        BindingSpec::uniform(0),
+                        BindingSpec::storage(9),
+                        BindingSpec::storage_read_only(17),
+                        BindingSpec::storage(16),
+                    ],
+                    &[
+                        (0, &select_buf),
+                        (9, &work.selected),
+                        (17, &work.edge_face_counts),
+                        (16, &work.fallback_state),
+                    ],
+                    1,
                     &mut passes,
                 )?;
             }
@@ -800,7 +952,7 @@ fn run_simplify_pass(
                     ctx,
                     cache,
                     &mut encoder,
-                    SELECT_WGSL,
+                    select_source(),
                     "apply_collapse",
                     &[
                         BindingSpec::uniform(0),
@@ -1283,6 +1435,8 @@ fn simplify_impl(
         let (_, quadrics) = persistent.storage(pool, u64::from(max_vertex) * 40)?;
         let (_, boundary) = persistent.storage(pool, u64::from(max_vertex) * 4)?;
         let (_, edge_face_counts) = persistent.storage(pool, u64::from(max_edge) * 4)?;
+        let (_, edge_skinny) = persistent.storage(pool, u64::from(max_edge) * 8)?;
+        let (_, fallback_state) = persistent.storage(pool, 16)?;
         let (_, costs) = persistent.storage(pool, u64::from(max_edge) * 4)?;
         let (_, vertex_min_pairs) = persistent.storage(pool, u64::from(max_vertex) * 8)?;
         let (_, face_propagated) = persistent.storage(pool, u64::from(max_face) * 8)?;
@@ -1303,6 +1457,8 @@ fn simplify_impl(
             quadrics,
             boundary,
             edge_face_counts,
+            edge_skinny,
+            fallback_state,
             costs,
             vertex_min_pairs,
             face_propagated,

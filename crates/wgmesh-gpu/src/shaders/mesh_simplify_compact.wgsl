@@ -18,7 +18,7 @@ struct SimplifyParams {
     n: u32,
     vertex_count: u32,
     face_count: u32,
-    edge_count: u32,
+    target_faces: u32,
     lambda_edge_length: f32,
     lambda_skinny: f32,
     threshold: f32,
