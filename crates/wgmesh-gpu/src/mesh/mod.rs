@@ -6,9 +6,11 @@
 //! the number of stages and compute dispatches issued by an operation, and
 //! [`GpuOpResult`] pairs a resulting payload with those counts.
 
+pub mod bvh;
 pub mod cleanup_basic;
 pub mod cleanup_structural;
 pub mod connectivity;
+pub(crate) mod dispatch;
 pub mod geometry;
 pub mod params;
 pub mod simplify;
