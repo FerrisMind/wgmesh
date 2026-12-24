@@ -5,6 +5,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod charts;
 pub mod mesh_ops;
 pub mod normal_cones;
 pub mod ops;
