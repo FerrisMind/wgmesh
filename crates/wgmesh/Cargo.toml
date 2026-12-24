@@ -15,6 +15,7 @@ wgmesh-cpu.workspace = true
 wgmesh-bvh.workspace = true
 wgmesh-gpu.workspace = true
 wgmesh-io.workspace = true
+wgmesh-uv.workspace = true
 
 [dev-dependencies]
 wgpu.workspace = true
@@ -26,3 +27,4 @@ serde_json.workspace = true
 [features]
 default = []
 serde = ["wgmesh-core/serde"]
+uvunwrap = ["wgmesh-uv/uvunwrap"]
