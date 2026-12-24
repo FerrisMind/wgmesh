@@ -1,9 +1,15 @@
 // Shared WGSL declarations for the GPU LBVH build/query kernels.
 //
-// Concatenate this fragment before an entry shader. The fragment declares no
-// bindings: every entry shader must declare storage variables named
-// `bvh_nodes: array<BvhNode>` and `bvh_triangles: array<BvhTriangle>` (read or
-// read_write as the entry requires) for the traversal helpers below.
+// Concatenate this fragment after `mesh_exact_math.wgsl` and before an entry
+// shader. The fragment declares no bindings: every entry shader must declare
+// storage variables named `bvh_nodes: array<BvhNode>` and
+// `bvh_triangles: array<BvhTriangle>` (read or read_write as the entry
+// requires) for the traversal helpers below.
+//
+// All floating-point arithmetic in these helpers routes through the shared
+// exact `xm_` helpers with a runtime-loaded zero word `z`, so results match
+// the non-fused IEEE-754 round-to-nearest-even CPU reference bit for bit on
+// every adapter.
 //
 // The node member `aux` maps to the Rust `BvhNode.meta` field at byte offset
 // 32 (48-byte layout); `meta` is a reserved keyword in naga 31, so WGSL uses
@@ -25,144 +31,251 @@ struct BvhTriangle {
 
 const BVH_LEAF_SIZE: u32 = 4u;
 const BVH_MAX_STACK: u32 = 64u;
-const BVH_SLAB_REJECT: f32 = 1.0e30;
 const BVH_RAY_MISS_T: f32 = 1.0e6;
 const BVH_PRUNE_REL_SLACK: f32 = 1.0e-5;
 const BVH_PRUNE_ABS_SLACK: f32 = 1.0e-9;
 
+// Held fast paths: runtime-zero barriers block reassociation and FMA
+// contraction on normal operands while matching IEEE-754 RN-even.
+fn bvh_mul(a: f32, b: f32, z: u32) -> f32 {
+    return xm_hmul(a, b, z);
+}
+
+fn bvh_add(a: f32, b: f32, z: u32) -> f32 {
+    return xm_hadd(a, b, z);
+}
+
+fn bvh_sub(a: f32, b: f32, z: u32) -> f32 {
+    return xm_hsub(a, b, z);
+}
+
 fn bvh_finite(value: f32) -> bool {
-    return (bitcast<u32>(value) & 0x7f800000u) != 0x7f800000u;
+    return xm_is_finite(value);
 }
 
-fn bvh_dot3(a: vec3<f32>, b: vec3<f32>) -> f32 {
-    return a.x * b.x + a.y * b.y + a.z * b.z;
-}
-
-fn bvh_cross3(a: vec3<f32>, b: vec3<f32>) -> vec3<f32> {
+fn bvh_add3(a: vec3<f32>, b: vec3<f32>, z: u32) -> vec3<f32> {
     return vec3<f32>(
-        a.y * b.z - a.z * b.y,
-        a.z * b.x - a.x * b.z,
-        a.x * b.y - a.y * b.x
+        bvh_add(a.x, b.x, z),
+        bvh_add(a.y, b.y, z),
+        bvh_add(a.z, b.z, z)
     );
 }
 
-fn bvh_dist_sq(a: vec3<f32>, b: vec3<f32>) -> f32 {
-    let d = a - b;
-    return bvh_dot3(d, d);
+fn bvh_sub3(a: vec3<f32>, b: vec3<f32>, z: u32) -> vec3<f32> {
+    return vec3<f32>(
+        bvh_sub(a.x, b.x, z),
+        bvh_sub(a.y, b.y, z),
+        bvh_sub(a.z, b.z, z)
+    );
+}
+
+fn bvh_scale3(v: vec3<f32>, factor: f32, z: u32) -> vec3<f32> {
+    return vec3<f32>(
+        bvh_mul(v.x, factor, z),
+        bvh_mul(v.y, factor, z),
+        bvh_mul(v.z, factor, z)
+    );
+}
+
+// Non-fused dot product matching the CPU reference order
+// `(a.x*b.x + a.y*b.y) + a.z*b.z`.
+fn bvh_dot3(a: vec3<f32>, b: vec3<f32>, z: u32) -> f32 {
+    let p0 = bvh_mul(a.x, b.x, z);
+    let p1 = bvh_mul(a.y, b.y, z);
+    let p2 = bvh_mul(a.z, b.z, z);
+    return bvh_add(bvh_add(p0, p1, z), p2, z);
+}
+
+fn bvh_cross3(a: vec3<f32>, b: vec3<f32>, z: u32) -> vec3<f32> {
+    return vec3<f32>(
+        bvh_sub(bvh_mul(a.y, b.z, z), bvh_mul(a.z, b.y, z), z),
+        bvh_sub(bvh_mul(a.z, b.x, z), bvh_mul(a.x, b.z, z), z),
+        bvh_sub(bvh_mul(a.x, b.y, z), bvh_mul(a.y, b.x, z), z)
+    );
+}
+
+fn bvh_dist_sq(a: vec3<f32>, b: vec3<f32>, z: u32) -> f32 {
+    let d = bvh_sub3(a, b, z);
+    return bvh_dot3(d, d, z);
 }
 
 // Reference `safe_divide` with epsilon 1e-6: a near-zero denominator selects
 // the
 // sign-preserving saturated quotient (den <= 0 -> -(num / eps)).
-fn safe_divide(num: f32, den: f32) -> f32 {
-    let eps = 1.0e-6;
-    if (abs(den) < eps) {
-        if (den <= 0.0) {
-            return -(num / eps);
+//
+// Division uses the held double-float correction from the shared exact math
+// fragment in the guarded normal range (byte-for-byte RN-even parity with
+// the CPU reference) and a held native division elsewhere.
+fn bvh_div(a: f32, b: f32, z: u32) -> f32 {
+    let ai = bitcast<u32>(a);
+    let bi = bitcast<u32>(b);
+    let ea_raw = (ai >> 23u) & 0xffu;
+    let eb_raw = (bi >> 23u) & 0xffu;
+    if (ea_raw != 0u && ea_raw != 0xffu && eb_raw != 0u && eb_raw != 0xffu) {
+        let ea = i32(ea_raw) - 127i;
+        let eb = i32(eb_raw) - 127i;
+        if (ea >= -70 && ea <= 100 && eb >= -97 && eb <= 110) {
+            let sign = (ai ^ bi) >> 31u;
+            let aa = bitcast<f32>(ai & 0x7fffffffu);
+            let bb = bitcast<f32>(bi & 0x7fffffffu);
+            let q0 = xm_hold(aa / bb, z);
+            let eq_raw = (bitcast<u32>(q0) >> 23u) & 0xffu;
+            if (eq_raw >= 30u && eq_raw <= 236u) {
+                let q = xm_div_positive_held(aa, bb, q0, z);
+                let eq = (bitcast<u32>(q) >> 23u) & 0xffu;
+                if (eq != 0u && eq != 0xffu) {
+                    if (sign != 0u) {
+                        return xm_bneg(q);
+                    }
+                    return q;
+                }
+            }
         }
-        return num / eps;
     }
-    return num / den;
+    return xm_hold(a / b, z);
+}
+
+fn safe_divide(num: f32, den: f32, z: u32) -> f32 {
+    let eps = 1.0e-6;
+    if (xm_babs(den) < eps) {
+        let quotient = bvh_div(num, eps, z);
+        if (den <= 0.0) {
+            return xm_bneg(quotient);
+        }
+        return quotient;
+    }
+    return bvh_div(num, den, z);
 }
 
 // Squared distance from `point` to the closed box [bmin, bmax], accumulated in
 // x, y, z order to match the CPU reference.
-fn aabb_distance_sq(point: vec3<f32>, bmin: vec3<f32>, bmax: vec3<f32>) -> f32 {
-    var dx = 0.0;
+fn aabb_distance_sq(
+    point: vec3<f32>,
+    bmin: vec3<f32>,
+    bmax: vec3<f32>,
+    z: u32,
+) -> f32 {
+    var distance_sq = 0.0;
     if (point.x < bmin.x) {
-        let o = bmin.x - point.x;
-        dx = o * o;
+        let offset = bvh_sub(bmin.x, point.x, z);
+        distance_sq = bvh_add(distance_sq, bvh_mul(offset, offset, z), z);
     } else if (point.x > bmax.x) {
-        let o = point.x - bmax.x;
-        dx = o * o;
+        let offset = bvh_sub(point.x, bmax.x, z);
+        distance_sq = bvh_add(distance_sq, bvh_mul(offset, offset, z), z);
     }
-    var dy = 0.0;
     if (point.y < bmin.y) {
-        let o = bmin.y - point.y;
-        dy = o * o;
+        let offset = bvh_sub(bmin.y, point.y, z);
+        distance_sq = bvh_add(distance_sq, bvh_mul(offset, offset, z), z);
     } else if (point.y > bmax.y) {
-        let o = point.y - bmax.y;
-        dy = o * o;
+        let offset = bvh_sub(point.y, bmax.y, z);
+        distance_sq = bvh_add(distance_sq, bvh_mul(offset, offset, z), z);
     }
-    var dz = 0.0;
     if (point.z < bmin.z) {
-        let o = bmin.z - point.z;
-        dz = o * o;
+        let offset = bvh_sub(bmin.z, point.z, z);
+        distance_sq = bvh_add(distance_sq, bvh_mul(offset, offset, z), z);
     } else if (point.z > bmax.z) {
-        let o = point.z - bmax.z;
-        dz = o * o;
+        let offset = bvh_sub(point.z, bmax.z, z);
+        distance_sq = bvh_add(distance_sq, bvh_mul(offset, offset, z), z);
     }
-    return dx + dy + dz;
+    return distance_sq;
 }
 
 fn bvh_node_is_empty(node_min: vec4<f32>, node_max: vec4<f32>, aux: vec4<u32>) -> bool {
     return (aux.z == 1u && aux.y == 0u) || node_min.x > node_max.x;
 }
 
-// Entry parameter of a ray against an axis-aligned slab, or BVH_SLAB_REJECT
-// when the ray misses the box. Zero direction components accept the axis iff
-// the origin lies inside the slab (explicit branch: no `0 * inf`/NaN).
+// Entry parameter of a ray against an axis-aligned slab, or +inf when the ray
+// misses the box (CPU `ray_aabb_entry`). Zero direction components accept the
+// axis iff the origin lies inside the slab (explicit branch: no `0 * inf`).
 fn ray_slab_entry(
     origin: vec3<f32>,
     direction: vec3<f32>,
     bmin: vec3<f32>,
     bmax: vec3<f32>,
+    z: u32,
 ) -> f32 {
-    if (bmin.x > bmax.x || bmin.y > bmax.y || bmin.z > bmax.z) {
-        return BVH_SLAB_REJECT;
-    }
     let inf = bitcast<f32>(0x7f800000u);
+    if (bmin.x > bmax.x || bmin.y > bmax.y || bmin.z > bmax.z) {
+        return inf;
+    }
     var tmin = -inf;
     var tmax = inf;
 
     if (direction.x == 0.0) {
         if (origin.x < bmin.x || origin.x > bmax.x) {
-            return BVH_SLAB_REJECT;
+            return inf;
         }
     } else {
-        let t1 = (bmin.x - origin.x) / direction.x;
-        let t2 = (bmax.x - origin.x) / direction.x;
-        let lo = min(t1, t2);
-        let hi = max(t1, t2);
-        tmin = max(tmin, lo);
-        tmax = min(tmax, hi);
+        let first = bvh_div(bvh_sub(bmin.x, origin.x, z), direction.x, z);
+        let second = bvh_div(bvh_sub(bmax.x, origin.x, z), direction.x, z);
+        var near = first;
+        var far = second;
+        if (first > second) {
+            near = second;
+            far = first;
+        }
+        if (near > tmin) {
+            tmin = near;
+        }
+        if (far < tmax) {
+            tmax = far;
+        }
         if (tmin > tmax) {
-            return BVH_SLAB_REJECT;
+            return inf;
         }
     }
 
     if (direction.y == 0.0) {
         if (origin.y < bmin.y || origin.y > bmax.y) {
-            return BVH_SLAB_REJECT;
+            return inf;
         }
     } else {
-        let t1 = (bmin.y - origin.y) / direction.y;
-        let t2 = (bmax.y - origin.y) / direction.y;
-        let lo = min(t1, t2);
-        let hi = max(t1, t2);
-        tmin = max(tmin, lo);
-        tmax = min(tmax, hi);
+        let first = bvh_div(bvh_sub(bmin.y, origin.y, z), direction.y, z);
+        let second = bvh_div(bvh_sub(bmax.y, origin.y, z), direction.y, z);
+        var near = first;
+        var far = second;
+        if (first > second) {
+            near = second;
+            far = first;
+        }
+        if (near > tmin) {
+            tmin = near;
+        }
+        if (far < tmax) {
+            tmax = far;
+        }
         if (tmin > tmax) {
-            return BVH_SLAB_REJECT;
+            return inf;
         }
     }
 
     if (direction.z == 0.0) {
         if (origin.z < bmin.z || origin.z > bmax.z) {
-            return BVH_SLAB_REJECT;
+            return inf;
         }
     } else {
-        let t1 = (bmin.z - origin.z) / direction.z;
-        let t2 = (bmax.z - origin.z) / direction.z;
-        let lo = min(t1, t2);
-        let hi = max(t1, t2);
-        tmin = max(tmin, lo);
-        tmax = min(tmax, hi);
+        let first = bvh_div(bvh_sub(bmin.z, origin.z, z), direction.z, z);
+        let second = bvh_div(bvh_sub(bmax.z, origin.z, z), direction.z, z);
+        var near = first;
+        var far = second;
+        if (first > second) {
+            near = second;
+            far = first;
+        }
+        if (near > tmin) {
+            tmin = near;
+        }
+        if (far < tmax) {
+            tmax = far;
+        }
         if (tmin > tmax) {
-            return BVH_SLAB_REJECT;
+            return inf;
         }
     }
 
+    if (tmax < 0.0) {
+        return inf;
+    }
     return tmin;
 }
 
@@ -174,20 +287,22 @@ fn ray_triangle_t(
     a: vec3<f32>,
     b: vec3<f32>,
     c: vec3<f32>,
+    z: u32,
 ) -> f32 {
-    let v1v0 = b - a;
-    let v2v0 = c - a;
-    let rov0 = origin - a;
-    let n = bvh_cross3(v1v0, v2v0);
-    let q = bvh_cross3(rov0, direction);
-    let d = safe_divide(1.0, bvh_dot3(direction, n));
-    let u = d * (-bvh_dot3(q, v2v0));
-    let v = d * bvh_dot3(q, v1v0);
-    var t = d * (-bvh_dot3(n, rov0));
-    if (u < 0.0 || u > 1.0 || v < 0.0 || (u + v) > 1.0 || t < 0.0) {
-        t = BVH_RAY_MISS_T;
+    let v1v0 = bvh_sub3(b, a, z);
+    let v2v0 = bvh_sub3(c, a, z);
+    let rov0 = bvh_sub3(origin, a, z);
+    let n = bvh_cross3(v1v0, v2v0, z);
+    let q = bvh_cross3(rov0, direction, z);
+    let d = safe_divide(1.0, bvh_dot3(direction, n, z), z);
+    let u = bvh_mul(d, xm_bneg(bvh_dot3(q, v2v0, z)), z);
+    let v = bvh_mul(d, bvh_dot3(q, v1v0, z), z);
+    let t = bvh_mul(d, xm_bneg(bvh_dot3(n, rov0, z)), z);
+    if (u >= 0.0 && u <= 1.0 && v >= 0.0 && v <= 1.0
+        && bvh_add(u, v, z) <= 1.0 && t >= 0.0) {
+        return t;
     }
-    return t;
+    return BVH_RAY_MISS_T;
 }
 
 struct BvhClosestPoint {
@@ -201,19 +316,35 @@ struct BvhEdgeCandidate {
     uvw: vec3<f32>,
 };
 
+fn bvh_interp_axis(uvw: vec3<f32>, a: f32, b: f32, c: f32, z: u32) -> f32 {
+    let partial = bvh_add(bvh_mul(uvw.x, a, z), bvh_mul(uvw.y, b, z), z);
+    return bvh_add(partial, bvh_mul(uvw.z, c, z), z);
+}
+
 fn bvh_finish_closest(
     point: vec3<f32>,
     a: vec3<f32>,
     b: vec3<f32>,
     c: vec3<f32>,
     uvw: vec3<f32>,
+    z: u32,
 ) -> BvhClosestPoint {
     let position = vec3<f32>(
-        uvw.x * a.x + uvw.y * b.x + uvw.z * c.x,
-        uvw.x * a.y + uvw.y * b.y + uvw.z * c.y,
-        uvw.x * a.z + uvw.y * b.z + uvw.z * c.z
+        bvh_interp_axis(uvw, a.x, b.x, c.x, z),
+        bvh_interp_axis(uvw, a.y, b.y, c.y, z),
+        bvh_interp_axis(uvw, a.z, b.z, c.z, z)
     );
-    return BvhClosestPoint(position, uvw, bvh_dist_sq(point, position));
+    return BvhClosestPoint(position, uvw, bvh_dist_sq(point, position, z));
+}
+
+fn bvh_clamp_unit(value: f32) -> f32 {
+    if (value < 0.0) {
+        return 0.0;
+    }
+    if (value > 1.0) {
+        return 1.0;
+    }
+    return value;
 }
 
 fn bvh_edge_candidate(
@@ -222,15 +353,33 @@ fn bvh_edge_candidate(
     end: vec3<f32>,
     start_uvw: vec3<f32>,
     end_uvw: vec3<f32>,
+    z: u32,
 ) -> BvhEdgeCandidate {
-    let direction = end - start;
-    let length_sq = bvh_dot3(direction, direction);
+    let direction = bvh_sub3(end, start, z);
+    let length_sq = bvh_dot3(direction, direction, z);
     var t = 0.0;
     if (length_sq > 0.0) {
-        t = clamp(bvh_dot3(point - start, direction) / length_sq, 0.0, 1.0);
+        let numerator = bvh_dot3(bvh_sub3(point, start, z), direction, z);
+        t = bvh_clamp_unit(bvh_div(numerator, length_sq, z));
     }
-    let position = start + direction * t;
-    let uvw = start_uvw + (end_uvw - start_uvw) * t;
+    let position = bvh_add3(start, bvh_scale3(direction, t, z), z);
+    let uvw = vec3<f32>(
+        bvh_add(
+            start_uvw.x,
+            bvh_mul(bvh_sub(end_uvw.x, start_uvw.x, z), t, z),
+            z
+        ),
+        bvh_add(
+            start_uvw.y,
+            bvh_mul(bvh_sub(end_uvw.y, start_uvw.y, z), t, z),
+            z
+        ),
+        bvh_add(
+            start_uvw.z,
+            bvh_mul(bvh_sub(end_uvw.z, start_uvw.z, z), t, z),
+            z
+        )
+    );
     return BvhEdgeCandidate(position, uvw);
 }
 
@@ -239,24 +388,25 @@ fn bvh_degenerate_uvw(
     a: vec3<f32>,
     b: vec3<f32>,
     c: vec3<f32>,
+    z: u32,
 ) -> vec3<f32> {
     let cand0 = bvh_edge_candidate(
-        point, a, b, vec3<f32>(1.0, 0.0, 0.0), vec3<f32>(0.0, 1.0, 0.0)
+        point, a, b, vec3<f32>(1.0, 0.0, 0.0), vec3<f32>(0.0, 1.0, 0.0), z
     );
     let cand1 = bvh_edge_candidate(
-        point, b, c, vec3<f32>(0.0, 1.0, 0.0), vec3<f32>(0.0, 0.0, 1.0)
+        point, b, c, vec3<f32>(0.0, 1.0, 0.0), vec3<f32>(0.0, 0.0, 1.0), z
     );
     let cand2 = bvh_edge_candidate(
-        point, c, a, vec3<f32>(0.0, 0.0, 1.0), vec3<f32>(1.0, 0.0, 0.0)
+        point, c, a, vec3<f32>(0.0, 0.0, 1.0), vec3<f32>(1.0, 0.0, 0.0), z
     );
     var best_uvw = cand0.uvw;
-    var best_dist = bvh_dist_sq(point, cand0.position);
-    let dist1 = bvh_dist_sq(point, cand1.position);
+    var best_dist = bvh_dist_sq(point, cand0.position, z);
+    let dist1 = bvh_dist_sq(point, cand1.position, z);
     if (dist1 < best_dist) {
         best_uvw = cand1.uvw;
         best_dist = dist1;
     }
-    let dist2 = bvh_dist_sq(point, cand2.position);
+    let dist2 = bvh_dist_sq(point, cand2.position, z);
     if (dist2 < best_dist) {
         best_uvw = cand2.uvw;
     }
@@ -270,72 +420,86 @@ fn closest_point_on_triangle(
     a: vec3<f32>,
     b: vec3<f32>,
     c: vec3<f32>,
+    z: u32,
 ) -> BvhClosestPoint {
-    let ab = b - a;
-    let ac = c - a;
-    let ap = point - a;
-    let d1 = bvh_dot3(ab, ap);
-    let d2 = bvh_dot3(ac, ap);
+    let ab = bvh_sub3(b, a, z);
+    let ac = bvh_sub3(c, a, z);
+    let ap = bvh_sub3(point, a, z);
+    let d1 = bvh_dot3(ab, ap, z);
+    let d2 = bvh_dot3(ac, ap, z);
     if (d1 <= 0.0 && d2 <= 0.0) {
-        return bvh_finish_closest(point, a, b, c, vec3<f32>(1.0, 0.0, 0.0));
+        return bvh_finish_closest(point, a, b, c, vec3<f32>(1.0, 0.0, 0.0), z);
     }
 
-    let bp = point - b;
-    let d3 = bvh_dot3(ab, bp);
-    let d4 = bvh_dot3(ac, bp);
+    let bp = bvh_sub3(point, b, z);
+    let d3 = bvh_dot3(ab, bp, z);
+    let d4 = bvh_dot3(ac, bp, z);
     if (d3 >= 0.0 && d4 <= d3) {
-        return bvh_finish_closest(point, a, b, c, vec3<f32>(0.0, 1.0, 0.0));
+        return bvh_finish_closest(point, a, b, c, vec3<f32>(0.0, 1.0, 0.0), z);
     }
 
-    let vc = d1 * d4 - d3 * d2;
+    let vc = bvh_sub(bvh_mul(d1, d4, z), bvh_mul(d3, d2, z), z);
     if (vc <= 0.0 && d1 >= 0.0 && d3 <= 0.0) {
-        let denominator = d1 - d3;
+        let denominator = bvh_sub(d1, d3, z);
         var v = 0.0;
         if (denominator != 0.0) {
-            v = d1 / denominator;
+            v = bvh_div(d1, denominator, z);
         }
-        return bvh_finish_closest(point, a, b, c, vec3<f32>(1.0 - v, v, 0.0));
-    }
-
-    let cp = point - c;
-    let d5 = bvh_dot3(ab, cp);
-    let d6 = bvh_dot3(ac, cp);
-    if (d6 >= 0.0 && d5 <= d6) {
-        return bvh_finish_closest(point, a, b, c, vec3<f32>(0.0, 0.0, 1.0));
-    }
-
-    let vb = d5 * d2 - d1 * d6;
-    if (vb <= 0.0 && d2 >= 0.0 && d6 <= 0.0) {
-        let denominator = d2 - d6;
-        var w = 0.0;
-        if (denominator != 0.0) {
-            w = d2 / denominator;
-        }
-        return bvh_finish_closest(point, a, b, c, vec3<f32>(1.0 - w, 0.0, w));
-    }
-
-    let va = d3 * d6 - d5 * d4;
-    if (va <= 0.0 && (d4 - d3) >= 0.0 && (d5 - d6) >= 0.0) {
-        let denominator = (d4 - d3) + (d5 - d6);
-        var w = 0.0;
-        if (denominator != 0.0) {
-            w = (d4 - d3) / denominator;
-        }
-        return bvh_finish_closest(point, a, b, c, vec3<f32>(0.0, 1.0 - w, w));
-    }
-
-    let denominator = va + vb + vc;
-    if (denominator > 0.0 && bvh_finite(denominator)) {
-        let inverse = 1.0 / denominator;
-        let v = vb * inverse;
-        let w = vc * inverse;
         return bvh_finish_closest(
-            point, a, b, c, vec3<f32>(1.0 - v - w, v, w)
+            point, a, b, c, vec3<f32>(bvh_sub(1.0, v, z), v, 0.0), z
+        );
+    }
+
+    let cp = bvh_sub3(point, c, z);
+    let d5 = bvh_dot3(ab, cp, z);
+    let d6 = bvh_dot3(ac, cp, z);
+    if (d6 >= 0.0 && d5 <= d6) {
+        return bvh_finish_closest(point, a, b, c, vec3<f32>(0.0, 0.0, 1.0), z);
+    }
+
+    let vb = bvh_sub(bvh_mul(d5, d2, z), bvh_mul(d1, d6, z), z);
+    if (vb <= 0.0 && d2 >= 0.0 && d6 <= 0.0) {
+        let denominator = bvh_sub(d2, d6, z);
+        var w = 0.0;
+        if (denominator != 0.0) {
+            w = bvh_div(d2, denominator, z);
+        }
+        return bvh_finish_closest(
+            point, a, b, c, vec3<f32>(bvh_sub(1.0, w, z), 0.0, w), z
+        );
+    }
+
+    let va = bvh_sub(bvh_mul(d3, d6, z), bvh_mul(d5, d4, z), z);
+    let d4d3 = bvh_sub(d4, d3, z);
+    let d5d6 = bvh_sub(d5, d6, z);
+    if (va <= 0.0 && d4d3 >= 0.0 && d5d6 >= 0.0) {
+        let denominator = bvh_add(d4d3, d5d6, z);
+        var w = 0.0;
+        if (denominator != 0.0) {
+            w = bvh_div(d4d3, denominator, z);
+        }
+        return bvh_finish_closest(
+            point, a, b, c, vec3<f32>(0.0, bvh_sub(1.0, w, z), w), z
+        );
+    }
+
+    let denominator = bvh_add(bvh_add(va, vb, z), vc, z);
+    if (denominator > 0.0 && bvh_finite(denominator)) {
+        let inverse = bvh_div(1.0, denominator, z);
+        let v = bvh_mul(vb, inverse, z);
+        let w = bvh_mul(vc, inverse, z);
+        return bvh_finish_closest(
+            point,
+            a,
+            b,
+            c,
+            vec3<f32>(bvh_sub(bvh_sub(1.0, v, z), w, z), v, w),
+            z
         );
     }
 
     return bvh_finish_closest(
-        point, a, b, c, bvh_degenerate_uvw(point, a, b, c)
+        point, a, b, c, bvh_degenerate_uvw(point, a, b, c, z), z
     );
 }
 
@@ -346,12 +510,19 @@ struct BvhClosestHit {
     position: vec3<f32>,
 };
 
+fn bvh_prune_limit(best_dist_sq: f32, z: u32) -> f32 {
+    let relative = bvh_add(1.0, BVH_PRUNE_REL_SLACK, z);
+    return bvh_add(
+        bvh_mul(best_dist_sq, relative, z), BVH_PRUNE_ABS_SLACK, z
+    );
+}
+
 // Fixed-order closest-hit traversal over the module-scope `bvh_nodes` and
 // `bvh_triangles` arrays. Children are pushed right then left (left pops
 // first), triangles are visited in leaf order, equal squared distances choose
 // the lower original face id, and node pruning uses the conservative limit
 // `best_dist_sq * (1 + 1e-5) + 1e-9` (prune only when `dbb > limit`).
-fn bvh_closest_hit(point: vec3<f32>) -> BvhClosestHit {
+fn bvh_closest_hit(point: vec3<f32>, z: u32) -> BvhClosestHit {
     var stack: array<u32, 64>;
     var sp = 0u;
     stack[0] = 0u;
@@ -373,9 +544,8 @@ fn bvh_closest_hit(point: vec3<f32>) -> BvhClosestHit {
         if (bvh_node_is_empty(node.min, node.max, node.aux)) {
             continue;
         }
-        let dbb = aabb_distance_sq(point, node.min.xyz, node.max.xyz);
-        let limit = best_dist_sq * (1.0 + BVH_PRUNE_REL_SLACK) + BVH_PRUNE_ABS_SLACK;
-        if (dbb > limit) {
+        let dbb = aabb_distance_sq(point, node.min.xyz, node.max.xyz, z);
+        if (dbb > bvh_prune_limit(best_dist_sq, z)) {
             continue;
         }
 
@@ -393,7 +563,7 @@ fn bvh_closest_hit(point: vec3<f32>) -> BvhClosestHit {
                     let tri = bvh_triangles[tri_index];
                     let face_id = tri.face.x;
                     let hit = closest_point_on_triangle(
-                        point, tri.a.xyz, tri.b.xyz, tri.c.xyz
+                        point, tri.a.xyz, tri.b.xyz, tri.c.xyz, z
                     );
                     if (hit.dist_sq < best_dist_sq
                         || (hit.dist_sq == best_dist_sq && face_id < best_face_id)) {
@@ -416,10 +586,13 @@ fn bvh_closest_hit(point: vec3<f32>) -> BvhClosestHit {
             let right_empty = bvh_node_is_empty(
                 right_node.min, right_node.max, right_node.aux
             );
-            let left_d = aabb_distance_sq(point, left_node.min.xyz, left_node.max.xyz);
-            let right_d = aabb_distance_sq(point, right_node.min.xyz, right_node.max.xyz);
-            let child_limit =
-                best_dist_sq * (1.0 + BVH_PRUNE_REL_SLACK) + BVH_PRUNE_ABS_SLACK;
+            let left_d = aabb_distance_sq(
+                point, left_node.min.xyz, left_node.max.xyz, z
+            );
+            let right_d = aabb_distance_sq(
+                point, right_node.min.xyz, right_node.max.xyz, z
+            );
+            let child_limit = bvh_prune_limit(best_dist_sq, z);
             if (!right_empty && !(right_d > child_limit)) {
                 if (sp < BVH_MAX_STACK) {
                     stack[sp] = right_index;
@@ -438,7 +611,7 @@ fn bvh_closest_hit(point: vec3<f32>) -> BvhClosestHit {
     if (best_face_id == 0xffffffffu && arrayLength(&bvh_triangles) > 0u) {
         let tri = bvh_triangles[0];
         let hit = closest_point_on_triangle(
-            point, tri.a.xyz, tri.b.xyz, tri.c.xyz
+            point, tri.a.xyz, tri.b.xyz, tri.c.xyz, z
         );
         return BvhClosestHit(hit.dist_sq, tri.face.x, hit.uvw, hit.position);
     }

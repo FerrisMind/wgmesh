@@ -1,21 +1,21 @@
 // GPU signed-distance queries over the built LBVH.
 //
-// Concatenated after `mesh_bvh_common.wgsl`; declares the module-scope
-// `bvh_nodes`/`bvh_triangles` storage bindings read by the common helpers.
-// Both entries compute the closest point/face/UVW with `bvh_closest_hit`.
-// `signed_watertight` signs that distance with the mean of unit normals of
-// every triangle within squared distance `< 1e-6` of the closest point (fixed
-// traversal order, closest-normal fallback resolved from the triangle table
-// even if the thresholded traversal prunes the closest face, then positive
-// fallback when no valid normal exists, bitwise `copy_sign` including signed
-// zero). `signed_raystab` casts
-// 32 Fibonacci-lattice directions in both signs using the ray predicates and
-// the deterministic point-bit hash offset; all 64 hits mean negative, any miss
+// Concatenated after `mesh_exact_math.wgsl` and `mesh_bvh_common.wgsl`;
+// declares the module-scope `bvh_nodes`/`bvh_triangles` storage bindings read
+// by the common helpers. Both entries compute the closest point/face/UVW with
+// `bvh_closest_hit`. `signed_watertight` signs that distance with the mean of
+// unit normals of every triangle within squared distance `< 1e-6` of the
+// closest point (fixed traversal order, closest-normal fallback resolved from
+// the triangle table even if the thresholded traversal prunes the closest
+// face, then positive fallback when no valid normal exists, bitwise
+// `copy_sign` including signed zero). `signed_raystab` casts 32
+// Fibonacci-lattice directions in both signs using the ray predicates and the
+// deterministic point-bit hash offset; all 64 hits mean negative, any miss
 // positive. Face id and UVW come from the closest hit.
 
 struct SignedDistanceParams {
     point_count: u32,
-    _pad0: u32,
+    zero: f32,
     _pad1: u32,
     _pad2: u32,
 };
@@ -65,37 +65,51 @@ fn hash_mix(v_in: u32) -> u32 {
 }
 
 // Deterministic RayStab lattice offset derived from the query point bits.
-fn signed_point_offset(point: vec3<f32>) -> vec2<f32> {
+fn signed_point_offset(point: vec3<f32>, z: u32) -> vec2<f32> {
     let x = bitcast<u32>(point.x);
     let y = rotl(bitcast<u32>(point.y), 13u);
-    let z = rotl(bitcast<u32>(point.z), 23u);
-    let h = hash_mix(x ^ y ^ z);
+    let z_bits = rotl(bitcast<u32>(point.z), 23u);
+    let h = hash_mix(x ^ y ^ z_bits);
     let h2 = hash_mix(h ^ 0x9e3779b9u);
     return vec2<f32>(
-        f32(h >> 8u) * (1.0 / 16777216.0),
-        f32(h2 >> 8u) * (1.0 / 16777216.0)
+        bvh_mul(f32(h >> 8u), 1.0 / 16777216.0, z),
+        bvh_mul(f32(h2 >> 8u), 1.0 / 16777216.0, z)
     );
 }
 
 // Fractional part matching the reference behavior.
-fn signed_fract(x: f32) -> f32 {
-    return x - floor(x);
+fn signed_fract(x: f32, z: u32) -> f32 {
+    return bvh_sub(x, floor(x), z);
 }
 
 // Fibonacci-lattice direction with the deterministic point-hash offset.
-fn fibonacci_direction(index: u32, offset: vec2<f32>) -> vec3<f32> {
+fn fibonacci_direction(index: u32, offset: vec2<f32>, z: u32) -> vec3<f32> {
     let count = f32(SIGNED_STAB_RAYS);
     let epsilon = SIGNED_LATTICE_EPSILON;
-    let px = signed_fract(
-        (f32(index) + epsilon) / (count - 1.0 + 2.0 * epsilon) + offset.x
+    let numerator = bvh_add(f32(index), epsilon, z);
+    let denominator = bvh_add(
+        bvh_sub(count, 1.0, z), bvh_mul(2.0, epsilon, z), z
     );
-    let py = signed_fract(f32(index) / SIGNED_GOLDEN_RATIO + offset.y);
-    let cos_theta = -2.0 * px + 1.0;
-    let phi = 2.0 * SIGNED_PI * (py - 0.5);
-    let sin_theta = sqrt(max(1.0 - cos_theta * cos_theta, 0.0));
+    let px = signed_fract(
+        bvh_add(bvh_div(numerator, denominator, z), offset.x, z), z
+    );
+    let py = signed_fract(
+        bvh_add(bvh_div(f32(index), SIGNED_GOLDEN_RATIO, z), offset.y, z), z
+    );
+    let cos_theta = bvh_add(bvh_mul(-2.0, px, z), 1.0, z);
+    let phi = bvh_mul(
+        bvh_mul(2.0, SIGNED_PI, z), bvh_sub(py, 0.5, z), z
+    );
+    let cos_sq = bvh_mul(cos_theta, cos_theta, z);
+    let sin_theta_sq = xm_fmax(bvh_sub(1.0, cos_sq, z), 0.0);
+    let sin_theta = xm_sqrt(sin_theta_sq, z);
     let sin_phi = sin(phi);
     let cos_phi = cos(phi);
-    return vec3<f32>(sin_theta * cos_phi, sin_theta * sin_phi, cos_theta);
+    return vec3<f32>(
+        bvh_mul(sin_theta, cos_phi, z),
+        bvh_mul(sin_theta, sin_phi, z),
+        cos_theta
+    );
 }
 
 struct SignedUnitNormal {
@@ -108,22 +122,23 @@ fn signed_unit_normal(
     a: vec3<f32>,
     b: vec3<f32>,
     c: vec3<f32>,
+    z: u32,
 ) -> SignedUnitNormal {
     let zero = vec3<f32>(0.0, 0.0, 0.0);
-    let normal = bvh_cross3(b - a, c - a);
-    let length_sq = bvh_dot3(normal, normal);
+    let normal = bvh_cross3(bvh_sub3(b, a, z), bvh_sub3(c, a, z), z);
+    let length_sq = bvh_dot3(normal, normal, z);
     if (!bvh_finite(length_sq) || length_sq <= 0.0) {
         return SignedUnitNormal(zero, 0u);
     }
-    let length = sqrt(length_sq);
+    let length = xm_sqrt(length_sq, z);
     if (!bvh_finite(length) || length == 0.0) {
         return SignedUnitNormal(zero, 0u);
     }
-    let inverse = 1.0 / length;
+    let inverse = bvh_div(1.0, length, z);
     if (!bvh_finite(inverse)) {
         return SignedUnitNormal(zero, 0u);
     }
-    let unit = normal * inverse;
+    let unit = bvh_scale3(normal, inverse, z);
     if (!bvh_finite(unit.x) || !bvh_finite(unit.y) || !bvh_finite(unit.z)) {
         return SignedUnitNormal(zero, 0u);
     }
@@ -147,6 +162,7 @@ struct SignedNormalAccum {
 fn signed_normal_accumulation(
     sample: vec3<f32>,
     closest_face: u32,
+    z: u32,
 ) -> SignedNormalAccum {
     var sum = vec3<f32>(0.0, 0.0, 0.0);
     var count = 0u;
@@ -171,7 +187,7 @@ fn signed_normal_accumulation(
         if (bvh_node_is_empty(node.min, node.max, node.aux)) {
             continue;
         }
-        let dbb = aabb_distance_sq(sample, node.min.xyz, node.max.xyz);
+        let dbb = aabb_distance_sq(sample, node.min.xyz, node.max.xyz, z);
         if (dbb >= SIGNED_NORMAL_EPSILON_SQ) {
             continue;
         }
@@ -188,7 +204,7 @@ fn signed_normal_accumulation(
                     let tri = bvh_triangles[tri_index];
                     let face_id = tri.face.x;
                     let normal = signed_unit_normal(
-                        tri.a.xyz, tri.b.xyz, tri.c.xyz
+                        tri.a.xyz, tri.b.xyz, tri.c.xyz, z
                     );
                     if (face_id == closest_face) {
                         closest_seen = 1u;
@@ -196,11 +212,11 @@ fn signed_normal_accumulation(
                         closest_normal = normal.normal;
                     }
                     let surface = closest_point_on_triangle(
-                        sample, tri.a.xyz, tri.b.xyz, tri.c.xyz
+                        sample, tri.a.xyz, tri.b.xyz, tri.c.xyz, z
                     );
-                    let dist_sq = bvh_dist_sq(sample, surface.position);
+                    let dist_sq = bvh_dist_sq(sample, surface.position, z);
                     if (dist_sq < SIGNED_NORMAL_EPSILON_SQ && normal.valid == 1u) {
-                        sum = sum + normal.normal;
+                        sum = bvh_add3(sum, normal.normal, z);
                         count = count + 1u;
                         if (face_id == closest_face) {
                             closest_included = 1u;
@@ -231,10 +247,10 @@ fn signed_normal_accumulation(
 
 // Unsigned distance from a squared closest distance, matching the unsigned
 // query shader.
-fn signed_distance_from_sq(dist_sq: f32) -> f32 {
+fn signed_distance_from_sq(dist_sq: f32, z: u32) -> f32 {
     var distance = 0.0;
     if (dist_sq > 0.0) {
-        distance = sqrt(dist_sq);
+        distance = xm_sqrt(dist_sq, z);
     }
     return distance;
 }
@@ -244,8 +260,9 @@ fn signed_watertight_value(
     surface_point: vec3<f32>,
     closest_face: u32,
     distance: f32,
+    z: u32,
 ) -> f32 {
-    let accum = signed_normal_accumulation(surface_point, closest_face);
+    let accum = signed_normal_accumulation(surface_point, closest_face, z);
     var sum = accum.sum;
     var count = accum.count;
     var closest_normal = accum.closest_normal;
@@ -263,7 +280,7 @@ fn signed_watertight_value(
             let tri = bvh_triangles[tri_index];
             if (tri.face.x == closest_face) {
                 let normal = signed_unit_normal(
-                    tri.a.xyz, tri.b.xyz, tri.c.xyz
+                    tri.a.xyz, tri.b.xyz, tri.c.xyz, z
                 );
                 closest_valid = normal.valid;
                 closest_normal = normal.normal;
@@ -273,14 +290,15 @@ fn signed_watertight_value(
         }
     }
     if (closest_valid == 1u && accum.closest_included == 0u) {
-        sum = sum + closest_normal;
+        sum = bvh_add3(sum, closest_normal, z);
         count = count + 1u;
     }
 
     var normal = vec3<f32>(0.0, 0.0, 0.0);
     var has_normal = 0u;
     if (count > 0u) {
-        let average = sum * (1.0 / f32(count));
+        let inverse = bvh_div(1.0, f32(count), z);
+        let average = bvh_scale3(sum, inverse, z);
         if (bvh_finite(average.x) && bvh_finite(average.y)
             && bvh_finite(average.z)) {
             normal = average;
@@ -294,7 +312,9 @@ fn signed_watertight_value(
     if (has_normal == 0u) {
         return distance;
     }
-    let side = bvh_dot3(normal, point - surface_point);
+    let side = bvh_dot3(
+        normal, bvh_sub3(point, surface_point, z), z
+    );
     return copy_sign(distance, side);
 }
 
@@ -308,6 +328,7 @@ struct SignedRayHit {
 fn signed_ray_nearest_hit(
     origin: vec3<f32>,
     direction: vec3<f32>,
+    z: u32,
 ) -> SignedRayHit {
     var sp = 0u;
     signed_traversal_stack[0] = 0u;
@@ -327,7 +348,9 @@ fn signed_ray_nearest_hit(
         if (bvh_node_is_empty(node.min, node.max, node.aux)) {
             continue;
         }
-        let entry = ray_slab_entry(origin, direction, node.min.xyz, node.max.xyz);
+        let entry = ray_slab_entry(
+            origin, direction, node.min.xyz, node.max.xyz, z
+        );
         if (entry > best_t) {
             continue;
         }
@@ -344,7 +367,7 @@ fn signed_ray_nearest_hit(
                     let tri = bvh_triangles[tri_index];
                     let face_id = tri.face.x;
                     let t = ray_triangle_t(
-                        origin, direction, tri.a.xyz, tri.b.xyz, tri.c.xyz
+                        origin, direction, tri.a.xyz, tri.b.xyz, tri.c.xyz, z
                     );
                     if (t < SIGNED_MAX_DISTANCE
                         && (t < best_t || (t == best_t && face_id < best_face))) {
@@ -366,10 +389,10 @@ fn signed_ray_nearest_hit(
                 right_node.min, right_node.max, right_node.aux
             );
             let left_entry = ray_slab_entry(
-                origin, direction, left_node.min.xyz, left_node.max.xyz
+                origin, direction, left_node.min.xyz, left_node.max.xyz, z
             );
             let right_entry = ray_slab_entry(
-                origin, direction, right_node.min.xyz, right_node.max.xyz
+                origin, direction, right_node.min.xyz, right_node.max.xyz, z
             );
             if (!right_empty && right_entry <= best_t) {
                 if (sp < BVH_MAX_STACK) {
@@ -389,23 +412,25 @@ fn signed_ray_nearest_hit(
     return SignedRayHit(best_t, best_face);
 }
 
-fn signed_raystab_value(point: vec3<f32>, distance: f32) -> f32 {
-    let offset = signed_point_offset(point);
+fn signed_raystab_value(point: vec3<f32>, distance: f32, z: u32) -> f32 {
+    let offset = signed_point_offset(point, z);
     var misses = 0u;
     for (var index = 0u; index < 2u * SIGNED_STAB_RAYS; index = index + 1u) {
         let ray_index = index >> 1u;
-        let base = fibonacci_direction(ray_index, offset);
+        let base = fibonacci_direction(ray_index, offset, z);
         var direction = base;
         if ((index & 1u) == 1u) {
-            direction = vec3<f32>(-base.x, -base.y, -base.z);
+            direction = vec3<f32>(
+                xm_bneg(base.x), xm_bneg(base.y), xm_bneg(base.z)
+            );
         }
-        let hit = signed_ray_nearest_hit(point, direction);
+        let hit = signed_ray_nearest_hit(point, direction, z);
         if (hit.face_id == SIGNED_MISS_FACE) {
             misses = misses + 1u;
         }
     }
     if (misses == 0u) {
-        return -distance;
+        return xm_bneg(distance);
     }
     return distance;
 }
@@ -416,11 +441,12 @@ fn signed_watertight(@builtin(global_invocation_id) global_id: vec3<u32>) {
     if (index >= params.point_count) {
         return;
     }
+    let z = bitcast<u32>(params.zero);
     let point = points[index].xyz;
-    let hit = bvh_closest_hit(point);
-    let distance = signed_distance_from_sq(hit.dist_sq);
+    let hit = bvh_closest_hit(point, z);
+    let distance = signed_distance_from_sq(hit.dist_sq, z);
     out_distances[index] = signed_watertight_value(
-        point, hit.position, hit.face_id, distance
+        point, hit.position, hit.face_id, distance, z
     );
     out_face_ids[index] = hit.face_id;
     out_uvw[index] = vec4<f32>(hit.uvw, 0.0);
@@ -432,10 +458,11 @@ fn signed_raystab(@builtin(global_invocation_id) global_id: vec3<u32>) {
     if (index >= params.point_count) {
         return;
     }
+    let z = bitcast<u32>(params.zero);
     let point = points[index].xyz;
-    let hit = bvh_closest_hit(point);
-    let distance = signed_distance_from_sq(hit.dist_sq);
-    out_distances[index] = signed_raystab_value(point, distance);
+    let hit = bvh_closest_hit(point, z);
+    let distance = signed_distance_from_sq(hit.dist_sq, z);
+    out_distances[index] = signed_raystab_value(point, distance, z);
     out_face_ids[index] = hit.face_id;
     out_uvw[index] = vec4<f32>(hit.uvw, 0.0);
 }

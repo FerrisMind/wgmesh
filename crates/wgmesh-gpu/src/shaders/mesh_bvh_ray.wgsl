@@ -1,15 +1,16 @@
 // GPU ray-trace query over the built LBVH.
 //
-// Concatenated after `mesh_bvh_common.wgsl`; declares the module-scope
-// `bvh_nodes`/`bvh_triangles` storage bindings read by the common helpers.
-// Two-sided Möller intersection with the shared `safe_divide`/`ray_triangle_t`
-// formulas, strict `t < 1000.0` hit cap, lexicographic `(t, face_id)` tie with
-// the lower original face id winning, equality-allowed child slab entries, and
-// the explicit `direction == 0.0` slab branch from `ray_slab_entry`.
+// Concatenated after `mesh_exact_math.wgsl` and `mesh_bvh_common.wgsl`;
+// declares the module-scope `bvh_nodes`/`bvh_triangles` storage bindings read
+// by the common helpers. Two-sided Möller intersection with the shared
+// `safe_divide`/`ray_triangle_t` formulas, strict `t < 1000.0` hit cap,
+// lexicographic `(t, face_id)` tie with the lower original face id winning,
+// equality-allowed child slab entries, and the explicit `direction == 0.0`
+// slab branch from `ray_slab_entry`.
 
 struct RayTraceParams {
     ray_count: u32,
-    _pad0: u32,
+    zero: f32,
     _pad1: u32,
     _pad2: u32,
 };
@@ -35,7 +36,11 @@ struct RayNearestHit {
 // Nearest hit `(t, face_id)` for an already-validated ray. Children are pushed
 // right then left (left pops first) whenever their slab entry is `<= best_t`;
 // equal-`t` ties select the lower original face id.
-fn ray_nearest_hit(origin: vec3<f32>, direction: vec3<f32>) -> RayNearestHit {
+fn ray_nearest_hit(
+    origin: vec3<f32>,
+    direction: vec3<f32>,
+    z: u32,
+) -> RayNearestHit {
     var stack: array<u32, 64>;
     var sp = 0u;
     stack[0] = 0u;
@@ -55,7 +60,9 @@ fn ray_nearest_hit(origin: vec3<f32>, direction: vec3<f32>) -> RayNearestHit {
         if (bvh_node_is_empty(node.min, node.max, node.aux)) {
             continue;
         }
-        let entry = ray_slab_entry(origin, direction, node.min.xyz, node.max.xyz);
+        let entry = ray_slab_entry(
+            origin, direction, node.min.xyz, node.max.xyz, z
+        );
         if (entry > best_t) {
             continue;
         }
@@ -72,7 +79,7 @@ fn ray_nearest_hit(origin: vec3<f32>, direction: vec3<f32>) -> RayNearestHit {
                     let tri = bvh_triangles[tri_index];
                     let face_id = tri.face.x;
                     let t = ray_triangle_t(
-                        origin, direction, tri.a.xyz, tri.b.xyz, tri.c.xyz
+                        origin, direction, tri.a.xyz, tri.b.xyz, tri.c.xyz, z
                     );
                     if (t < RAY_MAX_DISTANCE
                         && (t < best_t || (t == best_t && face_id < best_face))) {
@@ -94,10 +101,10 @@ fn ray_nearest_hit(origin: vec3<f32>, direction: vec3<f32>) -> RayNearestHit {
                 right_node.min, right_node.max, right_node.aux
             );
             let left_entry = ray_slab_entry(
-                origin, direction, left_node.min.xyz, left_node.max.xyz
+                origin, direction, left_node.min.xyz, left_node.max.xyz, z
             );
             let right_entry = ray_slab_entry(
-                origin, direction, right_node.min.xyz, right_node.max.xyz
+                origin, direction, right_node.min.xyz, right_node.max.xyz, z
             );
             if (!right_empty && right_entry <= best_t) {
                 if (sp < BVH_MAX_STACK) {
@@ -123,17 +130,22 @@ fn ray_trace(@builtin(global_invocation_id) global_id: vec3<u32>) {
     if (index >= params.ray_count) {
         return;
     }
+    let z = bitcast<u32>(params.zero);
     let origin = ray_origins[index].xyz;
     let direction = ray_directions[index].xyz;
-    let hit = ray_nearest_hit(origin, direction);
+    let hit = ray_nearest_hit(origin, direction, z);
     if (hit.face_id == RAY_MISS_FACE) {
-        out_positions[index] = vec4<f32>(
-            origin + direction * RAY_MISS_DEPTH, 0.0
+        let miss_position = bvh_add3(
+            origin, bvh_scale3(direction, RAY_MISS_DEPTH, z), z
         );
+        out_positions[index] = vec4<f32>(miss_position, 0.0);
         out_face_ids[index] = RAY_MISS_FACE;
         out_depths[index] = RAY_MISS_DEPTH;
     } else {
-        out_positions[index] = vec4<f32>(origin + direction * hit.t, 0.0);
+        let hit_position = bvh_add3(
+            origin, bvh_scale3(direction, hit.t, z), z
+        );
+        out_positions[index] = vec4<f32>(hit_position, 0.0);
         out_face_ids[index] = hit.face_id;
         out_depths[index] = hit.t;
     }

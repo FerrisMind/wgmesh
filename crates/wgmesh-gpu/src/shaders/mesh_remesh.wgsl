@@ -1,7 +1,10 @@
 // GPU narrow-band dual-contouring remesh kernels.
 //
-// Concatenated after `mesh_bvh_common.wgsl`; declares the module-scope
-// `bvh_nodes`/`bvh_triangles` bindings read by the shared closest traversal.
+// Concatenated after `mesh_exact_math.wgsl` and `mesh_bvh_common.wgsl`;
+// declares the module-scope `bvh_nodes`/`bvh_triangles` bindings read by the
+// shared closest traversal. All floating-point arithmetic routes through the
+// shared exact `xm_` helpers with the runtime zero word `params.zero`, so
+// results match the non-fused IEEE-754 round-to-nearest-even CPU reference.
 // Every entry uses 64-wide workgroups, bounds guards, and at most seven
 // storage bindings plus one shared uniform parameter block. Two-word keys
 // `(hi, lo)` are used throughout instead of packed 64-bit integers.
@@ -16,7 +19,7 @@ struct RemeshParams {
     threshold: f32,
     scale: f32,
     project_back: f32,
-    _pad0: f32,
+    zero: f32,
     _pad1: f32,
     _pad2: f32,
     center: vec4<f32>,
@@ -70,11 +73,11 @@ fn remesh_edge_sign(val1: f32, val2: f32) -> i32 {
     return 0;
 }
 
-fn remesh_unsigned_distance(point: vec3<f32>) -> f32 {
-    let hit = bvh_closest_hit(point);
+fn remesh_unsigned_distance(point: vec3<f32>, z: u32) -> f32 {
+    let hit = bvh_closest_hit(point, z);
     var distance = 0.0;
     if (hit.dist_sq > 0.0) {
-        distance = sqrt(hit.dist_sq);
+        distance = xm_sqrt(hit.dist_sq, z);
     }
     return distance;
 }
@@ -129,14 +132,18 @@ fn remesh_find_voxel_key(hi: u32, lo: u32, n: u32) -> u32 {
 
 // CPU/reference alignment metric uses the first four entries of the pattern
 // (`triangles[0..4]`), not the quad's four corners directly.
-fn remesh_alignment(t0: u32, t1: u32, t2: u32, t3: u32) -> f32 {
+fn remesh_alignment(t0: u32, t1: u32, t2: u32, t3: u32, z: u32) -> f32 {
     let p0 = vertices_arr[t0].xyz;
     let p1 = vertices_arr[t1].xyz;
     let p2 = vertices_arr[t2].xyz;
     let p3 = vertices_arr[t3].xyz;
-    let normals0 = bvh_cross3(p1 - p0, p2 - p0);
-    let normals1 = bvh_cross3(p2 - p1, p3 - p1);
-    return abs(bvh_dot3(normals0, normals1));
+    let normals0 = bvh_cross3(
+        bvh_sub3(p1, p0, z), bvh_sub3(p2, p0, z), z
+    );
+    let normals1 = bvh_cross3(
+        bvh_sub3(p2, p1, z), bvh_sub3(p3, p1, z), z
+    );
+    return xm_babs(bvh_dot3(normals0, normals1, z));
 }
 
 fn remesh_split_index(direction: i32, split: u32, k: u32) -> u32 {
@@ -203,16 +210,47 @@ fn filter_cells(@builtin(global_invocation_id) global_id: vec3<u32>) {
     if (index >= params.count) {
         return;
     }
+    let z = bitcast<u32>(params.zero);
     let coord = coords_in[index];
     let res = params.resolution;
     let point = vec3<f32>(
-        ((f32(coord.x) + 0.5) / res - 0.5) * params.scale + params.center.x,
-        ((f32(coord.y) + 0.5) / res - 0.5) * params.scale + params.center.y,
-        ((f32(coord.z) + 0.5) / res - 0.5) * params.scale + params.center.z
+        bvh_add(
+            bvh_mul(
+                bvh_sub(
+                    bvh_div(bvh_add(f32(coord.x), 0.5, z), res, z), 0.5, z
+                ),
+                params.scale,
+                z
+            ),
+            params.center.x,
+            z
+        ),
+        bvh_add(
+            bvh_mul(
+                bvh_sub(
+                    bvh_div(bvh_add(f32(coord.y), 0.5, z), res, z), 0.5, z
+                ),
+                params.scale,
+                z
+            ),
+            params.center.y,
+            z
+        ),
+        bvh_add(
+            bvh_mul(
+                bvh_sub(
+                    bvh_div(bvh_add(f32(coord.z), 0.5, z), res, z), 0.5, z
+                ),
+                params.scale,
+                z
+            ),
+            params.center.z,
+            z
+        )
     );
-    let udf = remesh_unsigned_distance(point);
+    let udf = remesh_unsigned_distance(point, z);
     var keep = 0u;
-    if (abs(udf - params.eps) < params.threshold) {
+    if (xm_babs(bvh_sub(udf, params.eps, z)) < params.threshold) {
         keep = 1u;
     }
     flags_arr[index] = keep;
@@ -311,6 +349,7 @@ fn corner_values(@builtin(global_invocation_id) global_id: vec3<u32>) {
     if (index >= params.count) {
         return;
     }
+    let z = bitcast<u32>(params.zero);
     let hi = unique_hi_arr[index];
     let lo = unique_lo_arr[index];
     let side = params.aux0;
@@ -319,11 +358,35 @@ fn corner_values(@builtin(global_invocation_id) global_id: vec3<u32>) {
     let cz = lo;
     let res = params.resolution;
     let point = vec3<f32>(
-        (f32(cx) / res - 0.5) * params.scale + params.center.x,
-        (f32(cy) / res - 0.5) * params.scale + params.center.y,
-        (f32(cz) / res - 0.5) * params.scale + params.center.z
+        bvh_add(
+            bvh_mul(
+                bvh_sub(bvh_div(f32(cx), res, z), 0.5, z),
+                params.scale,
+                z
+            ),
+            params.center.x,
+            z
+        ),
+        bvh_add(
+            bvh_mul(
+                bvh_sub(bvh_div(f32(cy), res, z), 0.5, z),
+                params.scale,
+                z
+            ),
+            params.center.y,
+            z
+        ),
+        bvh_add(
+            bvh_mul(
+                bvh_sub(bvh_div(f32(cz), res, z), 0.5, z),
+                params.scale,
+                z
+            ),
+            params.center.z,
+            z
+        )
     );
-    values_arr[index] = remesh_unsigned_distance(point) - params.eps;
+    values_arr[index] = bvh_sub(remesh_unsigned_distance(point, z), params.eps, z);
 }
 
 @compute @workgroup_size(64)
@@ -332,6 +395,7 @@ fn dual_contour(@builtin(global_invocation_id) global_id: vec3<u32>) {
     if (index >= params.count) {
         return;
     }
+    let z = bitcast<u32>(params.zero);
     let voxel = coords_in[index];
     let unique_count = params.aux0;
     let side = params.aux1;
@@ -362,10 +426,13 @@ fn dual_contour(@builtin(global_invocation_id) global_id: vec3<u32>) {
             let val1 = values[low];
             let val2 = values[high];
             if (remesh_edges_cross(val1, val2)) {
-                let t = -val1 / (val2 - val1);
-                sum.x = sum.x + (f32(voxel.x) + t);
-                sum.y = sum.y + f32(voxel.y + u);
-                sum.z = sum.z + f32(voxel.z + v);
+                let t = bvh_div(
+                    xm_bneg(val1), bvh_sub(val2, val1, z), z
+                );
+                let sx = bvh_add(f32(voxel.x), t, z);
+                sum.x = bvh_add(sum.x, sx, z);
+                sum.y = bvh_add(sum.y, f32(voxel.y + u), z);
+                sum.z = bvh_add(sum.z, f32(voxel.z + v), z);
                 count = count + 1u;
             }
             if (u == 1u && v == 1u) {
@@ -382,10 +449,13 @@ fn dual_contour(@builtin(global_invocation_id) global_id: vec3<u32>) {
             let val1 = values[low];
             let val2 = values[high];
             if (remesh_edges_cross(val1, val2)) {
-                let t = -val1 / (val2 - val1);
-                sum.x = sum.x + f32(voxel.x + u);
-                sum.y = sum.y + (f32(voxel.y) + t);
-                sum.z = sum.z + f32(voxel.z + v);
+                let t = bvh_div(
+                    xm_bneg(val1), bvh_sub(val2, val1, z), z
+                );
+                let sy = bvh_add(f32(voxel.y), t, z);
+                sum.x = bvh_add(sum.x, f32(voxel.x + u), z);
+                sum.y = bvh_add(sum.y, sy, z);
+                sum.z = bvh_add(sum.z, f32(voxel.z + v), z);
                 count = count + 1u;
             }
             if (u == 1u && v == 1u) {
@@ -402,10 +472,13 @@ fn dual_contour(@builtin(global_invocation_id) global_id: vec3<u32>) {
             let val1 = values[low];
             let val2 = values[high];
             if (remesh_edges_cross(val1, val2)) {
-                let t = -val1 / (val2 - val1);
-                sum.x = sum.x + f32(voxel.x + u);
-                sum.y = sum.y + f32(voxel.y + v);
-                sum.z = sum.z + (f32(voxel.z) + t);
+                let t = bvh_div(
+                    xm_bneg(val1), bvh_sub(val2, val1, z), z
+                );
+                let sz = bvh_add(f32(voxel.z), t, z);
+                sum.x = bvh_add(sum.x, f32(voxel.x + u), z);
+                sum.y = bvh_add(sum.y, f32(voxel.y + v), z);
+                sum.z = bvh_add(sum.z, sz, z);
                 count = count + 1u;
             }
             if (u == 1u && v == 1u) {
@@ -417,9 +490,17 @@ fn dual_contour(@builtin(global_invocation_id) global_id: vec3<u32>) {
     var position = vec3<f32>(0.0, 0.0, 0.0);
     if (count > 0u) {
         let divisor = f32(count);
-        position = vec3<f32>(sum.x / divisor, sum.y / divisor, sum.z / divisor);
+        position = vec3<f32>(
+            bvh_div(sum.x, divisor, z),
+            bvh_div(sum.y, divisor, z),
+            bvh_div(sum.z, divisor, z)
+        );
     } else {
-        position = vec3<f32>(f32(voxel.x) + 0.5, f32(voxel.y) + 0.5, f32(voxel.z) + 0.5);
+        position = vec3<f32>(
+            bvh_add(f32(voxel.x), 0.5, z),
+            bvh_add(f32(voxel.y), 0.5, z),
+            bvh_add(f32(voxel.z), 0.5, z)
+        );
     }
     dual_arr[index] = vec4<f32>(position.x, position.y, position.z, 0.0);
     intersected_arr[index] = vec4<i32>(signs.x, signs.y, signs.z, 0);
@@ -605,13 +686,38 @@ fn used_positions(@builtin(global_invocation_id) global_id: vec3<u32>) {
         return;
     }
     if (flags_arr[index] != 0u) {
+        let z = bitcast<u32>(params.zero);
         let destination = prefix_arr[index] - 1u;
         let dual = dual_arr[index];
         let res = params.resolution;
         let position = vec3<f32>(
-            (dual.x / res - 0.5) * params.scale + params.center.x,
-            (dual.y / res - 0.5) * params.scale + params.center.y,
-            (dual.z / res - 0.5) * params.scale + params.center.z
+            bvh_add(
+                bvh_mul(
+                    bvh_sub(bvh_div(dual.x, res, z), 0.5, z),
+                    params.scale,
+                    z
+                ),
+                params.center.x,
+                z
+            ),
+            bvh_add(
+                bvh_mul(
+                    bvh_sub(bvh_div(dual.y, res, z), 0.5, z),
+                    params.scale,
+                    z
+                ),
+                params.center.y,
+                z
+            ),
+            bvh_add(
+                bvh_mul(
+                    bvh_sub(bvh_div(dual.z, res, z), 0.5, z),
+                    params.scale,
+                    z
+                ),
+                params.center.z,
+                z
+            )
         );
         if (destination < arrayLength(&vertices_arr)) {
             vertices_arr[destination] = vec4<f32>(position.x, position.y, position.z, 0.0);
@@ -634,6 +740,7 @@ fn triangulate(@builtin(global_invocation_id) global_id: vec3<u32>) {
     }
     let active_count = params.aux1;
     let vertex_count = params.aux0;
+    let z = bitcast<u32>(params.zero);
     let quad = quads_arr[index];
     let direction = dirs_arr[index];
     if (quad.x >= active_count || quad.y >= active_count
@@ -665,8 +772,8 @@ fn triangulate(@builtin(global_invocation_id) global_id: vec3<u32>) {
         tri1[k] = mapped[remesh_split_index(direction, 0u, k)];
         tri2[k] = mapped[remesh_split_index(direction, 1u, k)];
     }
-    let align1 = remesh_alignment(tri1[0], tri1[1], tri1[2], tri1[3]);
-    let align2 = remesh_alignment(tri2[0], tri2[1], tri2[2], tri2[3]);
+    let align1 = remesh_alignment(tri1[0], tri1[1], tri1[2], tri1[3], z);
+    let align2 = remesh_alignment(tri2[0], tri2[1], tri2[2], tri2[3], z);
     var chosen: array<u32, 6>;
     if (align1 > align2) {
         chosen = tri1;
@@ -683,17 +790,36 @@ fn project_back(@builtin(global_invocation_id) global_id: vec3<u32>) {
     if (index >= params.count || index >= arrayLength(&vertices_arr)) {
         return;
     }
+    let z = bitcast<u32>(params.zero);
     let point = vertices_arr[index].xyz;
-    let hit = bvh_closest_hit(point);
+    let hit = bvh_closest_hit(point, z);
     // `hit.position` is the UVW interpolation `u*a + v*b + w*c` of the
     // closest triangle's original vertices from `bvh_triangles`, matching the
     // CPU closest-point reconstruction.
     let projected = hit.position;
     let factor = params.project_back;
     vertices_arr[index] = vec4<f32>(
-        point.x - factor * (point.x - projected.x),
-        point.y - factor * (point.y - projected.y),
-        point.z - factor * (point.z - projected.z),
+        bvh_sub(
+            point.x,
+            bvh_mul(
+                factor, bvh_sub(point.x, projected.x, z), z
+            ),
+            z
+        ),
+        bvh_sub(
+            point.y,
+            bvh_mul(
+                factor, bvh_sub(point.y, projected.y, z), z
+            ),
+            z
+        ),
+        bvh_sub(
+            point.z,
+            bvh_mul(
+                factor, bvh_sub(point.z, projected.z, z), z
+            ),
+            z
+        ),
         0.0
     );
 }

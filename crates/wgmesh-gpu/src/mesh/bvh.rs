@@ -57,6 +57,7 @@ use wgmesh_core::{
 };
 
 use super::dispatch::checked_blocks;
+use super::exact_math::exact_math_source;
 use super::sort::stable_sort_pairs_u32_gpu;
 use super::storage::{GpuMeshData, PassStats, validate_storage_buffer_len};
 use super::wgsl::concatenate_sources;
@@ -178,24 +179,30 @@ struct InternalParams {
 }
 
 #[repr(C)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Pod, Zeroable)]
+#[derive(Debug, Clone, Copy, PartialEq, Pod, Zeroable)]
 struct UnsignedDistanceParams {
     point_count: u32,
-    _pad: [u32; 3],
+    /// Runtime-loaded zero (`+0.0`), read by held exact WGSL helpers as `z`.
+    zero: f32,
+    _pad: [u32; 2],
 }
 
 #[repr(C)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Pod, Zeroable)]
+#[derive(Debug, Clone, Copy, PartialEq, Pod, Zeroable)]
 struct RayTraceParams {
     ray_count: u32,
-    _pad: [u32; 3],
+    /// Runtime-loaded zero (`+0.0`), read by held exact WGSL helpers as `z`.
+    zero: f32,
+    _pad: [u32; 2],
 }
 
 #[repr(C)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Pod, Zeroable)]
+#[derive(Debug, Clone, Copy, PartialEq, Pod, Zeroable)]
 struct SignedDistanceParams {
     point_count: u32,
-    _pad: [u32; 3],
+    /// Runtime-loaded zero (`+0.0`), read by held exact WGSL helpers as `z`.
+    zero: f32,
+    _pad: [u32; 2],
 }
 
 type QueryOutputs = (Vec<f32>, Vec<u32>, Option<Vec<[f32; 3]>>);
@@ -701,7 +708,7 @@ impl GpuBvh {
         validate_storage_buffer_len(scalar_bytes, limits, "distance query distances")?;
         validate_storage_buffer_len(scalar_bytes, limits, "distance query face ids")?;
         validate_storage_buffer_len(vec4_bytes, limits, "distance query uvw")?;
-        let query_source = concatenate_sources(&[COMMON_WGSL, QUERY_WGSL]);
+        let query_source = concatenate_sources(&[exact_math_source(), COMMON_WGSL, QUERY_WGSL]);
         let nodes = self.nodes.clone();
         let triangles = self.triangles.clone();
 
@@ -719,7 +726,8 @@ impl GpuBvh {
             let params_buf = {
                 let buffer = self.pool.upload_uniform(&UnsignedDistanceParams {
                     point_count: count,
-                    _pad: [0; 3],
+                    zero: 0.0,
+                    _pad: [0; 2],
                 })?;
                 tracked.push((BufferKind::Uniform, buffer.clone()));
                 buffer
@@ -853,7 +861,7 @@ impl GpuBvh {
         validate_storage_buffer_len(vec4_bytes, limits, "ray trace positions")?;
         validate_storage_buffer_len(scalar_bytes, limits, "ray trace face ids")?;
         validate_storage_buffer_len(scalar_bytes, limits, "ray trace depths")?;
-        let ray_source = concatenate_sources(&[COMMON_WGSL, RAY_WGSL]);
+        let ray_source = concatenate_sources(&[exact_math_source(), COMMON_WGSL, RAY_WGSL]);
         let nodes = self.nodes.clone();
         let triangles = self.triangles.clone();
 
@@ -880,7 +888,8 @@ impl GpuBvh {
             let params_buf = {
                 let buffer = self.pool.upload_uniform(&RayTraceParams {
                     ray_count: count,
-                    _pad: [0; 3],
+                    zero: 0.0,
+                    _pad: [0; 2],
                 })?;
                 tracked.push((BufferKind::Uniform, buffer.clone()));
                 buffer
@@ -1020,7 +1029,7 @@ impl GpuBvh {
         validate_storage_buffer_len(scalar_bytes, limits, "signed distance distances")?;
         validate_storage_buffer_len(scalar_bytes, limits, "signed distance face ids")?;
         validate_storage_buffer_len(vec4_bytes, limits, "signed distance uvw")?;
-        let signed_source = concatenate_sources(&[COMMON_WGSL, SIGNED_WGSL]);
+        let signed_source = concatenate_sources(&[exact_math_source(), COMMON_WGSL, SIGNED_WGSL]);
         let entry = signed_entry_name(options.mode());
         let nodes = self.nodes.clone();
         let triangles = self.triangles.clone();
@@ -1039,7 +1048,8 @@ impl GpuBvh {
             let params_buf = {
                 let buffer = self.pool.upload_uniform(&SignedDistanceParams {
                     point_count: count,
-                    _pad: [0; 3],
+                    zero: 0.0,
+                    _pad: [0; 2],
                 })?;
                 tracked.push((BufferKind::Uniform, buffer.clone()));
                 buffer
