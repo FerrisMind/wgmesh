@@ -1,16 +1,20 @@
 //! Reusable GPU buffer pool with upload/readback helpers.
 
-use std::sync::mpsc;
-use std::time::Duration;
+use std::collections::BTreeMap;
 
 use bytemuck::Pod;
-use rustc_hash::FxHashMap;
 use wgmesh_core::{Result, WgMeshError};
 
 use crate::context::GpuContext;
+use crate::error::{capture_gpu_errors, submit_encoder, with_mapped_read};
 
 /// Minimum alignment/size unit for pooled buffers (wgpu `COPY_BUFFER_ALIGNMENT`).
 const ALIGNMENT: u64 = 4;
+
+/// Maximum number of buffers kept in the free list (diagnostics/eviction bound).
+const MAX_FREE_BUFFERS: usize = 256;
+/// Upper bound on cached device bytes retained by the free list.
+const MAX_FREE_BYTES: u64 = 256 * 1024 * 1024;
 
 /// Kind of buffer managed by [`BufferPool`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -34,6 +38,14 @@ impl BufferKind {
                 .union(wgpu::BufferUsages::COPY_DST)
                 .union(wgpu::BufferUsages::COPY_SRC),
             Self::StagingRead => wgpu::BufferUsages::MAP_READ.union(wgpu::BufferUsages::COPY_DST),
+        }
+    }
+
+    const fn slot(self) -> usize {
+        match self {
+            Self::Storage => 0,
+            Self::Uniform => 1,
+            Self::StagingRead => 2,
         }
     }
 }
@@ -77,13 +89,21 @@ fn check_size(kind: BufferKind, aligned: u64, limits: &wgpu::Limits) -> Result<(
 }
 
 /// Reusable pool of GPU buffers keyed by kind and aligned size.
+///
+/// Free buffers are reused best-fit: a request for `size` bytes picks the smallest free buffer of
+/// the same kind whose size is at least the aligned request. The returned buffer may therefore be
+/// larger than requested; callers must use logical counts/slice lengths rather than assuming
+/// `buffer.size()` equals the request. Cached free buffers are bounded by count and bytes so long
+/// running workloads with changing sizes do not retain unbounded peak device memory.
 #[derive(Debug)]
 pub struct BufferPool {
     device: wgpu::Device,
     queue: wgpu::Queue,
     limits: wgpu::Limits,
-    free: FxHashMap<(BufferKind, u64), Vec<wgpu::Buffer>>,
+    free: [BTreeMap<u64, Vec<wgpu::Buffer>>; 3],
     free_count: usize,
+    free_bytes: u64,
+    max_free_bytes: u64,
 }
 
 impl BufferPool {
@@ -92,41 +112,102 @@ impl BufferPool {
     /// # Errors
     /// Returns `BackendUnsupported` when `ctx` is a CPU context.
     pub fn from_context(ctx: &GpuContext) -> Result<Self> {
+        let limits = ctx.limits()?.clone();
+        let max_free_bytes = limits.max_buffer_size.min(MAX_FREE_BYTES);
         Ok(Self {
             device: ctx.device()?.clone(),
             queue: ctx.queue()?.clone(),
-            limits: ctx.limits()?.clone(),
-            free: FxHashMap::default(),
+            limits,
+            free: std::array::from_fn(|_| BTreeMap::new()),
             free_count: 0,
+            free_bytes: 0,
+            max_free_bytes,
         })
     }
 
     /// Acquire a buffer of at least `size` bytes (rounded to 4, minimum 4), reusing a free one.
     ///
+    /// Reuse is best-fit by aligned size: the smallest free buffer of `kind` that is at least the
+    /// aligned request is returned. The returned buffer's `size()` can therefore exceed the
+    /// requested size.
+    ///
     /// # Errors
     /// - `LimitExceeded` if the aligned size exceeds `max_buffer_size`, or for `Storage` exceeds
     ///   `max_storage_buffer_binding_size`, or for `Uniform` exceeds `max_uniform_buffer_binding_size`.
+    /// - `InternalError`/`LimitExceeded` if wgpu rejects buffer creation.
     pub fn acquire(&mut self, kind: BufferKind, size: u64) -> Result<wgpu::Buffer> {
         let aligned = aligned_size(size)?;
         check_size(kind, aligned, &self.limits)?;
-        let key = (kind, aligned);
-        if let Some(buffer) = self.free.get_mut(&key).and_then(Vec::pop) {
+        if let Some(buffer) = self.take_reusable(kind, aligned) {
             self.free_count -= 1;
+            self.free_bytes -= buffer.size();
             return Ok(buffer);
         }
-        Ok(self.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("wgmesh-pool"),
-            size: aligned,
-            usage: kind.usages(),
-            mapped_at_creation: false,
-        }))
+        capture_gpu_errors(&self.device, || {
+            self.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("wgmesh-pool"),
+                size: aligned,
+                usage: kind.usages(),
+                mapped_at_creation: false,
+            })
+        })
+    }
+
+    /// Acquire a buffer of exactly `size` bytes (aligned/min 4), never using a larger cached buffer.
+    fn acquire_exact(&mut self, kind: BufferKind, size: u64) -> Result<wgpu::Buffer> {
+        let aligned = aligned_size(size)?;
+        check_size(kind, aligned, &self.limits)?;
+        if let Some(buffer) = self.take_exact(kind, aligned) {
+            self.free_count -= 1;
+            self.free_bytes -= buffer.size();
+            return Ok(buffer);
+        }
+        capture_gpu_errors(&self.device, || {
+            self.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("wgmesh-pool"),
+                size: aligned,
+                usage: kind.usages(),
+                mapped_at_creation: false,
+            })
+        })
+    }
+
+    fn take_reusable(&mut self, kind: BufferKind, aligned: u64) -> Option<wgpu::Buffer> {
+        let slot = &mut self.free[kind.slot()];
+        let bucket_size = slot.range(aligned..).next().map(|(&size, _)| size)?;
+        let buffer = slot.get_mut(&bucket_size)?.pop()?;
+        if slot
+            .get(&bucket_size)
+            .is_some_and(|bucket| bucket.is_empty())
+        {
+            slot.remove(&bucket_size);
+        }
+        Some(buffer)
+    }
+
+    fn take_exact(&mut self, kind: BufferKind, aligned: u64) -> Option<wgpu::Buffer> {
+        let slot = &mut self.free[kind.slot()];
+        let buffer = slot.get_mut(&aligned)?.pop()?;
+        if slot.get(&aligned).is_some_and(|bucket| bucket.is_empty()) {
+            slot.remove(&aligned);
+        }
+        Some(buffer)
     }
 
     /// Return `buffer` to the free list for its kind. Must only be called after GPU work using it completed.
+    ///
+    /// Buffers that would exceed the pool's cached count or byte budget are dropped instead of
+    /// cached, releasing device memory.
     pub fn release(&mut self, kind: BufferKind, buffer: wgpu::Buffer) {
-        let key = (kind, buffer.size());
-        self.free.entry(key).or_default().push(buffer);
+        let size = buffer.size();
+        if self.free_count >= MAX_FREE_BUFFERS
+            || self.free_bytes.saturating_add(size) > self.max_free_bytes
+        {
+            return;
+        }
+        self.free[kind.slot()].entry(size).or_default().push(buffer);
         self.free_count += 1;
+        self.free_bytes += size;
     }
 
     /// Upload `data` into a `Storage` buffer via `queue::write_buffer` (no host sync).
@@ -169,10 +250,15 @@ impl BufferPool {
         self.upload_bytes(BufferKind::Uniform, bytemuck::bytes_of(params))
     }
 
-    /// Upload raw bytes into a buffer of `kind` (empty slice yields a 4-byte zero-sized logical buffer).
+    /// Upload raw bytes into a buffer of `kind`.
+    ///
+    /// An empty slice yields an exact 4-byte zeroed buffer so reused storage cannot leak stale
+    /// bytes to callers that observe or bind the minimal buffer. Non-empty uploads write their
+    /// bytes into a buffer of at least that size.
     ///
     /// # Errors
-    /// `InvalidInput` if `bytes.len() % 4 != 0`; `LimitExceeded` per [`BufferPool::acquire`].
+    /// `InvalidInput` if `bytes.len() % 4 != 0`; `LimitExceeded` per [`BufferPool::acquire`];
+    /// mapped wgpu errors from buffer creation/write.
     pub fn upload_bytes(&mut self, kind: BufferKind, bytes: &[u8]) -> Result<wgpu::Buffer> {
         if !bytes.len().is_multiple_of(ALIGNMENT as usize) {
             return Err(WgMeshError::InvalidInput(format!(
@@ -180,9 +266,19 @@ impl BufferPool {
                 bytes.len()
             )));
         }
-        let buffer = self.acquire(kind, bytes.len() as u64)?;
-        if !bytes.is_empty() {
-            self.queue.write_buffer(&buffer, 0, bytes);
+        let buffer = if bytes.is_empty() {
+            self.acquire_exact(kind, 0)?
+        } else {
+            self.acquire(kind, bytes.len() as u64)?
+        };
+        let data: &[u8] = if bytes.is_empty() { &[0u8; 4] } else { bytes };
+        let write = capture_gpu_errors(&self.device, || {
+            self.queue.write_buffer(&buffer, 0, data);
+        });
+        if let Err(err) = write {
+            // Do not cache a buffer whose upload was rejected by wgpu.
+            drop(buffer);
+            return Err(err);
         }
         Ok(buffer)
     }
@@ -193,7 +289,7 @@ impl BufferPool {
     /// - `InvalidInput` if `T` is zero-sized, `align_of::<T>() > 4`, `len * size_of::<T>()`
     ///   overflows `usize`, or the resulting byte length is not a multiple of 4 or exceeds
     ///   `buffer.size()`.
-    /// - `BufferMapFailed` if the map callback, channel wait or device poll fails.
+    /// - `BufferMapFailed` if the map callback, channel wait or device poll fails/times out.
     /// - `InternalError` if mapped bytes cannot be reinterpreted as `T`.
     pub fn readback<T: Pod>(&mut self, buffer: &wgpu::Buffer, len: usize) -> Result<Vec<T>> {
         let elem_size = std::mem::size_of::<T>();
@@ -214,14 +310,15 @@ impl BufferPool {
         let byte_len = len.checked_mul(elem_size).ok_or_else(|| {
             WgMeshError::InvalidInput("readback byte length overflows usize".to_owned())
         })?;
-        let bytes = self.readback_bytes(buffer, byte_len)?;
-        bytemuck::try_cast_slice(&bytes)
-            .map(<[T]>::to_vec)
-            .map_err(|err| {
-                WgMeshError::InternalError(format!(
-                    "readback bytes cannot be reinterpreted as target type: {err}"
-                ))
-            })
+        self.readback_raw(buffer, byte_len, |bytes| {
+            bytemuck::try_cast_slice::<u8, T>(bytes)
+                .map(<[T]>::to_vec)
+                .map_err(|err| {
+                    WgMeshError::InternalError(format!(
+                        "readback bytes cannot be reinterpreted as target type: {err}"
+                    ))
+                })
+        })
     }
 
     /// Byte-wise variant of [`BufferPool::readback`]; `len == 0` returns an empty `Vec`.
@@ -229,12 +326,139 @@ impl BufferPool {
     /// # Errors
     /// - `InvalidInput` if `len` exceeds `buffer.size()` or is not a multiple of 4.
     /// - `LimitExceeded` per [`BufferPool::acquire`].
-    /// - `BufferMapFailed` if the map callback, channel wait or device poll fails.
+    /// - `BufferMapFailed` if the map callback, channel wait or device poll fails/times out.
     /// - `InternalError` if the mapped range cannot be read.
     pub fn readback_bytes(&mut self, buffer: &wgpu::Buffer, len: usize) -> Result<Vec<u8>> {
         if len == 0 {
             return Ok(Vec::new());
         }
+        self.readback_raw(buffer, len, |bytes| Ok(bytes.to_vec()))
+    }
+
+    /// Read two same-type outputs with one staging copy, one submit, one map and one poll.
+    ///
+    /// # Errors
+    /// Same validation/mapping errors as [`BufferPool::readback`].
+    pub(crate) fn readback_pair<T: Pod>(
+        &mut self,
+        first: &wgpu::Buffer,
+        first_len: usize,
+        second: &wgpu::Buffer,
+        second_len: usize,
+    ) -> Result<(Vec<T>, Vec<T>)> {
+        let elem_size = std::mem::size_of::<T>();
+        if elem_size == 0 {
+            return Err(WgMeshError::InvalidInput(
+                "cannot read back a zero-sized type".to_owned(),
+            ));
+        }
+        if std::mem::align_of::<T>() > ALIGNMENT as usize {
+            return Err(WgMeshError::InvalidInput(format!(
+                "type alignment {} exceeds buffer alignment {ALIGNMENT}",
+                std::mem::align_of::<T>()
+            )));
+        }
+        let first_bytes = first_len.checked_mul(elem_size).ok_or_else(|| {
+            WgMeshError::InvalidInput("readback byte length overflows usize".to_owned())
+        })?;
+        let second_bytes = second_len.checked_mul(elem_size).ok_or_else(|| {
+            WgMeshError::InvalidInput("readback byte length overflows usize".to_owned())
+        })?;
+        let first_bytes_u64 = u64::try_from(first_bytes).map_err(|_| {
+            WgMeshError::InvalidInput(format!("readback length {first_bytes} does not fit in u64"))
+        })?;
+        let second_bytes_u64 = u64::try_from(second_bytes).map_err(|_| {
+            WgMeshError::InvalidInput(format!(
+                "readback length {second_bytes} does not fit in u64"
+            ))
+        })?;
+        for (len, size, buffer, bytes) in [
+            (first_len, elem_size, first, first_bytes_u64),
+            (second_len, elem_size, second, second_bytes_u64),
+        ] {
+            if !bytes.is_multiple_of(ALIGNMENT) {
+                return Err(WgMeshError::InvalidInput(format!(
+                    "readback length {} is not a multiple of {ALIGNMENT}",
+                    len * size
+                )));
+            }
+            if bytes > buffer.size() {
+                return Err(WgMeshError::InvalidInput(format!(
+                    "readback length {} exceeds buffer size {}",
+                    len * size,
+                    buffer.size()
+                )));
+            }
+        }
+        if first_bytes == 0 && second_bytes == 0 {
+            return Ok((Vec::new(), Vec::new()));
+        }
+        let total_u64 = first_bytes_u64
+            .checked_add(second_bytes_u64)
+            .ok_or_else(|| {
+                WgMeshError::LimitExceeded("combined readback size overflows u64".to_owned())
+            })?;
+        if total_u64 > self.limits.max_buffer_size {
+            // A combined staging buffer would exceed the device limit even though each output
+            // fits; fall back to two independent transfers to preserve single-readback limits.
+            let first = self.readback::<T>(first, first_len)?;
+            let second = self.readback::<T>(second, second_len)?;
+            return Ok((first, second));
+        }
+        let total = usize::try_from(total_u64).map_err(|_| {
+            WgMeshError::LimitExceeded("combined readback size overflows usize".to_owned())
+        })?;
+        let staging = self.acquire(BufferKind::StagingRead, total_u64)?;
+        let copy_result = {
+            let mut encoder = self
+                .device
+                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("wgmesh-pool-readback-pair"),
+                });
+            if first_bytes_u64 > 0 {
+                encoder.copy_buffer_to_buffer(first, 0, &staging, 0, first_bytes_u64);
+            }
+            if second_bytes_u64 > 0 {
+                encoder.copy_buffer_to_buffer(
+                    second,
+                    0,
+                    &staging,
+                    first_bytes_u64,
+                    second_bytes_u64,
+                );
+            }
+            submit_encoder(&self.device, &self.queue, encoder)
+        };
+        let result = match copy_result {
+            Ok(()) => with_mapped_read(&self.device, &staging, total_u64, |bytes| {
+                let first = bytemuck::try_cast_slice::<u8, T>(&bytes[..first_bytes])
+                    .map(<[T]>::to_vec)
+                    .map_err(|err| {
+                        WgMeshError::InternalError(format!(
+                            "readback bytes cannot be reinterpreted as target type: {err}"
+                        ))
+                    })?;
+                let second = bytemuck::try_cast_slice::<u8, T>(&bytes[first_bytes..total])
+                    .map(<[T]>::to_vec)
+                    .map_err(|err| {
+                        WgMeshError::InternalError(format!(
+                            "readback bytes cannot be reinterpreted as target type: {err}"
+                        ))
+                    })?;
+                Ok((first, second))
+            }),
+            Err(err) => Err(err),
+        };
+        self.release(BufferKind::StagingRead, staging);
+        result
+    }
+
+    fn readback_raw<T>(
+        &mut self,
+        buffer: &wgpu::Buffer,
+        len: usize,
+        decode: impl FnOnce(&[u8]) -> Result<T>,
+    ) -> Result<T> {
         let len_u64 = u64::try_from(len).map_err(|_| {
             WgMeshError::InvalidInput(format!("readback length {len} does not fit in u64"))
         })?;
@@ -250,40 +474,23 @@ impl BufferPool {
             )));
         }
         let staging = self.acquire(BufferKind::StagingRead, len_u64)?;
-        let mut encoder = self
-            .device
-            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("wgmesh-pool-readback"),
-            });
-        encoder.copy_buffer_to_buffer(buffer, 0, &staging, 0, len_u64);
-        let _ = self.queue.submit([encoder.finish()]);
-        let (tx, rx) = mpsc::sync_channel::<std::result::Result<(), wgpu::BufferAsyncError>>(1);
-        staging
-            .slice(0..len_u64)
-            .map_async(wgpu::MapMode::Read, move |res| {
-                let _ = tx.send(res);
-            });
-        self.device
-            .poll(wgpu::PollType::wait_indefinitely())
-            .map_err(|err| WgMeshError::BufferMapFailed(format!("device poll failed: {err}")))?;
-        match rx.recv_timeout(Duration::from_secs(30)) {
-            Ok(Ok(())) => {}
-            Ok(Err(err)) => return Err(WgMeshError::BufferMapFailed(err.to_string())),
-            Err(err) => {
-                return Err(WgMeshError::BufferMapFailed(format!(
-                    "map callback wait failed: {err}"
-                )));
-            }
-        }
-        let view = staging
-            .slice(0..len_u64)
-            .get_mapped_range()
-            .map_err(|err| WgMeshError::InternalError(format!("mapped range failed: {err}")))?;
-        let bytes = view[..len].to_vec();
-        drop(view);
-        staging.unmap();
+        let copy_result = {
+            let mut encoder = self
+                .device
+                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("wgmesh-pool-readback"),
+                });
+            encoder.copy_buffer_to_buffer(buffer, 0, &staging, 0, len_u64);
+            submit_encoder(&self.device, &self.queue, encoder)
+        };
+        let result = match copy_result {
+            Ok(()) => with_mapped_read(&self.device, &staging, len_u64, decode),
+            Err(err) => Err(err),
+        };
+        // `with_mapped_read` always unmaps before returning, so the staging buffer is safe to
+        // return to the pool on every path.
         self.release(BufferKind::StagingRead, staging);
-        Ok(bytes)
+        result
     }
 
     /// Number of buffers currently parked in the free list (diagnostics/tests).
@@ -291,10 +498,18 @@ impl BufferPool {
         self.free_count
     }
 
+    /// Total bytes held by buffers currently parked in the free list (diagnostics/tests).
+    pub fn free_buffer_bytes(&self) -> u64 {
+        self.free_bytes
+    }
+
     /// Drop all parked buffers.
     pub fn clear(&mut self) {
-        self.free.clear();
+        for slot in &mut self.free {
+            slot.clear();
+        }
         self.free_count = 0;
+        self.free_bytes = 0;
     }
 }
 

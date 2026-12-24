@@ -27,7 +27,7 @@ use wgmesh_core::{BoundaryLoops, ComponentIds, Connectivity, Csr, Result, WgMesh
 
 use super::storage::PassStats;
 use super::wgsl::MESH_WORKGROUP_SIZE;
-use crate::error::capture_gpu_errors;
+use crate::error::{capture_gpu_errors, submit_encoder};
 use crate::primitives::radix_sort_pairs::{RadixScratch, encode_radix_sort_pairs};
 use crate::primitives::scan::{ScanParams, ScanScratch, encode_scan};
 use crate::{BindingSpec, BufferKind, BufferPool, GpuContext, PipelineCache};
@@ -339,6 +339,46 @@ impl Temps {
         Ok(buffer)
     }
 
+    fn upload<T: Pod>(&mut self, pool: &mut BufferPool, data: &[T]) -> Result<wgpu::Buffer> {
+        let buffer = pool.upload(data)?;
+        self.items.push((BufferKind::Storage, buffer.clone()));
+        Ok(buffer)
+    }
+
+    fn track(&mut self, kind: BufferKind, buffer: &wgpu::Buffer) {
+        self.items.push((kind, buffer.clone()));
+    }
+
+    fn track_scan(&mut self, scratch: &ScanScratch) {
+        self.items
+            .push((BufferKind::Storage, scratch.block_sums.clone()));
+        self.items
+            .push((BufferKind::Storage, scratch.block_offsets.clone()));
+    }
+
+    fn track_radix(&mut self, scratch: &RadixScratch) {
+        self.track(BufferKind::Storage, &scratch.keys_a);
+        self.track(BufferKind::Storage, &scratch.values_a);
+        self.track(BufferKind::Storage, &scratch.keys_b);
+        self.track(BufferKind::Storage, &scratch.values_b);
+        self.track(BufferKind::Storage, &scratch.hist);
+        self.track(BufferKind::Storage, &scratch.bin_totals);
+        self.track(BufferKind::Storage, &scratch.bin_offsets);
+        self.track(BufferKind::Storage, &scratch.hist_offsets);
+        for params in &scratch.params_bufs {
+            self.track(BufferKind::Uniform, params);
+        }
+    }
+
+    /// Release every tracked buffer except those in `keep`, draining the list.
+    fn release_except(&mut self, pool: &mut BufferPool, keep: &[&wgpu::Buffer]) {
+        for (kind, buffer) in self.items.drain(..) {
+            if !keep.iter().any(|kept| **kept == buffer) {
+                pool.release(kind, buffer);
+            }
+        }
+    }
+
     fn release(self, pool: &mut BufferPool) {
         for (kind, buffer) in self.items {
             pool.release(kind, buffer);
@@ -576,23 +616,39 @@ fn encode_edges(
     let max_slots = validate_mesh_shape(ctx, mesh)?;
     if max_slots == 0 {
         zero_counts_slots(ctx, counts, &[COUNT_EDGE_COUNT])?;
-        return Ok(GpuEdges {
-            edge_endpoints: zero_u32_buffer(pool)?,
-            face2edge: zero_u32_buffer(pool)?,
-            edge_prefix: zero_u32_buffer(pool)?,
-            max_slots: 0,
-            counts: counts.clone(),
-            passes: PassStats::new(),
-        });
+        let mut temps = Temps::new();
+        let result = (|| -> Result<(wgpu::Buffer, wgpu::Buffer, wgpu::Buffer)> {
+            let edge_endpoints = temps.upload(pool, &[0u32])?;
+            let face2edge = temps.upload(pool, &[0u32])?;
+            let edge_prefix = temps.upload(pool, &[0u32])?;
+            Ok((edge_endpoints, face2edge, edge_prefix))
+        })();
+        return match result {
+            Ok((edge_endpoints, face2edge, edge_prefix)) => {
+                temps.release_except(pool, &[&edge_endpoints, &face2edge, &edge_prefix]);
+                Ok(GpuEdges {
+                    edge_endpoints,
+                    face2edge,
+                    edge_prefix,
+                    max_slots: 0,
+                    counts: counts.clone(),
+                    passes: PassStats::new(),
+                })
+            }
+            Err(err) => {
+                temps.release(pool);
+                Err(err)
+            }
+        };
     }
     let mut temps = Temps::new();
     let mut passes = PassStats::new();
     let device = ctx.device()?;
     let queue = ctx.queue()?;
 
-    let edge_endpoints = pool.acquire(BufferKind::Storage, u64::from(max_slots) * 2 * 4)?;
-    let face2edge = pool.acquire(BufferKind::Storage, u64::from(max_slots) * 4)?;
-    let edge_prefix = pool.acquire(BufferKind::Storage, u64::from(max_slots) * 4)?;
+    let edge_endpoints = temps.acquire(pool, u64::from(max_slots) * 2 * 4)?;
+    let face2edge = temps.acquire(pool, u64::from(max_slots) * 4)?;
+    let edge_prefix = temps.acquire(pool, u64::from(max_slots) * 4)?;
 
     let raw_min = temps.acquire(pool, u64::from(max_slots) * 4)?;
     let raw_max = temps.acquire(pool, u64::from(max_slots) * 4)?;
@@ -604,23 +660,10 @@ fn encode_edges(
     let run_flags = temps.acquire(pool, u64::from(max_slots) * 4)?;
 
     let scan_scratch = ScanScratch::new(pool, max_slots)?;
-    let mut radix_scratch = match RadixScratch::new(pool, max_slots) {
-        Ok(scratch) => scratch,
-        Err(err) => {
-            scan_scratch.release(pool);
-            temps.release(pool);
-            return Err(err);
-        }
-    };
-    let scan_params = match temps.uniform(pool, &ScanParams::new(max_slots, true)) {
-        Ok(params) => params,
-        Err(err) => {
-            scan_scratch.release(pool);
-            radix_scratch.release(pool);
-            temps.release(pool);
-            return Err(err);
-        }
-    };
+    temps.track_scan(&scan_scratch);
+    let mut radix_scratch = RadixScratch::new(pool, max_slots)?;
+    temps.track_radix(&radix_scratch);
+    let scan_params = temps.uniform(pool, &ScanParams::new(max_slots, true))?;
     let scan_result = (|| -> Result<()> {
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
             label: Some("wgmesh-mesh-edges"),
@@ -769,13 +812,16 @@ fn encode_edges(
             blocks,
         )?;
         passes.record(1);
-        let _ = queue.submit([encoder.finish()]);
+        submit_encoder(device, queue, encoder)?;
         Ok(())
     })();
-    scan_scratch.release(pool);
-    radix_scratch.release(pool);
-    temps.release(pool);
-    scan_result?;
+    match scan_result {
+        Ok(()) => temps.release_except(pool, &[&edge_endpoints, &face2edge, &edge_prefix]),
+        Err(err) => {
+            temps.release(pool);
+            return Err(err);
+        }
+    }
     Ok(GpuEdges {
         edge_endpoints,
         face2edge,
@@ -836,35 +882,46 @@ pub(crate) fn build_vert2face(
         let offsets_len = vertex_count
             .checked_add(1)
             .ok_or_else(|| WgMeshError::LimitExceeded("vertex count overflow".to_owned()))?;
-        let offsets = pool.acquire(BufferKind::Storage, u64::from(offsets_len) * 4)?;
-        let indices = zero_u32_buffer(pool)?;
         let mut temps = Temps::new();
-        let device = ctx.device()?;
-        let queue = ctx.queue()?;
-        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-            label: Some("wgmesh-mesh-vert2face-empty"),
-        });
-        clear_buffer(
-            ctx,
-            pool,
-            cache,
-            &mut encoder,
-            &offsets,
-            offsets_len,
-            &mut temps,
-            &mut passes,
-        )?;
-        let _ = queue.submit([encoder.finish()]);
-        temps.release(pool);
-        return Ok(GpuVert2Face {
-            csr: GpuCsr {
-                offsets,
-                indices,
-                row_capacity: vertex_count,
-                index_capacity: 0,
-            },
-            passes,
-        });
+        let result = (|| -> Result<(wgpu::Buffer, wgpu::Buffer)> {
+            let offsets = temps.acquire(pool, u64::from(offsets_len) * 4)?;
+            let indices = temps.upload(pool, &[0u32])?;
+            let device = ctx.device()?;
+            let queue = ctx.queue()?;
+            let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("wgmesh-mesh-vert2face-empty"),
+            });
+            clear_buffer(
+                ctx,
+                pool,
+                cache,
+                &mut encoder,
+                &offsets,
+                offsets_len,
+                &mut temps,
+                &mut passes,
+            )?;
+            submit_encoder(device, queue, encoder)?;
+            Ok((offsets, indices))
+        })();
+        return match result {
+            Ok((offsets, indices)) => {
+                temps.release_except(pool, &[&offsets, &indices]);
+                Ok(GpuVert2Face {
+                    csr: GpuCsr {
+                        offsets,
+                        indices,
+                        row_capacity: vertex_count,
+                        index_capacity: 0,
+                    },
+                    passes,
+                })
+            }
+            Err(err) => {
+                temps.release(pool);
+                Err(err)
+            }
+        };
     }
 
     let mut temps = Temps::new();
@@ -874,12 +931,14 @@ pub(crate) fn build_vert2face(
     let slot_vertices = temps.acquire(pool, u64::from(max_slots) * 4)?;
     let slot_faces = temps.acquire(pool, u64::from(max_slots) * 4)?;
     let counts_buf = temps.acquire(pool, u64::from(vertex_count) * 4 + 4)?;
-    let offsets = pool.acquire(BufferKind::Storage, (u64::from(vertex_count) + 1) * 4)?;
-    let indices = pool.acquire(BufferKind::Storage, u64::from(max_slots) * 4)?;
+    let offsets = temps.acquire(pool, (u64::from(vertex_count) + 1) * 4)?;
+    let indices = temps.acquire(pool, u64::from(max_slots) * 4)?;
 
     let scan_scratch = ScanScratch::new(pool, vertex_count + 1)?;
+    temps.track_scan(&scan_scratch);
     let scan_params = temps.uniform(pool, &ScanParams::new(vertex_count + 1, false))?;
     let mut radix_scratch = RadixScratch::new(pool, max_slots)?;
+    temps.track_radix(&radix_scratch);
     let run = (|| -> Result<()> {
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
             label: Some("wgmesh-mesh-vert2face"),
@@ -983,13 +1042,16 @@ pub(crate) fn build_vert2face(
             0,
             u64::from(max_slots) * 4,
         );
-        let _ = queue.submit([encoder.finish()]);
+        submit_encoder(device, queue, encoder)?;
         Ok(())
     })();
-    scan_scratch.release(pool);
-    radix_scratch.release(pool);
-    temps.release(pool);
-    run?;
+    match run {
+        Ok(()) => temps.release_except(pool, &[&offsets, &indices]),
+        Err(err) => {
+            temps.release(pool);
+            return Err(err);
+        }
+    }
     Ok(GpuVert2Face {
         csr: GpuCsr {
             offsets,
@@ -1023,35 +1085,46 @@ pub(crate) fn build_vert2edge(
         let offsets_len = vertex_count
             .checked_add(1)
             .ok_or_else(|| WgMeshError::LimitExceeded("vertex count overflow".to_owned()))?;
-        let offsets = pool.acquire(BufferKind::Storage, u64::from(offsets_len) * 4)?;
-        let indices = zero_u32_buffer(pool)?;
         let mut temps = Temps::new();
-        let device = ctx.device()?;
-        let queue = ctx.queue()?;
-        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-            label: Some("wgmesh-mesh-vert2edge-empty"),
-        });
-        clear_buffer(
-            ctx,
-            pool,
-            cache,
-            &mut encoder,
-            &offsets,
-            offsets_len,
-            &mut temps,
-            &mut passes,
-        )?;
-        let _ = queue.submit([encoder.finish()]);
-        temps.release(pool);
-        return Ok(GpuVert2Edge {
-            csr: GpuCsr {
-                offsets,
-                indices,
-                row_capacity: vertex_count,
-                index_capacity: 0,
-            },
-            passes,
-        });
+        let result = (|| -> Result<(wgpu::Buffer, wgpu::Buffer)> {
+            let offsets = temps.acquire(pool, u64::from(offsets_len) * 4)?;
+            let indices = temps.upload(pool, &[0u32])?;
+            let device = ctx.device()?;
+            let queue = ctx.queue()?;
+            let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("wgmesh-mesh-vert2edge-empty"),
+            });
+            clear_buffer(
+                ctx,
+                pool,
+                cache,
+                &mut encoder,
+                &offsets,
+                offsets_len,
+                &mut temps,
+                &mut passes,
+            )?;
+            submit_encoder(device, queue, encoder)?;
+            Ok((offsets, indices))
+        })();
+        return match result {
+            Ok((offsets, indices)) => {
+                temps.release_except(pool, &[&offsets, &indices]);
+                Ok(GpuVert2Edge {
+                    csr: GpuCsr {
+                        offsets,
+                        indices,
+                        row_capacity: vertex_count,
+                        index_capacity: 0,
+                    },
+                    passes,
+                })
+            }
+            Err(err) => {
+                temps.release(pool);
+                Err(err)
+            }
+        };
     }
 
     let entry_capacity = max_slots
@@ -1064,12 +1137,14 @@ pub(crate) fn build_vert2edge(
     let keys = temps.acquire(pool, u64::from(entry_capacity) * 4)?;
     let values = temps.acquire(pool, u64::from(entry_capacity) * 4)?;
     let counts_buf = temps.acquire(pool, (u64::from(vertex_count) + 1) * 4)?;
-    let offsets = pool.acquire(BufferKind::Storage, (u64::from(vertex_count) + 1) * 4)?;
-    let indices = pool.acquire(BufferKind::Storage, u64::from(entry_capacity) * 4)?;
+    let offsets = temps.acquire(pool, (u64::from(vertex_count) + 1) * 4)?;
+    let indices = temps.acquire(pool, u64::from(entry_capacity) * 4)?;
 
     let scan_scratch = ScanScratch::new(pool, vertex_count + 1)?;
+    temps.track_scan(&scan_scratch);
     let scan_params = temps.uniform(pool, &ScanParams::new(vertex_count + 1, false))?;
     let mut radix_scratch = RadixScratch::new(pool, entry_capacity)?;
+    temps.track_radix(&radix_scratch);
     let run = (|| -> Result<()> {
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
             label: Some("wgmesh-mesh-vert2edge"),
@@ -1174,13 +1249,16 @@ pub(crate) fn build_vert2edge(
             0,
             u64::from(entry_capacity) * 4,
         );
-        let _ = queue.submit([encoder.finish()]);
+        submit_encoder(device, queue, encoder)?;
         Ok(())
     })();
-    scan_scratch.release(pool);
-    radix_scratch.release(pool);
-    temps.release(pool);
-    run?;
+    match run {
+        Ok(()) => temps.release_except(pool, &[&offsets, &indices]),
+        Err(err) => {
+            temps.release(pool);
+            return Err(err);
+        }
+    }
     Ok(GpuVert2Edge {
         csr: GpuCsr {
             offsets,
@@ -1209,20 +1287,62 @@ pub(crate) fn build_edge_adjacency(
             counts,
             &[COUNT_BOUNDARY_COUNT, COUNT_MANIFOLD_FACE_ADJ],
         )?;
-        return Ok(GpuEdgeAdjacency {
-            edge_face_counts: zero_u32_buffer(pool)?,
-            edge2face: GpuCsr {
-                offsets: zero_u32_buffer(pool)?,
-                indices: zero_u32_buffer(pool)?,
-                row_capacity: 0,
-                index_capacity: 0,
-            },
-            boundaries: zero_u32_buffer(pool)?,
-            boundary_prefix: zero_u32_buffer(pool)?,
-            manifold_face_adj: zero_u32_buffer(pool)?,
-            manifold_face_prefix: zero_u32_buffer(pool)?,
-            passes,
-        });
+        let mut temps = Temps::new();
+        let result = (|| -> Result<[wgpu::Buffer; 7]> {
+            Ok([
+                temps.upload(pool, &[0u32])?,
+                temps.upload(pool, &[0u32])?,
+                temps.upload(pool, &[0u32])?,
+                temps.upload(pool, &[0u32])?,
+                temps.upload(pool, &[0u32])?,
+                temps.upload(pool, &[0u32])?,
+                temps.upload(pool, &[0u32])?,
+            ])
+        })();
+        return match result {
+            Ok(
+                [
+                    edge_face_counts,
+                    offsets,
+                    indices,
+                    boundaries,
+                    boundary_prefix,
+                    manifold_face_adj,
+                    manifold_face_prefix,
+                ],
+            ) => {
+                temps.release_except(
+                    pool,
+                    &[
+                        &edge_face_counts,
+                        &offsets,
+                        &indices,
+                        &boundaries,
+                        &boundary_prefix,
+                        &manifold_face_adj,
+                        &manifold_face_prefix,
+                    ],
+                );
+                Ok(GpuEdgeAdjacency {
+                    edge_face_counts,
+                    edge2face: GpuCsr {
+                        offsets,
+                        indices,
+                        row_capacity: 0,
+                        index_capacity: 0,
+                    },
+                    boundaries,
+                    boundary_prefix,
+                    manifold_face_adj,
+                    manifold_face_prefix,
+                    passes,
+                })
+            }
+            Err(err) => {
+                temps.release(pool);
+                Err(err)
+            }
+        };
     }
 
     let mut temps = Temps::new();
@@ -1231,25 +1351,28 @@ pub(crate) fn build_edge_adjacency(
 
     // Returned in GpuEdgeAdjacency, so it must stay owned rather than be
     // released back to the pool with the temporary scratch buffers.
-    let edge_face_counts = pool.acquire(BufferKind::Storage, (u64::from(max_slots) + 1) * 4)?;
-    let offsets = pool.acquire(BufferKind::Storage, (u64::from(max_slots) + 1) * 4)?;
-    let edge2face_values_persistent =
-        pool.acquire(BufferKind::Storage, u64::from(max_slots) * 4)?;
+    let edge_face_counts = temps.acquire(pool, (u64::from(max_slots) + 1) * 4)?;
+    let offsets = temps.acquire(pool, (u64::from(max_slots) + 1) * 4)?;
+    let edge2face_values_persistent = temps.acquire(pool, u64::from(max_slots) * 4)?;
     let slot_faces = temps.acquire(pool, u64::from(max_slots) * 4)?;
     let boundary_flags = temps.acquire(pool, u64::from(max_slots) * 4)?;
-    let boundary_prefix = pool.acquire(BufferKind::Storage, u64::from(max_slots) * 4)?;
-    let boundaries = pool.acquire(BufferKind::Storage, u64::from(max_slots) * 4)?;
+    let boundary_prefix = temps.acquire(pool, u64::from(max_slots) * 4)?;
+    let boundaries = temps.acquire(pool, u64::from(max_slots) * 4)?;
     let manifold_flags = temps.acquire(pool, u64::from(max_slots) * 4)?;
-    let manifold_face_prefix = pool.acquire(BufferKind::Storage, u64::from(max_slots) * 4)?;
-    let manifold_face_adj = pool.acquire(BufferKind::Storage, u64::from(max_slots) * 8)?;
+    let manifold_face_prefix = temps.acquire(pool, u64::from(max_slots) * 4)?;
+    let manifold_face_adj = temps.acquire(pool, u64::from(max_slots) * 8)?;
 
     let e2f_scan_scratch = ScanScratch::new(pool, max_slots + 1)?;
+    temps.track_scan(&e2f_scan_scratch);
     let b_scan_scratch = ScanScratch::new(pool, max_slots)?;
+    temps.track_scan(&b_scan_scratch);
     let m_scan_scratch = ScanScratch::new(pool, max_slots)?;
+    temps.track_scan(&m_scan_scratch);
     let e2f_scan_params = temps.uniform(pool, &ScanParams::new(max_slots + 1, false))?;
     let b_scan_params = temps.uniform(pool, &ScanParams::new(max_slots, true))?;
     let m_scan_params = temps.uniform(pool, &ScanParams::new(max_slots, true))?;
     let mut radix_scratch = RadixScratch::new(pool, max_slots)?;
+    temps.track_radix(&radix_scratch);
     let mut e2f_holder: Option<wgpu::Buffer> = None;
 
     let run = (|| -> Result<()> {
@@ -1514,15 +1637,27 @@ pub(crate) fn build_edge_adjacency(
         )?;
         passes.record(1);
 
-        let _ = queue.submit([encoder.finish()]);
+        submit_encoder(device, queue, encoder)?;
         Ok(())
     })();
-    e2f_scan_scratch.release(pool);
-    b_scan_scratch.release(pool);
-    m_scan_scratch.release(pool);
-    radix_scratch.release(pool);
-    temps.release(pool);
-    run?;
+    match run {
+        Ok(()) => temps.release_except(
+            pool,
+            &[
+                &edge_face_counts,
+                &offsets,
+                &edge2face_values_persistent,
+                &boundary_prefix,
+                &boundaries,
+                &manifold_face_adj,
+                &manifold_face_prefix,
+            ],
+        ),
+        Err(err) => {
+            temps.release(pool);
+            return Err(err);
+        }
+    }
     Ok(GpuEdgeAdjacency {
         edge_face_counts,
         edge2face: GpuCsr {
@@ -1560,97 +1695,139 @@ pub(crate) fn build_vertex_adjacency(
         let offsets_len = vertex_count
             .checked_add(1)
             .ok_or_else(|| WgMeshError::LimitExceeded("vertex count overflow".to_owned()))?;
-        let offsets = pool.acquire(BufferKind::Storage, u64::from(offsets_len) * 4)?;
-        let indices = zero_u32_buffer(pool)?;
-        let vert_is_boundary = if vertex_count == 0 {
-            zero_u32_buffer(pool)?
-        } else {
-            pool.acquire(BufferKind::Storage, u64::from(vertex_count) * 4)?
-        };
-        let vert_is_manifold = if vertex_count == 0 {
-            zero_u32_buffer(pool)?
-        } else {
-            pool.acquire(BufferKind::Storage, u64::from(vertex_count) * 4)?
-        };
-        let manifold_bound_adj = zero_u32_buffer(pool)?;
-        let manifold_bound_prefix = zero_u32_buffer(pool)?;
         let mut temps = Temps::new();
-        let device = ctx.device()?;
-        let queue = ctx.queue()?;
-        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-            label: Some("wgmesh-mesh-vertex-adjacency-empty"),
-        });
-        clear_buffer(
-            ctx,
-            pool,
-            cache,
-            &mut encoder,
-            &offsets,
-            offsets_len,
-            &mut temps,
-            &mut passes,
-        )?;
-        if vertex_count > 0 {
+        let result = (|| -> Result<(
+            wgpu::Buffer,
+            wgpu::Buffer,
+            wgpu::Buffer,
+            wgpu::Buffer,
+            wgpu::Buffer,
+            wgpu::Buffer,
+        )> {
+            let offsets = temps.acquire(pool, u64::from(offsets_len) * 4)?;
+            let indices = temps.upload(pool, &[0u32])?;
+            let vert_is_boundary = if vertex_count == 0 {
+                temps.upload(pool, &[0u32])?
+            } else {
+                temps.acquire(pool, u64::from(vertex_count) * 4)?
+            };
+            let vert_is_manifold = if vertex_count == 0 {
+                temps.upload(pool, &[0u32])?
+            } else {
+                temps.acquire(pool, u64::from(vertex_count) * 4)?
+            };
+            let manifold_bound_adj = temps.upload(pool, &[0u32])?;
+            let manifold_bound_prefix = temps.upload(pool, &[0u32])?;
+            let device = ctx.device()?;
+            let queue = ctx.queue()?;
+            let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("wgmesh-mesh-vertex-adjacency-empty"),
+            });
             clear_buffer(
                 ctx,
                 pool,
                 cache,
                 &mut encoder,
-                &vert_is_boundary,
-                vertex_count,
+                &offsets,
+                offsets_len,
                 &mut temps,
                 &mut passes,
             )?;
-            // vert_is_manifold is computed from empty vert2edge rows below.
-            let blocks = validate_blocks(ctx, vertex_count, "vert manifold")?;
-            let params = temps.uniform(
-                pool,
-                &MeshCsrParams {
-                    n: vertex_count,
-                    a: 0,
-                    b: 0,
-                    c: 0,
-                },
-            )?;
-            encode_kernel(
-                ctx,
-                cache,
-                &mut encoder,
-                CSR_WGSL,
-                "vert_is_manifold",
-                &[
-                    BindingSpec::uniform(0),
-                    BindingSpec::storage_read_only(20),
-                    BindingSpec::storage_read_only(21),
-                    BindingSpec::storage_read_only(8),
-                    BindingSpec::storage(22),
-                ],
-                &[
-                    (0, &params),
-                    (20, &vert2edge.offsets),
-                    (21, &vert2edge.indices),
-                    (8, &edge_adjacency.edge_face_counts),
-                    (22, &vert_is_manifold),
-                ],
-                blocks,
-            )?;
-            passes.record(1);
-        }
-        let _ = queue.submit([encoder.finish()]);
-        temps.release(pool);
-        return Ok(GpuVertexAdjacency {
-            vert2bound: GpuCsr {
+            if vertex_count > 0 {
+                clear_buffer(
+                    ctx,
+                    pool,
+                    cache,
+                    &mut encoder,
+                    &vert_is_boundary,
+                    vertex_count,
+                    &mut temps,
+                    &mut passes,
+                )?;
+                // vert_is_manifold is computed from empty vert2edge rows below.
+                let blocks = validate_blocks(ctx, vertex_count, "vert manifold")?;
+                let params = temps.uniform(
+                    pool,
+                    &MeshCsrParams {
+                        n: vertex_count,
+                        a: 0,
+                        b: 0,
+                        c: 0,
+                    },
+                )?;
+                encode_kernel(
+                    ctx,
+                    cache,
+                    &mut encoder,
+                    CSR_WGSL,
+                    "vert_is_manifold",
+                    &[
+                        BindingSpec::uniform(0),
+                        BindingSpec::storage_read_only(20),
+                        BindingSpec::storage_read_only(21),
+                        BindingSpec::storage_read_only(8),
+                        BindingSpec::storage(22),
+                    ],
+                    &[
+                        (0, &params),
+                        (20, &vert2edge.offsets),
+                        (21, &vert2edge.indices),
+                        (8, &edge_adjacency.edge_face_counts),
+                        (22, &vert_is_manifold),
+                    ],
+                    blocks,
+                )?;
+                passes.record(1);
+            }
+            submit_encoder(device, queue, encoder)?;
+            Ok((
                 offsets,
                 indices,
-                row_capacity: vertex_count,
-                index_capacity: 0,
-            },
-            vert_is_boundary,
-            vert_is_manifold,
-            manifold_bound_adj,
-            manifold_bound_prefix,
-            passes,
-        });
+                vert_is_boundary,
+                vert_is_manifold,
+                manifold_bound_adj,
+                manifold_bound_prefix,
+            ))
+        })();
+        return match result {
+            Ok((
+                offsets,
+                indices,
+                vert_is_boundary,
+                vert_is_manifold,
+                manifold_bound_adj,
+                manifold_bound_prefix,
+            )) => {
+                temps.release_except(
+                    pool,
+                    &[
+                        &offsets,
+                        &indices,
+                        &vert_is_boundary,
+                        &vert_is_manifold,
+                        &manifold_bound_adj,
+                        &manifold_bound_prefix,
+                    ],
+                );
+                Ok(GpuVertexAdjacency {
+                    vert2bound: GpuCsr {
+                        offsets,
+                        indices,
+                        row_capacity: vertex_count,
+                        index_capacity: 0,
+                    },
+                    vert_is_boundary,
+                    vert_is_manifold,
+                    manifold_bound_adj,
+                    manifold_bound_prefix,
+                    passes,
+                })
+            }
+            Err(err) => {
+                temps.release(pool);
+                Err(err)
+            }
+        };
     }
 
     let entry_capacity = max_slots.checked_mul(2).ok_or_else(|| {
@@ -1663,21 +1840,22 @@ pub(crate) fn build_vertex_adjacency(
     let keys = temps.acquire(pool, u64::from(entry_capacity) * 4)?;
     let values = temps.acquire(pool, u64::from(entry_capacity) * 4)?;
     let counts_buf = temps.acquire(pool, (u64::from(vertex_count) + 1) * 4)?;
-    let offsets = pool.acquire(BufferKind::Storage, (u64::from(vertex_count) + 1) * 4)?;
-    let indices = pool.acquire(BufferKind::Storage, u64::from(entry_capacity) * 4)?;
-    let vert_is_boundary = pool.acquire(BufferKind::Storage, u64::from(vertex_count) * 4)?;
-    let vert_is_manifold = pool.acquire(BufferKind::Storage, u64::from(vertex_count) * 4)?;
+    let offsets = temps.acquire(pool, (u64::from(vertex_count) + 1) * 4)?;
+    let indices = temps.acquire(pool, u64::from(entry_capacity) * 4)?;
+    let vert_is_boundary = temps.acquire(pool, u64::from(vertex_count) * 4)?;
+    let vert_is_manifold = temps.acquire(pool, u64::from(vertex_count) * 4)?;
     let manifold_bound_flags = temps.acquire(pool, u64::from(vertex_count) * 4)?;
-    let manifold_bound_prefix =
-        pool.acquire(BufferKind::Storage, u64::from(vertex_count.max(1)) * 4)?;
-    let manifold_bound_adj =
-        pool.acquire(BufferKind::Storage, u64::from(vertex_count.max(1)) * 8)?;
+    let manifold_bound_prefix = temps.acquire(pool, u64::from(vertex_count.max(1)) * 4)?;
+    let manifold_bound_adj = temps.acquire(pool, u64::from(vertex_count.max(1)) * 8)?;
 
     let scan_scratch = ScanScratch::new(pool, vertex_count + 1)?;
+    temps.track_scan(&scan_scratch);
     let scan_params = temps.uniform(pool, &ScanParams::new(vertex_count + 1, false))?;
     let m_scan_scratch = ScanScratch::new(pool, vertex_count)?;
+    temps.track_scan(&m_scan_scratch);
     let m_scan_params = temps.uniform(pool, &ScanParams::new(vertex_count, true))?;
     let mut radix_scratch = RadixScratch::new(pool, entry_capacity)?;
+    temps.track_radix(&radix_scratch);
     let mut indices_ready = false;
 
     let run = (|| -> Result<()> {
@@ -1942,14 +2120,26 @@ pub(crate) fn build_vertex_adjacency(
         )?;
         passes.record(1);
 
-        let _ = queue.submit([encoder.finish()]);
+        submit_encoder(device, queue, encoder)?;
         Ok(())
     })();
-    scan_scratch.release(pool);
-    m_scan_scratch.release(pool);
-    radix_scratch.release(pool);
-    temps.release(pool);
-    run?;
+    match run {
+        Ok(()) => temps.release_except(
+            pool,
+            &[
+                &offsets,
+                &indices,
+                &vert_is_boundary,
+                &vert_is_manifold,
+                &manifold_bound_adj,
+                &manifold_bound_prefix,
+            ],
+        ),
+        Err(err) => {
+            temps.release(pool);
+            return Err(err);
+        }
+    }
     Ok(GpuVertexAdjacency {
         vert2bound: GpuCsr {
             offsets,
@@ -1993,14 +2183,15 @@ pub(crate) fn build_components(
     let device = ctx.device()?;
     let queue = ctx.queue()?;
 
-    let flat_a = pool.acquire(BufferKind::Storage, u64::from(max_nodes) * 4)?;
-    let flat_b = pool.acquire(BufferKind::Storage, u64::from(max_nodes) * 4)?;
+    let flat_a = temps.acquire(pool, u64::from(max_nodes) * 4)?;
+    let flat_b = temps.acquire(pool, u64::from(max_nodes) * 4)?;
     let work = temps.acquire(pool, u64::from(max_nodes) * 4)?;
     let root_flags = temps.acquire(pool, u64::from(max_nodes) * 4)?;
     let root_prefix = temps.acquire(pool, u64::from(max_nodes) * 4)?;
-    let ids = pool.acquire(BufferKind::Storage, u64::from(max_nodes) * 4)?;
+    let ids = temps.acquire(pool, u64::from(max_nodes) * 4)?;
 
     let root_scratch = ScanScratch::new(pool, max_nodes)?;
+    temps.track_scan(&root_scratch);
     let root_scan_params = temps.uniform(pool, &ScanParams::new(max_nodes, true))?;
 
     let rounds = if max_nodes <= 1 {
@@ -2180,12 +2371,16 @@ pub(crate) fn build_components(
             blocks,
         )?;
         passes.record(1);
-        let _ = queue.submit([encoder.finish()]);
+        submit_encoder(device, queue, encoder)?;
         Ok(())
     })();
-    root_scratch.release(pool);
-    temps.release(pool);
-    run?;
+    match run {
+        Ok(()) => temps.release_except(pool, &[&ids]),
+        Err(err) => {
+            temps.release(pool);
+            return Err(err);
+        }
+    }
     Ok((
         GpuComponentIds {
             ids,
@@ -2216,13 +2411,26 @@ pub(crate) fn build_boundary_loops(
             counts,
             &[COUNT_BOUNDARY_LOOPS, COUNT_BOUNDARY_LOOP_EDGES],
         )?;
-        return Ok(GpuBoundaryLoops {
-            offsets: zero_u32_buffer(pool)?,
-            edges: zero_u32_buffer(pool)?,
-            offsets_capacity: 1,
-            edges_capacity: 0,
-            passes,
-        });
+        let mut temps = Temps::new();
+        let result = (|| -> Result<(wgpu::Buffer, wgpu::Buffer)> {
+            Ok((temps.upload(pool, &[0u32])?, temps.upload(pool, &[0u32])?))
+        })();
+        return match result {
+            Ok((offsets, edges)) => {
+                temps.release_except(pool, &[&offsets, &edges]);
+                Ok(GpuBoundaryLoops {
+                    offsets,
+                    edges,
+                    offsets_capacity: 1,
+                    edges_capacity: 0,
+                    passes,
+                })
+            }
+            Err(err) => {
+                temps.release(pool);
+                Err(err)
+            }
+        };
     }
 
     let mut temps = Temps::new();
@@ -2235,20 +2443,24 @@ pub(crate) fn build_boundary_loops(
     let loop_contrib = temps.acquire(pool, u64::from(max_slots) * 4)?;
     let loop_prefix = temps.acquire(pool, u64::from(max_slots) * 4)?;
     let size_prefix = temps.acquire(pool, u64::from(max_slots) * 4)?;
-    let loop_offsets = pool.acquire(BufferKind::Storage, u64::from(max_slots + 1) * 4)?;
+    let loop_offsets = temps.acquire(pool, u64::from(max_slots + 1) * 4)?;
     let sort_keys = temps.acquire(pool, u64::from(max_slots) * 4)?;
     let sort_values = temps.acquire(pool, u64::from(max_slots) * 4)?;
     let loop_mask = temps.acquire(pool, u64::from(max_slots) * 4)?;
     let loop_mask_prefix = temps.acquire(pool, u64::from(max_slots) * 4)?;
-    let loop_edges = pool.acquire(BufferKind::Storage, u64::from(max_slots) * 4)?;
+    let loop_edges = temps.acquire(pool, u64::from(max_slots) * 4)?;
 
     let flags_scratch = ScanScratch::new(pool, max_slots)?;
+    temps.track_scan(&flags_scratch);
     let size_scratch = ScanScratch::new(pool, max_slots)?;
+    temps.track_scan(&size_scratch);
     let mask_scratch = ScanScratch::new(pool, max_slots)?;
+    temps.track_scan(&mask_scratch);
     let flags_params = temps.uniform(pool, &ScanParams::new(max_slots, true))?;
     let size_params = temps.uniform(pool, &ScanParams::new(max_slots, true))?;
     let mask_params = temps.uniform(pool, &ScanParams::new(max_slots, false))?;
     let mut radix_scratch = RadixScratch::new(pool, max_slots)?;
+    temps.track_radix(&radix_scratch);
 
     let run = (|| -> Result<()> {
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
@@ -2627,15 +2839,16 @@ pub(crate) fn build_boundary_loops(
         )?;
         passes.record(1);
 
-        let _ = queue.submit([encoder.finish()]);
+        submit_encoder(device, queue, encoder)?;
         Ok(())
     })();
-    flags_scratch.release(pool);
-    size_scratch.release(pool);
-    mask_scratch.release(pool);
-    radix_scratch.release(pool);
-    temps.release(pool);
-    run?;
+    match run {
+        Ok(()) => temps.release_except(pool, &[&loop_offsets, &loop_edges]),
+        Err(err) => {
+            temps.release(pool);
+            return Err(err);
+        }
+    }
     Ok(GpuBoundaryLoops {
         offsets: loop_offsets,
         edges: loop_edges,
@@ -2811,6 +3024,45 @@ fn empty_gpu_connectivity(pool: &mut BufferPool) -> Result<GpuConnectivity> {
     })
 }
 
+/// Return every distinct pooled buffer owned by `gpu` to `pool` once readback is complete.
+fn release_gpu_connectivity(pool: &mut BufferPool, gpu: &GpuConnectivity) {
+    let buffers = [
+        &gpu.counts,
+        &gpu.edges.edge_endpoints,
+        &gpu.edges.face2edge,
+        &gpu.edges.edge_prefix,
+        &gpu.edges.counts,
+        &gpu.vert2face.offsets,
+        &gpu.vert2face.indices,
+        &gpu.vert2edge.offsets,
+        &gpu.vert2edge.indices,
+        &gpu.edge_face_counts,
+        &gpu.edge2face.offsets,
+        &gpu.edge2face.indices,
+        &gpu.boundaries,
+        &gpu.boundary_prefix,
+        &gpu.vert_is_boundary,
+        &gpu.vert_is_manifold,
+        &gpu.vert2bound.offsets,
+        &gpu.vert2bound.indices,
+        &gpu.manifold_face_adj,
+        &gpu.manifold_face_prefix,
+        &gpu.manifold_bound_adj,
+        &gpu.manifold_bound_prefix,
+        &gpu.face_components.ids,
+        &gpu.boundary_components.ids,
+        &gpu.boundary_loops.offsets,
+        &gpu.boundary_loops.edges,
+    ];
+    let mut seen: Vec<wgpu::Buffer> = Vec::new();
+    for buffer in buffers {
+        if !seen.iter().any(|released| released == buffer) {
+            seen.push(buffer.clone());
+            pool.release(BufferKind::Storage, buffer.clone());
+        }
+    }
+}
+
 fn empty_cpu_connectivity() -> Result<Connectivity> {
     Connectivity::new(
         Vec::new(),
@@ -2847,51 +3099,69 @@ pub(crate) fn read_connectivity(
     let boundary_count = counts.boundary_count as usize;
     let vertex_count = gpu.vertex_count as usize;
     let face_count = gpu.face_count as usize;
+    let manifold_face_adj_count = counts.manifold_face_adj_count as usize;
+    let manifold_bound_adj_count = counts.manifold_bound_adj_count as usize;
+    let loop_count = counts.boundary_loop_count as usize;
+    let loop_edge_count = counts.boundary_loop_edge_count as usize;
 
-    let edges_flat = pool.readback::<[u32; 2]>(&gpu.edges.edge_endpoints, edge_count)?;
-    let boundaries = pool.readback::<u32>(&gpu.boundaries, boundary_count)?;
-    let vert_is_boundary_raw = pool.readback::<u32>(&gpu.vert_is_boundary, vertex_count)?;
-    let vert_is_manifold_raw = pool.readback::<u32>(&gpu.vert_is_manifold, vertex_count)?;
-
-    let vert2face_offsets = pool.readback::<u32>(&gpu.vert2face.offsets, vertex_count + 1)?;
-    let vert2face_total = vert2face_offsets[vertex_count] as usize;
-    let vert2face_indices = pool.readback::<u32>(&gpu.vert2face.indices, vert2face_total)?;
-
-    let vert2edge_offsets = pool.readback::<u32>(&gpu.vert2edge.offsets, vertex_count + 1)?;
-    let vert2edge_total = vert2edge_offsets[vertex_count] as usize;
-    let vert2edge_indices = pool.readback::<u32>(&gpu.vert2edge.indices, vert2edge_total)?;
-
-    let edge2face_offsets = pool.readback::<u32>(&gpu.edge2face.offsets, edge_count + 1)?;
-    let edge2face_total = edge2face_offsets[edge_count] as usize;
-    let edge2face_indices = pool.readback::<u32>(&gpu.edge2face.indices, edge2face_total)?;
-
-    let face2edge = pool.readback::<[u32; 3]>(&gpu.edges.face2edge, face_count)?;
-
-    let vert2bound_offsets = pool.readback::<u32>(&gpu.vert2bound.offsets, vertex_count + 1)?;
-    let vert2bound_total = vert2bound_offsets[vertex_count] as usize;
-    let vert2bound_indices = pool.readback::<u32>(&gpu.vert2bound.indices, vert2bound_total)?;
-
-    let manifold_face_adj = pool.readback::<[u32; 2]>(
-        &gpu.manifold_face_adj,
-        counts.manifold_face_adj_count as usize,
+    // Coalesce independent outputs of the same element type into paired transfers.
+    let (boundaries, vert_is_boundary_raw) = pool.readback_pair::<u32>(
+        &gpu.boundaries,
+        boundary_count,
+        &gpu.vert_is_boundary,
+        vertex_count,
     )?;
-    let manifold_bound_adj = pool.readback::<[u32; 2]>(
-        &gpu.manifold_bound_adj,
-        counts.manifold_bound_adj_count as usize,
+    let (vert_is_manifold_raw, face_component_ids) = pool.readback_pair::<u32>(
+        &gpu.vert_is_manifold,
+        vertex_count,
+        &gpu.face_components.ids,
+        face_count,
     )?;
-
-    let face_component_ids = pool.readback::<u32>(&gpu.face_components.ids, face_count)?;
-    let boundary_component_ids =
-        pool.readback::<u32>(&gpu.boundary_components.ids, boundary_count)?;
-
-    let loop_offsets = pool.readback::<u32>(
+    let (boundary_component_ids, loop_offsets) = pool.readback_pair::<u32>(
+        &gpu.boundary_components.ids,
+        boundary_count,
         &gpu.boundary_loops.offsets,
-        counts.boundary_loop_count as usize + 1,
+        loop_count + 1,
     )?;
-    let loop_edges = pool.readback::<u32>(
-        &gpu.boundary_loops.edges,
-        counts.boundary_loop_edge_count as usize,
+    let (vert2face_offsets, vert2edge_offsets) = pool.readback_pair::<u32>(
+        &gpu.vert2face.offsets,
+        vertex_count + 1,
+        &gpu.vert2edge.offsets,
+        vertex_count + 1,
     )?;
+    let (edge2face_offsets, vert2bound_offsets) = pool.readback_pair::<u32>(
+        &gpu.edge2face.offsets,
+        edge_count + 1,
+        &gpu.vert2bound.offsets,
+        vertex_count + 1,
+    )?;
+    let vert2face_total = vert2face_offsets[vertex_count] as usize;
+    let vert2edge_total = vert2edge_offsets[vertex_count] as usize;
+    let edge2face_total = edge2face_offsets[edge_count] as usize;
+    let vert2bound_total = vert2bound_offsets[vertex_count] as usize;
+
+    let (vert2face_indices, vert2edge_indices) = pool.readback_pair::<u32>(
+        &gpu.vert2face.indices,
+        vert2face_total,
+        &gpu.vert2edge.indices,
+        vert2edge_total,
+    )?;
+    let (edge2face_indices, vert2bound_indices) = pool.readback_pair::<u32>(
+        &gpu.edge2face.indices,
+        edge2face_total,
+        &gpu.vert2bound.indices,
+        vert2bound_total,
+    )?;
+    let loop_edges = pool.readback::<u32>(&gpu.boundary_loops.edges, loop_edge_count)?;
+    let (edges_flat, manifold_face_adj) = pool.readback_pair::<[u32; 2]>(
+        &gpu.edges.edge_endpoints,
+        edge_count,
+        &gpu.manifold_face_adj,
+        manifold_face_adj_count,
+    )?;
+    let face2edge = pool.readback::<[u32; 3]>(&gpu.edges.face2edge, face_count)?;
+    let manifold_bound_adj =
+        pool.readback::<[u32; 2]>(&gpu.manifold_bound_adj, manifold_bound_adj_count)?;
 
     Connectivity::new(
         edges_flat,
@@ -2927,7 +3197,9 @@ impl super::GpuExecutor {
             return empty_cpu_connectivity();
         }
         let gpu = build_connectivity(&ctx, &mut self.pool, &mut self.cache, mesh)?;
-        read_connectivity(&mut self.pool, &gpu)
+        let result = read_connectivity(&mut self.pool, &gpu);
+        release_gpu_connectivity(&mut self.pool, &gpu);
+        result
     }
 }
 

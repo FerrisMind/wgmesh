@@ -8,7 +8,7 @@ use bytemuck::{Pod, Zeroable};
 use wgmesh_core::{Result, WgMeshError};
 
 use super::{validate_len, workgroup_count};
-use crate::error::capture_gpu_errors;
+use crate::error::{capture_gpu_errors, submit_encoder};
 use crate::{BindingSpec, BufferKind, BufferPool, GpuContext, PipelineCache};
 
 const UNION_FIND_WGSL: &str = include_str!("../../shaders/union_find.wgsl");
@@ -207,8 +207,7 @@ fn run_union_find(
             pass.set_bind_group(0, &hook_group, &[]);
             pass.dispatch_workgroups(edge_blocks, 1, 1);
         }
-        let _ = queue.submit([encoder.finish()]);
-        poll_device(device)?;
+        submit_encoder(device, queue, encoder)?;
         let changed = pool.readback::<u32>(&changed_buf, 1)?[0];
         if changed == 0 {
             converged = true;
@@ -234,16 +233,8 @@ fn run_union_find(
         pass.set_bind_group(0, &compress_group, &[]);
         pass.dispatch_workgroups(vertex_blocks, 1, 1);
     }
-    let _ = queue.submit([encoder.finish()]);
-    poll_device(device)?;
+    submit_encoder(device, queue, encoder)?;
     pool.readback::<u32>(&roots_buf, params.num_vertices as usize)
-}
-
-fn poll_device(device: &wgpu::Device) -> Result<()> {
-    device
-        .poll(wgpu::PollType::wait_indefinitely())
-        .map(|_| ())
-        .map_err(|err| WgMeshError::BufferMapFailed(format!("device poll failed: {err}")))
 }
 
 #[cfg(test)]

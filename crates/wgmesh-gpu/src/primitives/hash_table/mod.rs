@@ -14,7 +14,7 @@ use wgmesh_core::{Result, WgMeshError};
 
 use super::radix_sort_pairs::{RadixScratch, encode_radix_sort_pairs};
 use super::{validate_len, workgroup_count};
-use crate::error::capture_gpu_errors;
+use crate::error::{capture_gpu_errors, submit_encoder};
 use crate::{BindingSpec, BufferKind, BufferPool, GpuContext, PipelineCache};
 
 const HASH_TABLE_WGSL: &str = include_str!("../../shaders/hash_table.wgsl");
@@ -246,17 +246,6 @@ fn validate_pair_dispatch(ctx: &GpuContext, entry_count: u32, query_count: u32) 
     Ok(())
 }
 
-/// Mix a `u32` key with the Murmur3 finalizer; must match `hash_u32` in `hash_table.wgsl`.
-#[cfg(test)] // CPU reference locked to the WGSL implementation by unit tests
-fn hash_u32(mut x: u32) -> u32 {
-    x ^= x >> 16;
-    x = x.wrapping_mul(0x85eb_ca6b);
-    x ^= x >> 13;
-    x = x.wrapping_mul(0xc2b2_ae35);
-    x ^= x >> 16;
-    x
-}
-
 fn run_hash_table(
     ctx: &GpuContext,
     pool: &mut BufferPool,
@@ -384,12 +373,10 @@ fn run_hash_table(
         &lookup_group,
         workgroup_count(shape.query_count),
     );
-    let _ = queue.submit([encoder.finish()]);
-    poll_device(device)?;
+    submit_encoder(device, queue, encoder)?;
 
     let len = shape.query_count as usize;
-    let found = pool.readback::<u32>(&out_found, len)?;
-    let read_values = pool.readback::<u32>(&out_values, len)?;
+    let (found, read_values) = pool.readback_pair::<u32>(&out_found, len, &out_values, len)?;
     Ok(found
         .into_iter()
         .zip(read_values)
@@ -449,15 +436,11 @@ fn run_pair_table(
     let query_params_buf = uniform_owned(pool, &query_params, owned)?;
 
     let mut scratch1 = RadixScratch::new(pool, n)?;
-    let mut scratch2 = match RadixScratch::new(pool, n) {
-        Ok(scratch) => scratch,
-        Err(err) => {
-            scratch1.release(pool);
-            return Err(err);
-        }
-    };
+    scratch1.track(owned);
+    let mut scratch2 = RadixScratch::new(pool, n)?;
+    scratch2.track(owned);
 
-    let result = (|| -> Result<Vec<Option<u32>>> {
+    (|| -> Result<Vec<Option<u32>>> {
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
             label: Some("wgmesh-pair-table"),
         });
@@ -606,21 +589,16 @@ fn run_pair_table(
             workgroup_count(query_count),
         );
 
-        let _ = queue.submit([encoder.finish()]);
-        poll_device(device)?;
+        submit_encoder(device, queue, encoder)?;
         let len = query_count as usize;
-        let found = pool.readback::<u32>(&out_found_buf, len)?;
-        let read_values = pool.readback::<u32>(&out_values_buf, len)?;
+        let (found, read_values) =
+            pool.readback_pair::<u32>(&out_found_buf, len, &out_values_buf, len)?;
         Ok(found
             .into_iter()
             .zip(read_values)
             .map(|(flag, value)| (flag != 0).then_some(value))
             .collect())
-    })();
-
-    scratch1.release(pool);
-    scratch2.release(pool);
-    result
+    })()
 }
 
 fn acquire_owned(
@@ -690,13 +668,6 @@ fn dispatch(
     pass.set_pipeline(pipeline);
     pass.set_bind_group(0, group, &[]);
     pass.dispatch_workgroups(workgroups, 1, 1);
-}
-
-fn poll_device(device: &wgpu::Device) -> Result<()> {
-    device
-        .poll(wgpu::PollType::wait_indefinitely())
-        .map(|_| ())
-        .map_err(|err| WgMeshError::BufferMapFailed(format!("device poll failed: {err}")))
 }
 
 #[cfg(test)]

@@ -9,7 +9,7 @@ use wgmesh_core::{Result, WgMeshError};
 
 use super::scan::{ScanParams, ScanScratch, encode_scan};
 use super::{validate_len, workgroup_count};
-use crate::error::capture_gpu_errors;
+use crate::error::{capture_gpu_errors, submit_encoder};
 use crate::{BindingSpec, BufferKind, BufferPool, GpuContext, PipelineCache};
 
 const COMPACT_SCATTER_WGSL: &str = include_str!("../../shaders/compact_scatter.wgsl");
@@ -68,16 +68,6 @@ pub fn compact_u32(
     let scan_params = ScanParams::new(n, false);
     let compact_params = CompactParams { n, _pad: [0; 3] };
 
-    let device = ctx.device()?;
-    let queue = ctx.queue()?;
-    let flags_buf = pool.upload(&flags)?;
-    let values_buf = pool.upload(values)?;
-    let prefix_buf = pool.acquire(BufferKind::Storage, u64::from(n) * 4)?;
-    let output_buf = pool.acquire(BufferKind::Storage, u64::from(n) * 4)?;
-    let scan_params_buf = pool.upload_uniform(&scan_params)?;
-    let compact_params_buf = pool.upload_uniform(&compact_params)?;
-    let scratch = ScanScratch::new(pool, n)?;
-
     let scatter_specs = [
         BindingSpec::uniform(0),
         BindingSpec::storage_read_only(1),
@@ -86,7 +76,25 @@ pub fn compact_u32(
         BindingSpec::storage(4),
     ];
 
-    let run = (|| -> Result<()> {
+    let mut tracked: Vec<(BufferKind, wgpu::Buffer)> = Vec::new();
+    let result = (|| -> Result<Vec<u32>> {
+        let device = ctx.device()?;
+        let queue = ctx.queue()?;
+        let flags_buf = pool.upload(&flags)?;
+        tracked.push((BufferKind::Storage, flags_buf.clone()));
+        let values_buf = pool.upload(values)?;
+        tracked.push((BufferKind::Storage, values_buf.clone()));
+        let prefix_buf = pool.acquire(BufferKind::Storage, u64::from(n) * 4)?;
+        tracked.push((BufferKind::Storage, prefix_buf.clone()));
+        let output_buf = pool.acquire(BufferKind::Storage, u64::from(n) * 4)?;
+        tracked.push((BufferKind::Storage, output_buf.clone()));
+        let scan_params_buf = pool.upload_uniform(&scan_params)?;
+        tracked.push((BufferKind::Uniform, scan_params_buf.clone()));
+        let compact_params_buf = pool.upload_uniform(&compact_params)?;
+        tracked.push((BufferKind::Uniform, compact_params_buf.clone()));
+        let scratch = ScanScratch::new(pool, n)?;
+        scratch.track(&mut tracked);
+
         let scatter_layout = cache.bind_group_layout(&scatter_specs)?;
         let scatter_pipeline =
             cache.compute_pipeline(COMPACT_SCATTER_WGSL, "main", &scatter_specs)?;
@@ -141,22 +149,13 @@ pub fn compact_u32(
             pass.set_bind_group(0, &scatter_group, &[]);
             pass.dispatch_workgroups(blocks, 1, 1);
         }
-        let _ = queue.submit([encoder.finish()]);
-        device
-            .poll(wgpu::PollType::wait_indefinitely())
-            .map(|_| ())
-            .map_err(|err| WgMeshError::BufferMapFailed(format!("device poll failed: {err}")))
+        submit_encoder(device, queue, encoder)?;
+        pool.readback::<u32>(&output_buf, count as usize)
     })();
 
-    let result = run.and_then(|()| pool.readback::<u32>(&output_buf, count as usize));
-
-    pool.release(BufferKind::Storage, flags_buf);
-    pool.release(BufferKind::Storage, values_buf);
-    pool.release(BufferKind::Storage, prefix_buf);
-    pool.release(BufferKind::Storage, output_buf);
-    pool.release(BufferKind::Uniform, scan_params_buf);
-    pool.release(BufferKind::Uniform, compact_params_buf);
-    scratch.release(pool);
+    for (kind, buffer) in tracked {
+        pool.release(kind, buffer);
+    }
     result
 }
 

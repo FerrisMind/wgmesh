@@ -26,7 +26,7 @@ use super::storage::{
     GpuMeshData, GpuOpResult, PassStats, canonical_buffer_len, validate_storage_buffer_len,
 };
 use super::wgsl::concatenate_sources;
-use crate::error::capture_gpu_errors;
+use crate::error::{capture_gpu_errors, poll_device_bounded, submit_encoder};
 use crate::primitives::scan::{ScanParams, ScanScratch, encode_scan};
 use crate::{BindingSpec, BufferKind, BufferPool, GpuContext, PipelineCache};
 
@@ -115,6 +115,23 @@ impl Temps {
 
     fn track(&mut self, kind: BufferKind, buffer: wgpu::Buffer) {
         self.items.push((kind, buffer));
+    }
+
+    /// Return the tracked buffers equal to any entry in `buffers` to `pool`.
+    ///
+    /// Call only after GPU work using those buffers has completed (for example after a readback
+    /// poll). Matching entries are removed from the tracking list so the final `release` does not
+    /// release them twice.
+    fn release_many(&mut self, pool: &mut BufferPool, buffers: &[&wgpu::Buffer]) {
+        let mut index = 0;
+        while index < self.items.len() {
+            if buffers.iter().any(|buffer| **buffer == self.items[index].1) {
+                let (kind, buffer) = self.items.remove(index);
+                pool.release(kind, buffer);
+            } else {
+                index += 1;
+            }
+        }
     }
 
     fn release(self, pool: &mut BufferPool) {
@@ -492,14 +509,16 @@ fn run_remesh(
                 init_blocks,
             )?;
             passes.record(1);
-            let _ = queue.submit([encoder.finish()]);
+            submit_encoder(device, queue, encoder)?;
         }
 
+        let mut pending_stage = vec![init_params];
         let mut current_coords = coords_init;
         let mut current_count = base_cells;
         let mut current_res = base_res;
 
         loop {
+            let old_coords = current_coords.clone();
             let threshold = current_threshold(scale, current_res)?;
             let filter_blocks = preflight_remesh_count(current_count, limits)?;
             preflight_remesh_count(current_count, limits)?; // scan preflight (3 dispatches)
@@ -585,13 +604,29 @@ fn run_remesh(
             )?;
             passes.record(1);
             copy_u32(&mut encoder, &prefix, current_count - 1, &counts, 0);
-            let _ = queue.submit([encoder.finish()]);
+            submit_encoder(device, queue, encoder)?;
             let active_count = pool.readback::<u32>(&counts, 1)?[0];
             if active_count > current_count {
                 return Err(WgMeshError::InternalError(format!(
                     "remesh active cell count {active_count} exceeds input {current_count}"
                 )));
             }
+            temps.release_many(
+                pool,
+                &[
+                    &flags,
+                    &prefix,
+                    &scan_scratch.block_sums,
+                    &scan_scratch.block_offsets,
+                    &filter_params,
+                    &compact_params,
+                    &scan_params,
+                    &old_coords,
+                ],
+            );
+            let pending_refs: Vec<&wgpu::Buffer> = pending_stage.iter().collect();
+            temps.release_many(pool, &pending_refs);
+            pending_stage.clear();
             if active_count == 0 {
                 return empty_remesh_mesh(pool);
             }
@@ -629,7 +664,9 @@ fn run_remesh(
                 expand_blocks,
             )?;
             passes.record(1);
-            let _ = queue.submit([encoder.finish()]);
+            submit_encoder(device, queue, encoder)?;
+            pending_stage.push(compacted.clone());
+            pending_stage.push(expand_params.clone());
             current_coords = expanded;
             current_count = expanded_count;
         }
@@ -677,11 +714,11 @@ fn run_remesh(
                 corner_blocks,
             )?;
             passes.record(1);
-            let _ = queue.submit([encoder.finish()]);
+            submit_encoder(device, queue, encoder)?;
         }
 
         preflight_remesh_count(occurrence_count, limits)?; // lex sort preflight
-        let (sorted_corner_hi, sorted_corner_lo, _sorted_corner_payload) = sort_lex_tracked(
+        let (sorted_corner_hi, sorted_corner_lo, sorted_corner_payload) = sort_lex_tracked(
             ctx,
             pool,
             cache,
@@ -776,7 +813,7 @@ fn run_remesh(
                 &counts,
                 0,
             );
-            let _ = queue.submit([encoder.finish()]);
+            submit_encoder(device, queue, encoder)?;
             unique_count = pool.readback::<u32>(&counts, 1)?[0];
         }
         if unique_count > occurrence_count {
@@ -784,6 +821,25 @@ fn run_remesh(
                 "remesh unique corner count {unique_count} exceeds occurrences {occurrence_count}"
             )));
         }
+        temps.release_many(
+            pool,
+            &[
+                &hi_raw,
+                &lo_raw,
+                &payload_raw,
+                &corner_key_params,
+                &sorted_corner_hi,
+                &sorted_corner_lo,
+                &sorted_corner_payload,
+                &unique_flags,
+                &unique_prefix,
+                &unique_scan_scratch.block_sums,
+                &unique_scan_scratch.block_offsets,
+                &unique_flags_params,
+                &unique_scan_params,
+                &scatter_params,
+            ],
+        );
         if unique_count == 0 {
             return empty_remesh_mesh(pool);
         }
@@ -920,7 +976,7 @@ fn run_remesh(
                 dual_blocks,
             )?;
             passes.record(1);
-            let _ = queue.submit([encoder.finish()]);
+            submit_encoder(device, queue, encoder)?;
         }
 
         // ---- step 4: topology, quad candidates and compaction ---------------
@@ -1059,7 +1115,7 @@ fn run_remesh(
             )?;
             passes.record(1);
             copy_u32(&mut encoder, &quad_prefix, candidate_count - 1, &counts, 0);
-            let _ = queue.submit([encoder.finish()]);
+            submit_encoder(device, queue, encoder)?;
             valid_quad_count = pool.readback::<u32>(&counts, 1)?[0];
         }
         if valid_quad_count > candidate_count {
@@ -1067,6 +1123,36 @@ fn run_remesh(
                 "remesh valid quad count {valid_quad_count} exceeds candidates {candidate_count}"
             )));
         }
+        temps.release_many(
+            pool,
+            &[
+                &current_coords,
+                &unique_hi,
+                &unique_lo,
+                &values,
+                &intersected,
+                &hi_voxel,
+                &lo_voxel,
+                &payload_voxel,
+                &sorted_voxel_hi,
+                &sorted_voxel_lo,
+                &sorted_voxel_payload,
+                &corner_value_params,
+                &dual_params,
+                &voxel_key_params,
+                &iota_params,
+                &quads_cand,
+                &dirs_cand,
+                &quad_flags_buf,
+                &quad_prefix,
+                &quad_scan_scratch.block_sums,
+                &quad_scan_scratch.block_offsets,
+                &candidate_params,
+                &quad_flag_params,
+                &quad_scan_params,
+                &quad_compact_params,
+            ],
+        );
 
         // ---- step 5: used-vertex bitmask (explicit clear before mark) --------
         let words = used_word_count(active_count);
@@ -1167,7 +1253,7 @@ fn run_remesh(
             )?;
             passes.record(3);
             copy_u32(&mut encoder, &prefix_used, active_count - 1, &counts, 0);
-            let _ = queue.submit([encoder.finish()]);
+            submit_encoder(device, queue, encoder)?;
             used_count = pool.readback::<u32>(&counts, 1)?[0];
         }
         if used_count > active_count {
@@ -1185,6 +1271,18 @@ fn run_remesh(
                 "remesh produced {used_count} used vertices without valid quads"
             )));
         }
+        temps.release_many(
+            pool,
+            &[
+                &used_bits,
+                &used_scan_scratch.block_sums,
+                &used_scan_scratch.block_offsets,
+                &clear_params,
+                &mark_params,
+                &used_flag_params,
+                &used_scan_params,
+            ],
+        );
 
         let face_count = checked_faces(quad_count)?;
         let position_bytes = canonical_buffer_len(used_count);
@@ -1327,12 +1425,15 @@ fn run_remesh(
                 )?;
                 passes.record(1);
             }
-            let _ = queue.submit([encoder.finish()]);
-            device
-                .poll(wgpu::PollType::wait_indefinitely())
-                .map_err(|err| {
-                    WgMeshError::BufferMapFailed(format!("device poll failed: {err}"))
-                })?;
+            submit_encoder(device, queue, encoder)?;
+            poll_device_bounded(device)?;
+            temps.release_many(pool, &[&used_position_params]);
+            if let Some(params) = triangulate_params.as_ref() {
+                temps.release_many(pool, &[params]);
+            }
+            if let Some(params) = project_params.as_ref() {
+                temps.release_many(pool, &[params]);
+            }
             Ok(())
         })();
 

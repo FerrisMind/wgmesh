@@ -9,7 +9,7 @@ use bytemuck::{Pod, Zeroable};
 use wgmesh_core::{Result, WgMeshError};
 
 use super::{validate_len, workgroup_count};
-use crate::error::capture_gpu_errors;
+use crate::error::{capture_gpu_errors, submit_encoder};
 use crate::{BindingSpec, BufferKind, BufferPool, GpuContext, PipelineCache};
 
 const RADIX_HIST_WGSL: &str = include_str!("../../shaders/radix_hist.wgsl");
@@ -149,6 +149,21 @@ impl RadixScratch {
         result
     }
 
+    /// Append cloned handles for all scratch buffers to an external tracking list.
+    pub(crate) fn track(&self, tracked: &mut Vec<(BufferKind, wgpu::Buffer)>) {
+        tracked.push((BufferKind::Storage, self.keys_a.clone()));
+        tracked.push((BufferKind::Storage, self.values_a.clone()));
+        tracked.push((BufferKind::Storage, self.keys_b.clone()));
+        tracked.push((BufferKind::Storage, self.values_b.clone()));
+        tracked.push((BufferKind::Storage, self.hist.clone()));
+        tracked.push((BufferKind::Storage, self.bin_totals.clone()));
+        tracked.push((BufferKind::Storage, self.bin_offsets.clone()));
+        tracked.push((BufferKind::Storage, self.hist_offsets.clone()));
+        for params in &self.params_bufs {
+            tracked.push((BufferKind::Uniform, params.clone()));
+        }
+    }
+
     /// Return every scratch buffer to `pool`.
     pub(crate) fn release(self, pool: &mut BufferPool) {
         pool.release(BufferKind::Storage, self.keys_a);
@@ -217,13 +232,8 @@ pub fn radix_sort_pairs_u32(
             label: Some("wgmesh-radix-sort-pairs"),
         });
         encode_radix_sort_pairs(ctx, cache, &mut encoder, &keys_in, &values_in, &mut scratch)?;
-        let _ = queue.submit([encoder.finish()]);
-        device
-            .poll(wgpu::PollType::wait_indefinitely())
-            .map_err(|err| WgMeshError::BufferMapFailed(format!("device poll failed: {err}")))?;
-        let sorted_keys = pool.readback::<u32>(&scratch.keys_a, keys.len())?;
-        let sorted_values = pool.readback::<u32>(&scratch.values_a, values.len())?;
-        Ok((sorted_keys, sorted_values))
+        submit_encoder(device, queue, encoder)?;
+        pool.readback_pair::<u32>(&scratch.keys_a, keys.len(), &scratch.values_a, values.len())
     })();
 
     pool.release(BufferKind::Storage, keys_in);
