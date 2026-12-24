@@ -1538,6 +1538,7 @@ dependencies = [
  "tracing",
  "wgmesh-bvh",
  "wgmesh-core",
+ "wgmesh-cpu",
  "wgmesh-gpu-testkit",
  "wgpu",
 ]

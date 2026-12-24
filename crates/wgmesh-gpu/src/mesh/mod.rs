@@ -13,6 +13,7 @@ pub mod connectivity;
 pub(crate) mod dispatch;
 pub mod geometry;
 pub mod params;
+pub mod remesh;
 pub mod simplify;
 pub mod sort;
 pub mod storage;
