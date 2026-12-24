@@ -1,4 +1,5 @@
 use wgmesh_core::AdapterPreference;
+use wgmesh_core::ErrorDetail;
 
 use super::*;
 
@@ -58,10 +59,10 @@ fn gpu_request_requires_gpu_context_and_never_falls_back() {
 
 #[test]
 fn auto_fallback_only_covers_preflight_errors() {
-    let unsupported = WgMeshError::BackendUnsupported("unsupported".into());
-    let limit = WgMeshError::LimitExceeded("limit".into());
-    let invalid = WgMeshError::InvalidInput("invalid".into());
-    let internal = WgMeshError::InternalError("internal".into());
+    let unsupported = WgMeshError::BackendUnsupported(ErrorDetail::new("unsupported"));
+    let limit = WgMeshError::LimitExceeded(ErrorDetail::new("limit"));
+    let invalid = WgMeshError::InvalidInput(ErrorDetail::new("invalid"));
+    let internal = WgMeshError::InternalError(ErrorDetail::new("internal"));
 
     assert!(should_fallback_to_cpu(Backend::Auto, &unsupported));
     assert!(should_fallback_to_cpu(Backend::Auto, &limit));

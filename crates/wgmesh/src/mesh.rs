@@ -2,6 +2,7 @@
 
 use std::fmt;
 use std::time::Instant;
+use wgmesh_core::ErrorDetail;
 
 use wgmesh_core::{
     Backend, ChartData, ComputeChartsOptions, Connectivity, DistanceOptions, DistanceResult,
@@ -258,9 +259,9 @@ impl Mesh {
             let outcome = match &mut self.storage {
                 MeshStorage::Cpu(data) => {
                     let connectivity = self.connectivity.as_ref().ok_or_else(|| {
-                        WgMeshError::InternalError(
-                            "connectivity cache missing after compute".into(),
-                        )
+                        WgMeshError::InternalError(ErrorDetail::new(
+                            "connectivity cache missing after compute",
+                        ))
                     })?;
                     GeometryOutcome::Ready(geometry::compute_with_connectivity(data, connectivity)?)
                 }
@@ -272,9 +273,9 @@ impl Mesh {
                             .connectivity
                             .as_ref()
                             .ok_or_else(|| {
-                                WgMeshError::InternalError(
-                                    "connectivity cache missing after compute".into(),
-                                )
+                                WgMeshError::InternalError(ErrorDetail::new(
+                                    "connectivity cache missing after compute",
+                                ))
                             })?
                             .clone();
                         let geometry =
@@ -305,7 +306,7 @@ impl Mesh {
             }
         }
         self.geometry.as_ref().ok_or_else(|| {
-            WgMeshError::InternalError("geometry cache missing after compute".into())
+            WgMeshError::InternalError(ErrorDetail::new("geometry cache missing after compute"))
         })
     }
 
@@ -358,7 +359,7 @@ impl Mesh {
             }
         }
         self.connectivity.as_ref().ok_or_else(|| {
-            WgMeshError::InternalError("connectivity cache missing after compute".into())
+            WgMeshError::InternalError(ErrorDetail::new("connectivity cache missing after compute"))
         })
     }
 
@@ -505,7 +506,7 @@ impl Mesh {
         let cleanup_stats = self.remove_degenerate_faces(RemoveDegenerateOptions::default())?;
         let chart_stats = self.compute_charts(options.compute_charts())?;
         let charts = self.charts.as_ref().ok_or_else(|| {
-            WgMeshError::InternalError("chart cache missing after compute_charts".into())
+            WgMeshError::InternalError(ErrorDetail::new("chart cache missing after compute_charts"))
         })?;
         let data = match &self.storage {
             MeshStorage::Cpu(mesh_data) => wgmesh_uv::uv_unwrap_with_charts(
@@ -1026,9 +1027,9 @@ impl Mesh {
                 match &mut self.storage {
                     MeshStorage::Gpu { data: stored, .. } => *stored = data,
                     MeshStorage::Cpu(_) => {
-                        return Err(WgMeshError::InternalError(
-                            "GPU operation result without GPU storage".into(),
-                        ));
+                        return Err(WgMeshError::InternalError(ErrorDetail::new(
+                            "GPU operation result without GPU storage",
+                        )));
                     }
                 }
                 self.clear_cache();

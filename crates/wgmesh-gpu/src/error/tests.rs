@@ -1,6 +1,93 @@
+use std::fmt;
+
 use super::*;
 use crate::BufferPool;
 use crate::test_gpu::shared_gpu_context;
+
+#[derive(Debug)]
+struct MockDeviceError;
+
+impl fmt::Display for MockDeviceError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("mock device failure")
+    }
+}
+
+impl std::error::Error for MockDeviceError {}
+
+#[test]
+fn adapter_mapping_preserves_wgpu_request_adapter_source() {
+    let upstream = wgpu::RequestAdapterError::EnvNotSet;
+    let error = map_request_adapter_error(upstream.clone());
+    assert!(matches!(error, WgMeshError::NoAdapter(_)), "{error:?}");
+    assert_eq!(
+        error.to_string(),
+        format!("no suitable GPU adapter: {upstream}")
+    );
+    let source = std::error::Error::source(&error).expect("adapter source is preserved");
+    assert_eq!(
+        source.downcast_ref::<wgpu::RequestAdapterError>(),
+        Some(&upstream)
+    );
+    assert!(source.source().is_none(), "adapter error is the chain root");
+}
+
+#[test]
+fn device_mapping_preserves_external_source() {
+    let error = map_device_error(MockDeviceError);
+    assert!(matches!(error, WgMeshError::DeviceLost(_)), "{error:?}");
+    assert_eq!(
+        error.to_string(),
+        "GPU device lost or creation failed: mock device failure"
+    );
+    let source = std::error::Error::source(&error).expect("device source is preserved");
+    assert!(source.downcast_ref::<MockDeviceError>().is_some());
+}
+
+#[test]
+fn poll_mapping_preserves_wgpu_poll_source() {
+    for upstream in [
+        wgpu::PollError::Timeout,
+        wgpu::PollError::CantWait,
+        wgpu::PollError::WrongSubmissionIndex(2, 1),
+    ] {
+        let expected = upstream.to_string();
+        let error = map_poll_error(upstream);
+        assert!(
+            matches!(error, WgMeshError::BufferMapFailed(_)),
+            "{error:?}"
+        );
+        assert!(error.to_string().contains(&expected), "{error}");
+        let source = std::error::Error::source(&error).expect("poll source is preserved");
+        assert!(source.downcast_ref::<wgpu::PollError>().is_some());
+    }
+}
+
+#[test]
+fn buffer_map_and_wait_mappings_preserve_sources() {
+    let error = map_buffer_async_error(wgpu::BufferAsyncError);
+    assert!(
+        matches!(error, WgMeshError::BufferMapFailed(_)),
+        "{error:?}"
+    );
+    let source = std::error::Error::source(&error).expect("map callback source is preserved");
+    assert!(source.downcast_ref::<wgpu::BufferAsyncError>().is_some());
+
+    for upstream in [
+        mpsc::RecvTimeoutError::Timeout,
+        mpsc::RecvTimeoutError::Disconnected,
+    ] {
+        let expected = upstream.to_string();
+        let error = map_map_callback_wait_error(upstream);
+        assert!(
+            matches!(error, WgMeshError::BufferMapFailed(_)),
+            "{error:?}"
+        );
+        assert!(error.to_string().contains(&expected), "{error}");
+        let source = std::error::Error::source(&error).expect("wait source is preserved");
+        assert!(source.downcast_ref::<mpsc::RecvTimeoutError>().is_some());
+    }
+}
 
 #[test]
 fn with_mapped_read_captures_invalid_map_usage_and_leaves_device_usable() {
@@ -20,8 +107,12 @@ fn with_mapped_read_captures_invalid_map_usage_and_leaves_device_usable() {
 
     let result = with_mapped_read(device, &buffer, 4, |bytes| Ok(bytes.len()));
     match result {
-        Err(WgMeshError::InternalError(message)) => {
+        Err(error @ WgMeshError::InternalError(_)) => {
+            let message = error.to_string();
             assert!(message.contains("validation"), "{message}");
+            let source =
+                std::error::Error::source(&error).expect("wgpu validation source is preserved");
+            assert!(source.downcast_ref::<wgpu::Error>().is_some());
         }
         other => panic!("expected captured validation error, got {other:?}"),
     }
@@ -56,8 +147,12 @@ fn submit_encoder_captures_validation_error_from_finish_and_submit() {
 
     let result = submit_encoder(device, queue, encoder);
     match result {
-        Err(WgMeshError::InternalError(message)) => {
+        Err(error @ WgMeshError::InternalError(_)) => {
+            let message = error.to_string();
             assert!(message.contains("validation"), "{message}");
+            let source =
+                std::error::Error::source(&error).expect("wgpu validation source is preserved");
+            assert!(source.downcast_ref::<wgpu::Error>().is_some());
         }
         other => panic!("expected captured validation error, got {other:?}"),
     }

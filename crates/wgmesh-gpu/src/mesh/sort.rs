@@ -8,6 +8,7 @@
 //! carrying those indices. Equal `(hi, lo)` keys keep their original relative
 //! order, matching a stable sort over a packed key.
 
+use wgmesh_core::ErrorDetail;
 use wgmesh_core::{Result, WgMeshError};
 
 use super::dispatch::checked_blocks;
@@ -44,11 +45,11 @@ pub fn stable_sort_pairs_lex_u32(
     payload: &[u32],
 ) -> Result<SortedLexPairs> {
     if keys.len() != payload.len() {
-        return Err(WgMeshError::InvalidInput(format!(
+        return Err(WgMeshError::InvalidInput(ErrorDetail::new(format!(
             "keys length {} does not match payload length {}",
             keys.len(),
             payload.len()
-        )));
+        ))));
     }
     let count = validate_len(keys.len())?;
     let _ = ctx.device()?;
@@ -217,9 +218,9 @@ pub(crate) fn stable_sort_pairs_u32_gpu(
     let limits = ctx.limits()?;
     let bytes = u64::from(count) * 4;
     if keys_in.size() < bytes || values_in.size() < bytes {
-        return Err(WgMeshError::InvalidInput(format!(
+        return Err(WgMeshError::InvalidInput(ErrorDetail::new(format!(
             "sort inputs must hold {bytes} bytes for {count} elements"
-        )));
+        ))));
     }
     let _ = checked_blocks(count, limits)?;
     if count == 0 {
@@ -320,9 +321,9 @@ pub(crate) fn stable_sort_pairs_lex_u32_gpu(
     let limits = ctx.limits()?;
     let bytes = u64::from(count) * 4;
     if hi_in.size() < bytes || lo_in.size() < bytes || payload_in.size() < bytes {
-        return Err(WgMeshError::InvalidInput(format!(
+        return Err(WgMeshError::InvalidInput(ErrorDetail::new(format!(
             "lex sort inputs must hold {bytes} bytes for {count} elements"
-        )));
+        ))));
     }
     let blocks = checked_blocks(count, limits)?;
     if count == 0 {

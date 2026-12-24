@@ -10,6 +10,7 @@
 //! binary search.
 
 use bytemuck::{Pod, Zeroable};
+use wgmesh_core::ErrorDetail;
 use wgmesh_core::{Result, WgMeshError};
 
 use super::radix_sort_pairs::{RadixScratch, encode_radix_sort_pairs};
@@ -179,14 +180,14 @@ pub fn pair_table_u32(
 /// `InvalidInput` when the capacity constraints are violated.
 fn validate_capacity(capacity: u32, entry_count: usize) -> Result<()> {
     if capacity == 0 || !capacity.is_power_of_two() {
-        return Err(WgMeshError::InvalidInput(format!(
+        return Err(WgMeshError::InvalidInput(ErrorDetail::new(format!(
             "hash table capacity {capacity} must be a nonzero power of two"
-        )));
+        ))));
     }
     if entry_count >= capacity as usize {
-        return Err(WgMeshError::InvalidInput(format!(
+        return Err(WgMeshError::InvalidInput(ErrorDetail::new(format!(
             "hash table entry count {entry_count} must be smaller than capacity {capacity}"
-        )));
+        ))));
     }
     Ok(())
 }
@@ -197,14 +198,14 @@ fn validate_capacity(capacity: u32, entry_count: usize) -> Result<()> {
 /// `InvalidInput` when an entry or query key equals `u32::MAX`.
 fn validate_hash_keys(entries: &[KeyValueU32], queries: &[u32]) -> Result<()> {
     if let Some(index) = entries.iter().position(|entry| entry.key == EMPTY_KEY) {
-        return Err(WgMeshError::InvalidInput(format!(
+        return Err(WgMeshError::InvalidInput(ErrorDetail::new(format!(
             "hash table entry {index} uses reserved key u32::MAX"
-        )));
+        ))));
     }
     if let Some(index) = queries.iter().position(|&key| key == EMPTY_KEY) {
-        return Err(WgMeshError::InvalidInput(format!(
+        return Err(WgMeshError::InvalidInput(ErrorDetail::new(format!(
             "hash table query {index} uses reserved key u32::MAX"
-        )));
+        ))));
     }
     Ok(())
 }
@@ -223,10 +224,10 @@ fn validate_hash_dispatch(
     ] {
         let blocks = workgroup_count(items);
         if blocks > max {
-            return Err(WgMeshError::LimitExceeded(format!(
+            return Err(WgMeshError::LimitExceeded(ErrorDetail::new(format!(
                 "hash table {label} require {blocks} workgroups, exceeding \
                  max_compute_workgroups_per_dimension {max}"
-            )));
+            ))));
         }
     }
     Ok(())
@@ -237,10 +238,10 @@ fn validate_pair_dispatch(ctx: &GpuContext, entry_count: u32, query_count: u32) 
     for (label, items) in [("entries", entry_count), ("queries", query_count)] {
         let blocks = workgroup_count(items);
         if blocks > max {
-            return Err(WgMeshError::LimitExceeded(format!(
+            return Err(WgMeshError::LimitExceeded(ErrorDetail::new(format!(
                 "pair table {label} require {blocks} workgroups, exceeding \
                  max_compute_workgroups_per_dimension {max}"
-            )));
+            ))));
         }
     }
     Ok(())

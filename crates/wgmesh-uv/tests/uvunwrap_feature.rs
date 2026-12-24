@@ -1,7 +1,17 @@
 #![cfg(feature = "uvunwrap")]
 
+use std::error::Error as _;
+
 use wgmesh_core::{UvUnwrapData, WgMeshError};
 use wgmesh_uv::{Density, MeshInput, Options, Packing, uv_unwrap_uvunwrap};
+
+fn assert_preserves_uvunwrap_source(error: &WgMeshError) -> &uvunwrap::Error {
+    error
+        .source()
+        .expect("uvunwrap error must be preserved as source")
+        .downcast_ref::<uvunwrap::Error>()
+        .expect("source must downcast to uvunwrap::Error")
+}
 
 fn square() -> (Vec<[f32; 3]>, Vec<[u32; 3]>) {
     let vertices = vec![
@@ -98,12 +108,20 @@ fn invalid_input_and_options_map_to_invalid_input() {
     let error = uv_unwrap_uvunwrap(&vertices, &bad_indices, &Options::default())
         .expect_err("out-of-range index must fail");
     assert!(matches!(error, WgMeshError::InvalidInput(_)), "{error:?}");
+    assert!(matches!(
+        assert_preserves_uvunwrap_source(&error),
+        uvunwrap::Error::IndexOutOfRange { .. }
+    ));
 
     let mut bad_vertices = vertices.clone();
     bad_vertices[1] = [f32::NAN, 0.0, 0.0];
     let error = uv_unwrap_uvunwrap(&bad_vertices, &faces, &Options::default())
         .expect_err("non-finite position must fail");
     assert!(matches!(error, WgMeshError::InvalidInput(_)), "{error:?}");
+    assert!(matches!(
+        assert_preserves_uvunwrap_source(&error),
+        uvunwrap::Error::NonFinitePosition { .. }
+    ));
 
     let bad_options = Options {
         max_chart_angle: 0.0,
@@ -112,6 +130,10 @@ fn invalid_input_and_options_map_to_invalid_input() {
     let error =
         uv_unwrap_uvunwrap(&vertices, &faces, &bad_options).expect_err("invalid option must fail");
     assert!(matches!(error, WgMeshError::InvalidInput(_)), "{error:?}");
+    assert!(matches!(
+        assert_preserves_uvunwrap_source(&error),
+        uvunwrap::Error::InvalidOption { .. }
+    ));
 
     let bad_page_options = Options {
         density: Density::Auto { page_size: 0 },
@@ -120,6 +142,10 @@ fn invalid_input_and_options_map_to_invalid_input() {
     let error = uv_unwrap_uvunwrap(&vertices, &faces, &bad_page_options)
         .expect_err("invalid page size must fail");
     assert!(matches!(error, WgMeshError::InvalidInput(_)), "{error:?}");
+    assert!(matches!(
+        assert_preserves_uvunwrap_source(&error),
+        uvunwrap::Error::InvalidOption { .. }
+    ));
 }
 
 #[test]

@@ -49,6 +49,7 @@
 
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
+use wgmesh_core::ErrorDetail;
 
 use bytemuck::{Pod, Zeroable};
 use wgmesh_core::{
@@ -60,7 +61,10 @@ use super::dispatch::checked_blocks;
 use super::sort::stable_sort_pairs_u32_gpu;
 use super::storage::{GpuMeshData, PassStats, validate_storage_buffer_len};
 use super::wgsl::concatenate_sources;
-use crate::error::capture_gpu_errors;
+use crate::error::{
+    capture_gpu_errors, map_buffer_async_error, map_map_callback_wait_error, map_map_range_error,
+    map_poll_error,
+};
 use crate::{BindingSpec, BufferKind, BufferPool, GpuContext, PipelineCache};
 
 const COMMON_WGSL: &str = include_str!("../shaders/mesh_bvh_common.wgsl");
@@ -215,39 +219,43 @@ struct BvhLayout {
 impl BvhLayout {
     fn new(face_count: u32) -> Result<Self> {
         if face_count == 0 {
-            return Err(WgMeshError::InvalidInput(
+            return Err(WgMeshError::InvalidInput(ErrorDetail::new(
                 "GpuBvh::build requires at least one triangle".to_owned(),
-            ));
+            )));
         }
         let required_leaves = face_count.div_ceil(BVH_LEAF_SIZE);
         let leaf_slots = required_leaves.checked_next_power_of_two().ok_or_else(|| {
-            WgMeshError::LimitExceeded(format!(
+            WgMeshError::LimitExceeded(ErrorDetail::new(format!(
                 "required leaf slots for {face_count} triangles overflow u32"
-            ))
+            )))
         })?;
         if leaf_slots > MAX_LEAF_SLOTS {
-            return Err(WgMeshError::LimitExceeded(format!(
+            return Err(WgMeshError::LimitExceeded(ErrorDetail::new(format!(
                 "leaf slot count {leaf_slots} exceeds guarded limit {MAX_LEAF_SLOTS}"
-            )));
+            ))));
         }
         let node_count = leaf_slots
             .checked_mul(2)
             .and_then(|value| value.checked_sub(1))
             .ok_or_else(|| {
-                WgMeshError::LimitExceeded(format!(
+                WgMeshError::LimitExceeded(ErrorDetail::new(format!(
                     "node count for {leaf_slots} leaf slots overflows u32"
-                ))
+                )))
             })?;
         let height = leaf_slots.trailing_zeros();
         let node_bytes = u64::from(node_count)
             .checked_mul(BVH_NODE_BYTES)
             .ok_or_else(|| {
-                WgMeshError::LimitExceeded("node buffer byte size overflows u64".to_owned())
+                WgMeshError::LimitExceeded(ErrorDetail::new(
+                    "node buffer byte size overflows u64".to_owned(),
+                ))
             })?;
         let triangle_bytes = u64::from(face_count)
             .checked_mul(BVH_TRIANGLE_BYTES)
             .ok_or_else(|| {
-                WgMeshError::LimitExceeded("triangle buffer byte size overflows u64".to_owned())
+                WgMeshError::LimitExceeded(ErrorDetail::new(
+                    "triangle buffer byte size overflows u64".to_owned(),
+                ))
             })?;
         Ok(Self {
             face_count,
@@ -263,9 +271,9 @@ impl BvhLayout {
         u64::from(self.face_count)
             .checked_mul(3 * 16)
             .ok_or_else(|| {
-                WgMeshError::LimitExceeded(
+                WgMeshError::LimitExceeded(ErrorDetail::new(
                     "triangle bounds buffer byte size overflows u64".to_owned(),
-                )
+                ))
             })
     }
 }
@@ -338,16 +346,16 @@ impl GpuBvh {
         let vertex_count = data.vertex_count();
         let face_count = data.face_count();
         if vertex_count == 0 || face_count == 0 {
-            return Err(WgMeshError::InvalidInput(format!(
+            return Err(WgMeshError::InvalidInput(ErrorDetail::new(format!(
                 "GpuBvh::build requires a non-empty triangle mesh (vertices {vertex_count}, faces {face_count})"
-            )));
+            ))));
         }
         let needed_positions = u64::from(vertex_count) * 16;
         let needed_faces = u64::from(face_count) * 16;
         if data.positions().size() < needed_positions || data.faces().size() < needed_faces {
-            return Err(WgMeshError::InvalidInput(format!(
+            return Err(WgMeshError::InvalidInput(ErrorDetail::new(format!(
                 "GpuBvh::build input buffers are smaller than {vertex_count} vertices and {face_count} faces"
-            )));
+            ))));
         }
 
         let layout = BvhLayout::new(face_count)?;
@@ -364,7 +372,9 @@ impl GpuBvh {
         let tri_bounds_bytes = layout.tri_bounds_bytes()?;
         validate_storage_buffer_len(tri_bounds_bytes, limits, "bvh triangle bounds")?;
         let partials_bytes = u64::from(aabb_blocks).checked_mul(32).ok_or_else(|| {
-            WgMeshError::LimitExceeded("aabb partial buffer size overflows u64".to_owned())
+            WgMeshError::LimitExceeded(ErrorDetail::new(
+                "aabb partial buffer size overflows u64".to_owned(),
+            ))
         })?;
         validate_storage_buffer_len(partials_bytes, limits, "bvh aabb partials")?;
 
@@ -439,9 +449,9 @@ impl GpuBvh {
             let ordered =
                 aabb[0][0] <= aabb[1][0] && aabb[0][1] <= aabb[1][1] && aabb[0][2] <= aabb[1][2];
             if !finite || !ordered {
-                return Err(WgMeshError::InternalError(format!(
+                return Err(WgMeshError::InternalError(ErrorDetail::new(format!(
                     "AABB reduction produced invalid bounds {aabb:?}"
-                )));
+                ))));
             }
 
             let tri_bounds = temps.acquire(&mut pool, tri_bounds_bytes)?;
@@ -672,18 +682,18 @@ impl GpuBvh {
         let started = Instant::now();
         for (index, point) in points.iter().enumerate() {
             if !point.iter().all(|coordinate| coordinate.is_finite()) {
-                return Err(WgMeshError::InvalidInput(format!(
+                return Err(WgMeshError::InvalidInput(ErrorDetail::new(format!(
                     "query point {index} has a non-finite coordinate"
-                )));
+                ))));
             }
         }
         let backend = self.context.backend();
         let adapter_name = self.context.adapter_info()?.name.clone();
         let count = u32::try_from(points.len()).map_err(|_| {
-            WgMeshError::LimitExceeded(format!(
+            WgMeshError::LimitExceeded(ErrorDetail::new(format!(
                 "query point count {} exceeds u32 limits",
                 points.len()
-            ))
+            )))
         })?;
         if count == 0 {
             let stats = OpStats::new(backend, Some(adapter_name), 0, 0, started.elapsed());
@@ -835,7 +845,10 @@ impl GpuBvh {
         let backend = self.context.backend();
         let adapter_name = self.context.adapter_info()?.name.clone();
         let count = u32::try_from(origins.len()).map_err(|_| {
-            WgMeshError::LimitExceeded(format!("ray count {} exceeds u32 limits", origins.len()))
+            WgMeshError::LimitExceeded(ErrorDetail::new(format!(
+                "ray count {} exceeds u32 limits",
+                origins.len()
+            )))
         })?;
         if count == 0 {
             let stats = OpStats::new(backend, Some(adapter_name), 0, 0, started.elapsed());
@@ -991,18 +1004,18 @@ impl GpuBvh {
         let started = Instant::now();
         for (index, point) in points.iter().enumerate() {
             if !point.iter().all(|coordinate| coordinate.is_finite()) {
-                return Err(WgMeshError::InvalidInput(format!(
+                return Err(WgMeshError::InvalidInput(ErrorDetail::new(format!(
                     "query point {index} has a non-finite coordinate"
-                )));
+                ))));
             }
         }
         let backend = self.context.backend();
         let adapter_name = self.context.adapter_info()?.name.clone();
         let count = u32::try_from(points.len()).map_err(|_| {
-            WgMeshError::LimitExceeded(format!(
+            WgMeshError::LimitExceeded(ErrorDetail::new(format!(
                 "query point count {} exceeds u32 limits",
                 points.len()
-            ))
+            )))
         })?;
         if count == 0 {
             let stats = OpStats::new(backend, Some(adapter_name), 0, 0, started.elapsed());
@@ -1161,26 +1174,26 @@ fn signed_entry_name(mode: SignedDistanceMode) -> &'static str {
 /// abs(direction) <= f32::MAX` on every axis, matching the CPU reference.
 fn validate_ray_inputs(origins: &[[f32; 3]], directions: &[[f32; 3]]) -> Result<()> {
     if origins.len() != directions.len() {
-        return Err(WgMeshError::InvalidInput(
+        return Err(WgMeshError::InvalidInput(ErrorDetail::new(
             "ray origins and directions must have the same length".to_owned(),
-        ));
+        )));
     }
     let max_distance = f64::from(RAY_MAX_DISTANCE);
     for (index, (&origin, &direction)) in origins.iter().zip(directions.iter()).enumerate() {
         if !origin.iter().all(|value| value.is_finite()) {
-            return Err(WgMeshError::InvalidInput(format!(
+            return Err(WgMeshError::InvalidInput(ErrorDetail::new(format!(
                 "ray {index} origin has a non-finite coordinate"
-            )));
+            ))));
         }
         if !direction.iter().all(|value| value.is_finite()) {
-            return Err(WgMeshError::InvalidInput(format!(
+            return Err(WgMeshError::InvalidInput(ErrorDetail::new(format!(
                 "ray {index} direction has a non-finite coordinate"
-            )));
+            ))));
         }
         if direction[0] == 0.0 && direction[1] == 0.0 && direction[2] == 0.0 {
-            return Err(WgMeshError::InvalidInput(format!(
+            return Err(WgMeshError::InvalidInput(ErrorDetail::new(format!(
                 "ray {index} direction must be non-zero"
-            )));
+            ))));
         }
         for axis in 0..3 {
             let origin_abs = f64::from(origin[axis]).abs();
@@ -1190,15 +1203,15 @@ fn validate_ray_inputs(origins: &[[f32; 3]], directions: &[[f32; 3]]) -> Result<
             if origin_abs > MAX_RAY_OUTPUT_BOUND
                 || direction_abs > (MAX_RAY_OUTPUT_BOUND - origin_abs) / max_distance
             {
-                return Err(WgMeshError::InvalidInput(format!(
+                return Err(WgMeshError::InvalidInput(ErrorDetail::new(format!(
                     "ray {index} origin and direction exceed the finite output range"
-                )));
+                ))));
             }
             let miss = origin[axis] + RAY_MAX_DISTANCE * direction[axis];
             if !miss.is_finite() {
-                return Err(WgMeshError::InvalidInput(format!(
+                return Err(WgMeshError::InvalidInput(ErrorDetail::new(format!(
                     "ray {index} origin and direction exceed the finite output range"
-                )));
+                ))));
             }
         }
     }
@@ -1280,20 +1293,16 @@ fn readback_combined(
             });
         device
             .poll(wgpu::PollType::wait_indefinitely())
-            .map_err(|err| WgMeshError::BufferMapFailed(format!("device poll failed: {err}")))?;
+            .map_err(map_poll_error)?;
         match rx.recv_timeout(Duration::from_secs(30)) {
             Ok(Ok(())) => {}
-            Ok(Err(err)) => return Err(WgMeshError::BufferMapFailed(err.to_string())),
-            Err(err) => {
-                return Err(WgMeshError::BufferMapFailed(format!(
-                    "map callback wait failed: {err}"
-                )));
-            }
+            Ok(Err(err)) => return Err(map_buffer_async_error(err)),
+            Err(err) => return Err(map_map_callback_wait_error(err)),
         }
         let view = staging
             .slice(0..total)
             .get_mapped_range()
-            .map_err(|err| WgMeshError::InternalError(format!("mapped range failed: {err}")))?;
+            .map_err(map_map_range_error)?;
         let bytes = view[..total as usize].to_vec();
         drop(view);
         Ok(bytes)

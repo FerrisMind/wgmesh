@@ -11,6 +11,7 @@
 //! `build_geometry` keep their outputs GPU-resident for Tasks 3-5.
 
 use std::sync::OnceLock;
+use wgmesh_core::ErrorDetail;
 
 use bytemuck::{Pod, Zeroable};
 use wgmesh_core::{Geometry, Result, WgMeshError};
@@ -78,10 +79,10 @@ fn zero_f32_buffer(pool: &mut BufferPool) -> Result<wgpu::Buffer> {
 
 fn validate_geometry_mesh(mesh: &super::GpuMeshData) -> Result<()> {
     if mesh.face_count() > 0 && mesh.vertex_count() == 0 {
-        return Err(WgMeshError::InvalidInput(format!(
+        return Err(WgMeshError::InvalidInput(ErrorDetail::new(format!(
             "mesh has {} faces but no vertices",
             mesh.face_count()
-        )));
+        ))));
     }
     Ok(())
 }
@@ -90,9 +91,9 @@ fn validate_dispatch(ctx: &GpuContext, n: u32, what: &str) -> Result<u32> {
     let blocks = blocks_for(n);
     let max = ctx.limits()?.max_compute_workgroups_per_dimension;
     if blocks > max {
-        return Err(WgMeshError::LimitExceeded(format!(
+        return Err(WgMeshError::LimitExceeded(ErrorDetail::new(format!(
             "geometry {what} requires {blocks} workgroups, exceeding max_compute_workgroups_per_dimension {max}"
-        )));
+        ))));
     }
     Ok(blocks)
 }
@@ -171,10 +172,10 @@ fn build_face_geometry_inner(
         .max_buffer_size
         .min(limits.max_storage_buffer_binding_size);
     if u64::from(face_count) * 16 > buffer_limit {
-        return Err(WgMeshError::LimitExceeded(format!(
+        return Err(WgMeshError::LimitExceeded(ErrorDetail::new(format!(
             "geometry face buffers require {} bytes, exceeding device buffer limit {buffer_limit}",
             u64::from(face_count) * 16
-        )));
+        ))));
     }
     let blocks = validate_dispatch(ctx, face_count, "face geometry")?;
     let device = ctx.device()?;
@@ -274,10 +275,10 @@ pub(crate) fn build_vertex_normals(
         .max_buffer_size
         .min(limits.max_storage_buffer_binding_size);
     if u64::from(vertex_count) * 16 > buffer_limit {
-        return Err(WgMeshError::LimitExceeded(format!(
+        return Err(WgMeshError::LimitExceeded(ErrorDetail::new(format!(
             "geometry vertex-normal buffer requires {} bytes, exceeding device buffer limit {buffer_limit}",
             u64::from(vertex_count) * 16
-        )));
+        ))));
     }
     let blocks = validate_dispatch(ctx, vertex_count, "vertex normals")?;
     let device = ctx.device()?;

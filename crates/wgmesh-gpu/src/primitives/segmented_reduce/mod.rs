@@ -6,6 +6,7 @@
 //! rounding — is deterministic across runs.
 
 use bytemuck::{Pod, Zeroable};
+use wgmesh_core::ErrorDetail;
 use wgmesh_core::{Result, WgMeshError};
 
 use super::validate_len;
@@ -39,32 +40,32 @@ struct SegReduceParams {
 /// value other than `values_len`, or if segment or value counts exceed `u32::MAX`.
 pub(crate) fn validate_offsets(offsets: &[u32], values_len: usize) -> Result<(u32, u32)> {
     if offsets.is_empty() {
-        return Err(WgMeshError::InvalidInput(
+        return Err(WgMeshError::InvalidInput(ErrorDetail::new(
             "offsets must contain at least one element".to_owned(),
-        ));
+        )));
     }
     if offsets[0] != 0 {
-        return Err(WgMeshError::InvalidInput(
+        return Err(WgMeshError::InvalidInput(ErrorDetail::new(
             "offsets must start at 0".to_owned(),
-        ));
+        )));
     }
     if offsets.windows(2).any(|pair| pair[1] < pair[0]) {
-        return Err(WgMeshError::InvalidInput(
+        return Err(WgMeshError::InvalidInput(ErrorDetail::new(
             "offsets must be non-decreasing".to_owned(),
-        ));
+        )));
     }
     let last = offsets[offsets.len() - 1];
     if last as usize != values_len {
-        return Err(WgMeshError::InvalidInput(format!(
+        return Err(WgMeshError::InvalidInput(ErrorDetail::new(format!(
             "offsets end at {last} but there are {values_len} values"
-        )));
+        ))));
     }
     let values_len_u32 = validate_len(values_len)?;
     let num_segments = u32::try_from(offsets.len() - 1).map_err(|_| {
-        WgMeshError::InvalidInput(format!(
+        WgMeshError::InvalidInput(ErrorDetail::new(format!(
             "segment count {} exceeds u32::MAX",
             offsets.len() - 1
-        ))
+        )))
     })?;
     Ok((num_segments, values_len_u32))
 }
@@ -119,10 +120,10 @@ fn run<T: Pod>(
     }
     let max = ctx.limits()?.max_compute_workgroups_per_dimension;
     if num_segments > max {
-        return Err(WgMeshError::LimitExceeded(format!(
+        return Err(WgMeshError::LimitExceeded(ErrorDetail::new(format!(
             "segmented reduce requires {num_segments} workgroups, exceeding \
              max_compute_workgroups_per_dimension {max}"
-        )));
+        ))));
     }
     let params = SegReduceParams {
         num_segments,

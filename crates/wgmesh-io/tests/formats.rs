@@ -555,6 +555,46 @@ fn load_errors_include_sanitized_filename_for_range_and_io_errors() {
 }
 
 #[test]
+fn filename_wrapping_preserves_parse_and_named_io_sources() {
+    let (directory, utf8_path) = temp_path("source-context", "bad-utf8.obj");
+    std::fs::write(
+        &utf8_path,
+        [b'v', b' ', b'0', b' ', b'0', b' ', b'0', b'\n', 0xff],
+    )
+    .expect("invalid UTF-8 OBJ writes");
+    let error = load_mesh(&utf8_path).expect_err("invalid UTF-8 OBJ must fail");
+    assert!(matches!(error, WgMeshError::InvalidInput(_)), "{error:?}");
+    let message = error.to_string();
+    assert!(message.contains("bad-utf8.obj"), "{message}");
+    let source = std::error::Error::source(&error).expect("UTF-8 source preserved");
+    assert!(
+        source.downcast_ref::<std::str::Utf8Error>().is_some(),
+        "filename wrapping must keep the UTF-8 error source"
+    );
+
+    let missing = directory.join("missing.obj");
+    let error = load_mesh(&missing).expect_err("missing file must fail");
+    let outer = std::error::Error::source(&error).expect("outer io source");
+    let outer_io = outer
+        .downcast_ref::<std::io::Error>()
+        .expect("outer source is io::Error");
+    assert_eq!(outer_io.kind(), std::io::ErrorKind::NotFound);
+    assert!(outer_io.to_string().contains("missing.obj"), "{outer_io}");
+    let original = outer
+        .source()
+        .expect("original io::Error is preserved below the named wrapper");
+    let original_io = original
+        .downcast_ref::<std::io::Error>()
+        .expect("original source is io::Error");
+    assert_eq!(original_io.kind(), std::io::ErrorKind::NotFound);
+    assert!(
+        !original_io.to_string().contains("missing.obj"),
+        "the original OS error must not be replaced by the named prefix: {original_io}"
+    );
+    std::fs::remove_dir_all(directory).expect("cleanup temp directory");
+}
+
+#[test]
 fn oversized_input_is_rejected_before_allocation_with_filename() {
     let (directory, path) = temp_path("oversized", "huge.obj");
     let file = std::fs::File::create(&path).expect("oversized placeholder creates");

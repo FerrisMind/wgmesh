@@ -1438,8 +1438,7 @@ fn robust_unwrap_extension_remains_reachable_and_valid() {
     for normal in &area_normals {
         assert!(normal.iter().all(|value| value.is_finite()));
     }
-    let welded_normals =
-        welded_vertex_normals(&vertices, &flat_faces).expect("welded normals");
+    let welded_normals = welded_vertex_normals(&vertices, &flat_faces).expect("welded normals");
     assert_eq!(welded_normals.len(), vertices.len());
     for normal in &welded_normals {
         assert!(normal.iter().all(|value| value.is_finite()));

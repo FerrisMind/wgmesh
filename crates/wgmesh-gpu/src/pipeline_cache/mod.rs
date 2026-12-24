@@ -6,6 +6,7 @@
 //! clones that all share the same underlying GPU resource.
 
 use std::collections::hash_map::Entry;
+use wgmesh_core::ErrorDetail;
 
 use rustc_hash::FxHashMap;
 use wgmesh_core::{Result, WgMeshError};
@@ -238,9 +239,9 @@ fn canonical_bindings(bindings: &[BindingSpec]) -> Result<Vec<BindingSpec>> {
         .windows(2)
         .any(|pair| pair[0].binding == pair[1].binding)
     {
-        return Err(WgMeshError::InvalidInput(
+        return Err(WgMeshError::InvalidInput(ErrorDetail::new(
             "duplicate binding index in layout".to_owned(),
-        ));
+        )));
     }
     Ok(sorted)
 }

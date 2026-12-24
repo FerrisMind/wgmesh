@@ -66,6 +66,7 @@
 //! counts before `meshes()`; alternatively vendor xatlas with the guard
 //! applied.
 
+use wgmesh_core::ErrorDetail;
 use wgmesh_core::{ChartOptions, PackOptions, Result, WgMeshError};
 use xatlas_rs_v2::{
     AddMeshError, ChartOptions as XatlasChartOptions, IndexData, MeshData, MeshDecl,
@@ -592,7 +593,7 @@ fn normalize_uv(uv: [f32; 2], atlas_width: u32, atlas_height: u32) -> [f32; 2] {
 }
 
 fn map_add_mesh_error(error: AddMeshError) -> WgMeshError {
-    WgMeshError::XatlasError(match error {
+    WgMeshError::XatlasError(ErrorDetail::new(match error {
         AddMeshError::Error => "xatlas failed to accept the mesh".to_owned(),
         AddMeshError::IndexOutOfRange => {
             "xatlas rejected a face index outside the vertex buffer".to_owned()
@@ -603,15 +604,15 @@ fn map_add_mesh_error(error: AddMeshError) -> WgMeshError {
         AddMeshError::InvalidIndexCount => {
             "xatlas rejected an index count not divisible by 3".to_owned()
         }
-    })
+    }))
 }
 
 fn invalid_input(message: impl Into<String>) -> WgMeshError {
-    WgMeshError::InvalidInput(message.into())
+    WgMeshError::InvalidInput(ErrorDetail::new(message))
 }
 
 fn xatlas_error(message: impl Into<String>) -> WgMeshError {
-    WgMeshError::XatlasError(message.into())
+    WgMeshError::XatlasError(ErrorDetail::new(message))
 }
 
 /// Convert core chart options into every xatlas field, leaving `param_func`

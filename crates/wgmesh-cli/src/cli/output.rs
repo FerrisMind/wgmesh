@@ -1,6 +1,7 @@
 //! Output format validation and failure-safe mesh writing.
 
 use std::path::Path;
+use wgmesh::ErrorDetail;
 
 use wgmesh::io::{MeshFormat, ObjUvs, save_mesh_with_format, save_obj_with_uvs};
 use wgmesh::{MeshData, Result, UvUnwrapResult, WgMeshError};
@@ -18,10 +19,10 @@ use super::report::file_name;
 /// extension is missing or unsupported.
 pub fn validate_output_format(path: &Path) -> Result<MeshFormat> {
     MeshFormat::from_path(path).ok_or_else(|| {
-        WgMeshError::InvalidInput(format!(
+        WgMeshError::InvalidInput(ErrorDetail::new(format!(
             "unsupported or missing mesh file extension for {}",
             file_name(path)
-        ))
+        )))
     })
 }
 
@@ -59,10 +60,10 @@ pub fn validate_unwrap_output_path(path: &Path) -> Result<()> {
         .and_then(|extension| extension.to_str())
         .is_some_and(|extension| extension.eq_ignore_ascii_case("obj"));
     if !is_obj {
-        return Err(WgMeshError::InvalidInput(format!(
+        return Err(WgMeshError::InvalidInput(ErrorDetail::new(format!(
             "unwrap requires an .obj output file; got {}",
             file_name(path)
-        )));
+        ))));
     }
     Ok(())
 }

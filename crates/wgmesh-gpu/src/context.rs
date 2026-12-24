@@ -1,6 +1,7 @@
 //! GPU context: adapter selection, device/queue creation, limits and capabilities.
 
 use std::sync::Arc;
+use wgmesh_core::ErrorDetail;
 
 use tracing::debug;
 use wgmesh_core::{AdapterPreference, Backend, Result, WgMeshError};
@@ -160,7 +161,9 @@ impl GpuContext {
 
     fn gpu_resources(&self) -> Result<&GpuResources> {
         self.inner.gpu.as_ref().ok_or_else(|| {
-            WgMeshError::BackendUnsupported("CPU context has no GPU device".to_owned())
+            WgMeshError::BackendUnsupported(ErrorDetail::new(
+                "CPU context has no GPU device".to_owned(),
+            ))
         })
     }
 
@@ -236,9 +239,9 @@ fn create_gpu_resources(
     let adapter_info = adapter.get_info();
     let downlevel_flags = adapter.get_downlevel_capabilities().flags;
     if !downlevel_flags.contains(wgpu::DownlevelFlags::COMPUTE_SHADERS) {
-        return Err(WgMeshError::BackendUnsupported(
+        return Err(WgMeshError::BackendUnsupported(ErrorDetail::new(
             "adapter does not support compute shaders".to_owned(),
-        ));
+        )));
     }
 
     let required = wgpu::Limits::defaults();
@@ -266,9 +269,9 @@ fn create_gpu_resources(
 
 fn select_power_preference(backend: Backend) -> Result<wgpu::PowerPreference> {
     match backend {
-        Backend::Cpu => Err(WgMeshError::BackendUnsupported(
+        Backend::Cpu => Err(WgMeshError::BackendUnsupported(ErrorDetail::new(
             "CPU backend has no GPU context".to_owned(),
-        )),
+        ))),
         Backend::Auto => Ok(wgpu::PowerPreference::None),
         Backend::Gpu(AdapterPreference::Auto) => Ok(wgpu::PowerPreference::None),
         Backend::Gpu(AdapterPreference::HighPerformance) => {
@@ -291,9 +294,9 @@ fn create_filtered_gpu_resources(backends: wgpu::Backends, filter: &str) -> Resu
     let adapter = &adapters[index];
     let downlevel_flags = adapter.get_downlevel_capabilities().flags;
     if !downlevel_flags.contains(wgpu::DownlevelFlags::COMPUTE_SHADERS) {
-        return Err(WgMeshError::BackendUnsupported(
+        return Err(WgMeshError::BackendUnsupported(ErrorDetail::new(
             "adapter does not support compute shaders".to_owned(),
-        ));
+        )));
     }
 
     let required = wgpu::Limits::defaults();
@@ -339,13 +342,13 @@ fn select_adapter_index<'a>(
         }
     }
     match (matched, selected) {
-        (0, _) => Err(WgMeshError::NoAdapter(format!(
+        (0, _) => Err(WgMeshError::NoAdapter(ErrorDetail::new(format!(
             "no adapter name contains {filter:?}"
-        ))),
+        )))),
         (1, Some(index)) => Ok(index),
-        _ => Err(WgMeshError::NoAdapter(format!(
+        _ => Err(WgMeshError::NoAdapter(ErrorDetail::new(format!(
             "adapter name filter {filter:?} matched {matched} adapters; require exactly one"
-        ))),
+        )))),
     }
 }
 
@@ -365,8 +368,8 @@ pub(crate) fn validate_adapter_limits(
         }
     });
     match missing {
-        Some((name, need, have)) => Err(WgMeshError::BackendUnsupported(format!(
-            "adapter limit {name} is {have}, required {need}"
+        Some((name, need, have)) => Err(WgMeshError::BackendUnsupported(ErrorDetail::new(
+            format!("adapter limit {name} is {have}, required {need}"),
         ))),
         None => Ok(()),
     }

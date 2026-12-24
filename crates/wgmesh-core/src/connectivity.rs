@@ -16,6 +16,7 @@
 //! whose `vert2bound` row does not contain exactly two boundary ordinals.
 //! The reference reads the first two entries without checking the row length.
 
+use crate::error::ErrorDetail;
 use crate::error::{Result, WgMeshError};
 use crate::mesh_data::MeshData;
 
@@ -105,9 +106,9 @@ impl ComponentIds {
     /// `count`.
     pub fn new(count: u32, ids: Vec<u32>) -> Result<Self> {
         if let Some((index, &id)) = ids.iter().enumerate().find(|&(_, &id)| id >= count) {
-            return Err(WgMeshError::InvalidInput(format!(
+            return Err(WgMeshError::InvalidInput(ErrorDetail::new(format!(
                 "component id {id} at index {index} is not less than component count {count}"
-            )));
+            ))));
         }
         Ok(Self { count, ids })
     }
@@ -687,19 +688,22 @@ fn edge_key(a: u32, b: u32) -> u64 {
 }
 
 fn find_edge_id(edge_keys: &[u64], a: u32, b: u32) -> Result<u32> {
-    let index = edge_keys
-        .binary_search(&edge_key(a, b))
-        .map_err(|_| WgMeshError::InternalError(format!("edge ({a}, {b}) was not indexed")))?;
+    let index = edge_keys.binary_search(&edge_key(a, b)).map_err(|_| {
+        WgMeshError::InternalError(ErrorDetail::new(format!("edge ({a}, {b}) was not indexed")))
+    })?;
     to_u32(index, "edge id")
 }
 
 fn to_u32(value: usize, what: &str) -> Result<u32> {
-    u32::try_from(value)
-        .map_err(|_| WgMeshError::LimitExceeded(format!("{what} {value} exceeds u32 limits")))
+    u32::try_from(value).map_err(|_| {
+        WgMeshError::LimitExceeded(ErrorDetail::new(format!(
+            "{what} {value} exceeds u32 limits"
+        )))
+    })
 }
 
 fn limit_error(what: &str) -> WgMeshError {
-    WgMeshError::LimitExceeded(format!("{what} exceeds u32 limits"))
+    WgMeshError::LimitExceeded(ErrorDetail::new(format!("{what} exceeds u32 limits")))
 }
 
 fn check_total(count: usize, multiplier: usize, what: &str) -> Result<()> {
@@ -714,30 +718,30 @@ fn validate_offsets(offsets: &[u32], index_count: usize, what: &str) -> Result<(
         if index_count == 0 {
             return Ok(());
         }
-        return Err(WgMeshError::InvalidInput(format!(
+        return Err(WgMeshError::InvalidInput(ErrorDetail::new(format!(
             "{what} offsets are empty but {index_count} indices are present"
-        )));
+        ))));
     }
     if offsets[0] != 0 {
-        return Err(WgMeshError::InvalidInput(format!(
+        return Err(WgMeshError::InvalidInput(ErrorDetail::new(format!(
             "{what} offsets must start at 0, found {}",
             offsets[0]
-        )));
+        ))));
     }
     for (row, &offset) in offsets.iter().enumerate().skip(1) {
         if offset < offsets[row - 1] {
-            return Err(WgMeshError::InvalidInput(format!(
+            return Err(WgMeshError::InvalidInput(ErrorDetail::new(format!(
                 "{what} offsets decrease at row {row}: {} < {}",
                 offset,
                 offsets[row - 1]
-            )));
+            ))));
         }
     }
     let last = offsets[offsets.len() - 1] as usize;
     if last != index_count {
-        return Err(WgMeshError::InvalidInput(format!(
+        return Err(WgMeshError::InvalidInput(ErrorDetail::new(format!(
             "{what} offsets end at {last}, but {index_count} indices are present"
-        )));
+        ))));
     }
     Ok(())
 }
@@ -748,9 +752,9 @@ fn validate_indices(indices: &[u32], limit: usize, what: &str) -> Result<()> {
         .enumerate()
         .find(|&(_, &index)| index as usize >= limit)
     {
-        return Err(WgMeshError::InvalidInput(format!(
+        return Err(WgMeshError::InvalidInput(ErrorDetail::new(format!(
             "{what} index {index} at position {position} is outside {limit} entries"
-        )));
+        ))));
     }
     Ok(())
 }
@@ -758,14 +762,14 @@ fn validate_indices(indices: &[u32], limit: usize, what: &str) -> Result<()> {
 fn validate_pairs(pairs: &[[u32; 2]], limit: usize, what: &str) -> Result<()> {
     for (position, &[first, second]) in pairs.iter().enumerate() {
         if first > second {
-            return Err(WgMeshError::InvalidInput(format!(
+            return Err(WgMeshError::InvalidInput(ErrorDetail::new(format!(
                 "{what} pair {position} is not ordered: [{first}, {second}]"
-            )));
+            ))));
         }
         if second as usize >= limit {
-            return Err(WgMeshError::InvalidInput(format!(
+            return Err(WgMeshError::InvalidInput(ErrorDetail::new(format!(
                 "{what} pair {position} references {second}, outside {limit} entries"
-            )));
+            ))));
         }
     }
     Ok(())
@@ -794,83 +798,83 @@ fn validate_connectivity_parts(
     let boundary_count = boundaries.len();
 
     if vert_is_manifold.len() != vertex_count {
-        return Err(WgMeshError::InvalidInput(format!(
+        return Err(WgMeshError::InvalidInput(ErrorDetail::new(format!(
             "vert_is_manifold length {} does not match vertex count {vertex_count}",
             vert_is_manifold.len()
-        )));
+        ))));
     }
     if vert2face.len() != vertex_count {
-        return Err(WgMeshError::InvalidInput(format!(
+        return Err(WgMeshError::InvalidInput(ErrorDetail::new(format!(
             "vert2face rows {} do not match vertex count {vertex_count}",
             vert2face.len()
-        )));
+        ))));
     }
     if vert2edge.len() != vertex_count {
-        return Err(WgMeshError::InvalidInput(format!(
+        return Err(WgMeshError::InvalidInput(ErrorDetail::new(format!(
             "vert2edge rows {} do not match vertex count {vertex_count}",
             vert2edge.len()
-        )));
+        ))));
     }
     if vert2bound.len() != vertex_count {
-        return Err(WgMeshError::InvalidInput(format!(
+        return Err(WgMeshError::InvalidInput(ErrorDetail::new(format!(
             "vert2bound rows {} do not match vertex count {vertex_count}",
             vert2bound.len()
-        )));
+        ))));
     }
     if edge2face.len() != edge_count {
-        return Err(WgMeshError::InvalidInput(format!(
+        return Err(WgMeshError::InvalidInput(ErrorDetail::new(format!(
             "edge2face rows {} do not match edge count {edge_count}",
             edge2face.len()
-        )));
+        ))));
     }
     if face_components.ids().len() != face_count {
-        return Err(WgMeshError::InvalidInput(format!(
+        return Err(WgMeshError::InvalidInput(ErrorDetail::new(format!(
             "face component ids {} do not match face count {face_count}",
             face_components.ids().len()
-        )));
+        ))));
     }
     if face_components.count() > face_count {
-        return Err(WgMeshError::InvalidInput(format!(
+        return Err(WgMeshError::InvalidInput(ErrorDetail::new(format!(
             "face component count {} exceeds face count {face_count}",
             face_components.count()
-        )));
+        ))));
     }
     if boundary_components.ids().len() != boundary_count {
-        return Err(WgMeshError::InvalidInput(format!(
+        return Err(WgMeshError::InvalidInput(ErrorDetail::new(format!(
             "boundary component ids {} do not match boundary count {boundary_count}",
             boundary_components.ids().len()
-        )));
+        ))));
     }
     if boundary_components.count() > boundary_count {
-        return Err(WgMeshError::InvalidInput(format!(
+        return Err(WgMeshError::InvalidInput(ErrorDetail::new(format!(
             "boundary component count {} exceeds boundary count {boundary_count}",
             boundary_components.count()
-        )));
+        ))));
     }
 
     for (index, &[start, end]) in edges.iter().enumerate() {
         if start > end {
-            return Err(WgMeshError::InvalidInput(format!(
+            return Err(WgMeshError::InvalidInput(ErrorDetail::new(format!(
                 "edge {index} is not canonical: [{start}, {end}]"
-            )));
+            ))));
         }
         if start as usize >= vertex_count || end as usize >= vertex_count {
-            return Err(WgMeshError::InvalidInput(format!(
+            return Err(WgMeshError::InvalidInput(ErrorDetail::new(format!(
                 "edge {index} references a vertex outside {vertex_count} vertices"
-            )));
+            ))));
         }
         if index > 0 && edges[index - 1] >= [start, end] {
-            return Err(WgMeshError::InvalidInput(format!(
+            return Err(WgMeshError::InvalidInput(ErrorDetail::new(format!(
                 "edge {index} is not strictly after edge {}",
                 index - 1
-            )));
+            ))));
         }
     }
     validate_indices(boundaries, edge_count, "boundary")?;
     if boundaries.windows(2).any(|pair| pair[0] >= pair[1]) {
-        return Err(WgMeshError::InvalidInput(
+        return Err(WgMeshError::InvalidInput(ErrorDetail::new(
             "boundaries are not strictly ascending".to_owned(),
-        ));
+        )));
     }
     let mut expected_boundary = vec![false; vertex_count];
     for &edge_id in boundaries {
@@ -879,9 +883,9 @@ fn validate_connectivity_parts(
         expected_boundary[end as usize] = true;
     }
     if expected_boundary.as_slice() != vert_is_boundary {
-        return Err(WgMeshError::InvalidInput(
+        return Err(WgMeshError::InvalidInput(ErrorDetail::new(
             "vert_is_boundary does not match boundary edge endpoints".to_owned(),
-        ));
+        )));
     }
 
     validate_csr_ascending(vert2face, face_count, "vert2face")?;
@@ -898,9 +902,9 @@ fn validate_connectivity_parts(
     validate_indices(boundary_loops.edge_ids(), edge_count, "boundary loop")?;
     for (index, edge_ids) in boundary_loops.iter().enumerate() {
         if edge_ids.windows(2).any(|pair| pair[0] >= pair[1]) {
-            return Err(WgMeshError::InvalidInput(format!(
+            return Err(WgMeshError::InvalidInput(ErrorDetail::new(format!(
                 "boundary loop {index} edge ids are not strictly ascending"
-            )));
+            ))));
         }
     }
     Ok(())
@@ -910,9 +914,9 @@ fn validate_csr_ascending(csr: &Csr, limit: usize, what: &str) -> Result<()> {
     validate_indices(csr.indices(), limit, what)?;
     for (row, values) in csr.rows().enumerate() {
         if values.windows(2).any(|pair| pair[0] > pair[1]) {
-            return Err(WgMeshError::InvalidInput(format!(
+            return Err(WgMeshError::InvalidInput(ErrorDetail::new(format!(
                 "{what} row {row} is not in ascending order"
-            )));
+            ))));
         }
     }
     Ok(())

@@ -11,6 +11,62 @@ fn is_input_error(error: &WgMeshError) -> bool {
     matches!(error, WgMeshError::InvalidInput(_))
 }
 
+fn source_downcasts_to<'a, T: std::error::Error + 'static>(
+    error: &'a WgMeshError,
+    what: &str,
+) -> &'a T {
+    let source = std::error::Error::source(error)
+        .unwrap_or_else(|| panic!("{what} source must be preserved"));
+    source.downcast_ref::<T>().unwrap_or_else(|| {
+        panic!(
+            "{what} source must downcast to {}",
+            std::any::type_name::<T>()
+        )
+    })
+}
+
+#[test]
+fn external_parse_error_sources_are_preserved() {
+    let obj_utf8 = [b'v', b' ', b'0', b' ', b'0', b' ', b'0', b'\n', 0xff];
+    let error = parse_mesh(&obj_utf8, MeshFormat::Obj).expect_err("invalid OBJ UTF-8 fails");
+    source_downcasts_to::<std::str::Utf8Error>(&error, "OBJ UTF-8");
+
+    let error = parse_mesh(b"v 0 zero 0\n", MeshFormat::Obj).expect_err("bad OBJ float fails");
+    source_downcasts_to::<std::num::ParseFloatError>(&error, "OBJ float");
+
+    let error = parse_mesh(b"v 0 0 0\nv 1 0 0\nv 0 1 0\nf x 2 3\n", MeshFormat::Obj)
+        .expect_err("bad OBJ index fails");
+    source_downcasts_to::<std::num::ParseIntError>(&error, "OBJ index");
+
+    let stl = b"solid s\nfacet normal 0 0 0\nouter loop\nvertex 0 0 x\n";
+    let error = parse_mesh(stl, MeshFormat::Stl).expect_err("bad STL float fails");
+    source_downcasts_to::<std::num::ParseFloatError>(&error, "STL float");
+
+    let mut ply_header_utf8 = b"ply\nformat ascii 1.0\ncomment ".to_vec();
+    ply_header_utf8.push(0xff);
+    let error = parse_mesh(&ply_header_utf8, MeshFormat::Ply).expect_err("bad PLY header UTF-8");
+    source_downcasts_to::<std::str::Utf8Error>(&error, "PLY header UTF-8");
+
+    let error = parse_mesh(
+        b"ply\nformat ascii 1.0\nelement vertex nope\nend_header\n",
+        MeshFormat::Ply,
+    )
+    .expect_err("bad PLY element count fails");
+    source_downcasts_to::<std::num::ParseIntError>(&error, "PLY element count");
+
+    let mut ply_body_utf8 = b"ply\nformat ascii 1.0\nelement vertex 1\nproperty float x\nproperty float y\nproperty float z\nend_header\n".to_vec();
+    ply_body_utf8.push(0xff);
+    let error = parse_mesh(&ply_body_utf8, MeshFormat::Ply).expect_err("bad PLY body UTF-8");
+    source_downcasts_to::<std::str::Utf8Error>(&error, "PLY body UTF-8");
+
+    let error = parse_mesh(
+        b"ply\nformat ascii 1.0\nelement vertex 1\nproperty float x\nproperty float y\nproperty float z\nend_header\n0 zero 0\n",
+        MeshFormat::Ply,
+    )
+    .expect_err("bad PLY float fails");
+    source_downcasts_to::<std::num::ParseFloatError>(&error, "PLY float");
+}
+
 #[test]
 fn obj_malformed_inputs_return_errors() {
     let cases = [

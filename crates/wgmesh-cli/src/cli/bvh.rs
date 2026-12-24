@@ -15,6 +15,7 @@
 use std::fs::File;
 use std::io::Read;
 use std::path::Path;
+use wgmesh::ErrorDetail;
 
 use clap::{Args, ValueEnum};
 use serde::Serialize;
@@ -221,10 +222,10 @@ fn read_query_file(path: &Path, name: &str) -> Result<Vec<u8>> {
     let file = File::open(path).map_err(|error| io_error(name, error))?;
     let metadata = file.metadata().map_err(|error| io_error(name, error))?;
     if metadata.is_file() && metadata.len() > MAX_INPUT_BYTES {
-        return Err(WgMeshError::LimitExceeded(format!(
+        return Err(WgMeshError::LimitExceeded(ErrorDetail::new(format!(
             "query file {name}: size {} bytes exceeds maximum supported input size {MAX_INPUT_BYTES} bytes",
             metadata.len()
-        )));
+        ))));
     }
     let capacity = usize::try_from(metadata.len().min(16 * 1024 * 1024)).unwrap_or(0);
     let mut bytes = Vec::with_capacity(capacity);
@@ -232,9 +233,9 @@ fn read_query_file(path: &Path, name: &str) -> Result<Vec<u8>> {
         .read_to_end(&mut bytes)
         .map_err(|error| io_error(name, error))?;
     if bytes.len() as u64 > MAX_INPUT_BYTES {
-        return Err(WgMeshError::LimitExceeded(format!(
+        return Err(WgMeshError::LimitExceeded(ErrorDetail::new(format!(
             "query file {name}: content exceeds maximum supported input size {MAX_INPUT_BYTES} bytes"
-        )));
+        ))));
     }
     Ok(bytes)
 }
@@ -248,7 +249,7 @@ fn parse_query_file(path: &Path, name: &str, mode: BvhModeArg) -> Result<QuerySe
             .iter()
             .filter(|&&byte| byte == b'\n')
             .count();
-        line_error(name, line, "invalid UTF-8")
+        line_error_with_source(name, line, "invalid UTF-8", error)
     })?;
 
     let mut set = QuerySet {
@@ -299,9 +300,22 @@ fn parse_query_file(path: &Path, name: &str, mode: BvhModeArg) -> Result<QuerySe
 
 /// Builds a query-file error naming only the sanitized file name and line.
 fn line_error(name: &str, line: usize, message: impl AsRef<str>) -> WgMeshError {
-    WgMeshError::InvalidInput(format!(
+    WgMeshError::InvalidInput(ErrorDetail::new(format!(
         "query file {name} line {line}: {}",
         message.as_ref()
+    )))
+}
+
+/// Builds a query-file error while preserving the external error as its source.
+fn line_error_with_source(
+    name: &str,
+    line: usize,
+    message: impl AsRef<str>,
+    source: impl std::error::Error + Send + Sync + 'static,
+) -> WgMeshError {
+    WgMeshError::InvalidInput(ErrorDetail::with_source(
+        format!("query file {name} line {line}: {}", message.as_ref()),
+        source,
     ))
 }
 
@@ -309,8 +323,13 @@ fn line_error(name: &str, line: usize, message: impl AsRef<str>) -> WgMeshError 
 fn parse_triple(tokens: &[&str], name: &str, line: usize, label: &str) -> Result<[f32; 3]> {
     let mut values = [0.0_f32; 3];
     for (axis, token) in tokens.iter().enumerate() {
-        let value = token.parse::<f32>().map_err(|_| {
-            line_error(name, line, format!("invalid number for {label}: {token:?}"))
+        let value = token.parse::<f32>().map_err(|error| {
+            line_error_with_source(
+                name,
+                line,
+                format!("invalid number for {label}: {token:?}"),
+                error,
+            )
         })?;
         if !value.is_finite() {
             return Err(line_error(name, line, format!("{label} must be finite")));
@@ -356,9 +375,9 @@ fn distance_reports(result: &DistanceResult, return_uvw: bool) -> Result<Vec<Que
             .uvw()
             .is_none_or(|values| values.len() != result.len())
     {
-        return Err(WgMeshError::InternalError(
-            "distance result is missing requested UVW output".into(),
-        ));
+        return Err(WgMeshError::InternalError(ErrorDetail::new(
+            "distance result is missing requested UVW output",
+        )));
     }
     let uvw = result.uvw();
     let reports = result
@@ -445,3 +464,6 @@ fn print_text(report: &BvhReport) -> Result<()> {
     print_line(&format!("dispatches: {}", report.stats.dispatches))?;
     print_line(&format!("elapsed_ms: {:.3}", report.stats.elapsed_ms))
 }
+
+#[cfg(test)]
+mod tests;

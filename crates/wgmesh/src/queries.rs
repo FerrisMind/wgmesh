@@ -7,6 +7,7 @@
 //! CPU and GPU BVH layers exactly.
 
 use std::time::Instant;
+use wgmesh_core::ErrorDetail;
 
 use wgmesh_bvh::{DistanceHit, MeshBvh, RayHit};
 use wgmesh_core::{
@@ -149,9 +150,9 @@ fn validate_distance_output(
     label: &str,
 ) -> Result<()> {
     if let Some((index, _)) = distances.iter().enumerate().find(|(_, d)| !d.is_finite()) {
-        return Err(WgMeshError::InternalError(format!(
+        return Err(WgMeshError::InternalError(ErrorDetail::new(format!(
             "{label}: distance result {index} is not finite"
-        )));
+        ))));
     }
     if let Some(uvw) = uvw
         && let Some((index, _)) = uvw
@@ -159,9 +160,9 @@ fn validate_distance_output(
             .enumerate()
             .find(|(_, value)| !value.iter().all(|component| component.is_finite()))
     {
-        return Err(WgMeshError::InternalError(format!(
+        return Err(WgMeshError::InternalError(ErrorDetail::new(format!(
             "{label}: distance result {index} has a non-finite UVW coordinate"
-        )));
+        ))));
     }
     Ok(())
 }
@@ -353,9 +354,9 @@ pub(crate) fn gpu_ray_trace(
     };
     let bvh = match cached.as_mut() {
         Some(existing) => existing,
-        None => built
-            .as_mut()
-            .ok_or_else(|| WgMeshError::InternalError("GPU BVH missing after lazy build".into()))?,
+        None => built.as_mut().ok_or_else(|| {
+            WgMeshError::InternalError(ErrorDetail::new("GPU BVH missing after lazy build"))
+        })?,
     };
     let query_result = bvh.ray_trace(origins, directions)?;
     let build_stats = built
@@ -393,9 +394,9 @@ pub(crate) fn gpu_unsigned_distance(
     };
     let bvh = match cached.as_mut() {
         Some(existing) => existing,
-        None => built
-            .as_mut()
-            .ok_or_else(|| WgMeshError::InternalError("GPU BVH missing after lazy build".into()))?,
+        None => built.as_mut().ok_or_else(|| {
+            WgMeshError::InternalError(ErrorDetail::new("GPU BVH missing after lazy build"))
+        })?,
     };
     let query_result = bvh.unsigned_distance(points, options)?;
     let build_stats = built
@@ -433,9 +434,9 @@ pub(crate) fn gpu_signed_distance(
     };
     let bvh = match cached.as_mut() {
         Some(existing) => existing,
-        None => built
-            .as_mut()
-            .ok_or_else(|| WgMeshError::InternalError("GPU BVH missing after lazy build".into()))?,
+        None => built.as_mut().ok_or_else(|| {
+            WgMeshError::InternalError(ErrorDetail::new("GPU BVH missing after lazy build"))
+        })?,
     };
     let query_result = bvh.signed_distance(points, options)?;
     let build_stats = built

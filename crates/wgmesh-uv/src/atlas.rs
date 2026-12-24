@@ -118,6 +118,7 @@
 //! printed. The bake and GLB stages work on the merged frame unchanged.
 
 use rustc_hash::FxHashMap;
+use wgmesh_core::ErrorDetail;
 
 use wgmesh_core::Result;
 use wgmesh_core::WgMeshError;
@@ -694,25 +695,7 @@ pub fn uv_unwrap_robust(
         //
         atlas
             .add_mesh_with_mesh_count_hint(decl, mesh_count_hint)
-            .map_err(|error| {
-                // xatlas failures are backend errors, not caller validation:
-                // preserve them as `XatlasError` (spec 4.4).
-                WgMeshError::XatlasError(match error {
-                    xatlas_rs_v2::AddMeshError::IndexOutOfRange => {
-                        "UV unwrap rejected a face index outside the vertex buffer (xatlas)"
-                            .to_owned()
-                    }
-                    xatlas_rs_v2::AddMeshError::InvalidIndexCount => {
-                        "UV unwrap needs a triangle index count divisible by 3 (xatlas)".to_owned()
-                    }
-                    xatlas_rs_v2::AddMeshError::InvalidFaceVertexCount => {
-                        "UV unwrap rejected an invalid face vertex count (xatlas)".to_owned()
-                    }
-                    xatlas_rs_v2::AddMeshError::Error => {
-                        "xatlas failed to accept the mesh".to_owned()
-                    }
-                })
-            })?;
+            .map_err(map_add_mesh_error)?;
     }
     atlas.add_mesh_join();
     let t_charts = std::time::Instant::now();
@@ -1065,6 +1048,28 @@ pub fn uv_unwrap_robust(
         );
     }
     Ok(out)
+}
+
+/// Maps an xatlas `AddMeshError` to an explicit `XatlasError` diagnostic.
+///
+/// `AddMeshError` does not implement `std::error::Error`, so the dependency
+/// variant is translated into a stable backend message instead of inventing a
+/// source chain; the returned error has no `source()`.
+fn map_add_mesh_error(error: xatlas_rs_v2::AddMeshError) -> WgMeshError {
+    // xatlas failures are backend errors, not caller validation:
+    // preserve them as `XatlasError` (spec 4.4).
+    WgMeshError::XatlasError(ErrorDetail::new(match error {
+        xatlas_rs_v2::AddMeshError::IndexOutOfRange => {
+            "UV unwrap rejected a face index outside the vertex buffer (xatlas)".to_owned()
+        }
+        xatlas_rs_v2::AddMeshError::InvalidIndexCount => {
+            "UV unwrap needs a triangle index count divisible by 3 (xatlas)".to_owned()
+        }
+        xatlas_rs_v2::AddMeshError::InvalidFaceVertexCount => {
+            "UV unwrap rejected an invalid face vertex count (xatlas)".to_owned()
+        }
+        xatlas_rs_v2::AddMeshError::Error => "xatlas failed to accept the mesh".to_owned(),
+    }))
 }
 
 /// Normalize a robust-extension texel UV into the `[0, 1]^2` frame.

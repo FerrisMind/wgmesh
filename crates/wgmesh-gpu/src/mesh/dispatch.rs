@@ -5,6 +5,7 @@
 //! before allocating or submitting so workgroup-limit failures surface as
 //! [`WgMeshError::LimitExceeded`] rather than wgpu validation errors.
 
+use wgmesh_core::ErrorDetail;
 use wgmesh_core::{Result, WgMeshError};
 
 use super::wgsl::MESH_WORKGROUP_SIZE;
@@ -23,11 +24,11 @@ use super::wgsl::MESH_WORKGROUP_SIZE;
 pub(crate) fn checked_blocks(count: u32, limits: &wgpu::Limits) -> Result<u32> {
     let blocks = count.div_ceil(MESH_WORKGROUP_SIZE);
     if blocks > limits.max_compute_workgroups_per_dimension {
-        return Err(WgMeshError::LimitExceeded(format!(
+        return Err(WgMeshError::LimitExceeded(ErrorDetail::new(format!(
             "dispatch for {count} items requires {blocks} workgroups, exceeding \
              max_compute_workgroups_per_dimension {}",
             limits.max_compute_workgroups_per_dimension
-        )));
+        ))));
     }
     Ok(blocks)
 }

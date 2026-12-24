@@ -5,6 +5,7 @@
 //! indices by row, and a gather pass that reorders values through the sorted indices.
 
 use bytemuck::{Pod, Zeroable};
+use wgmesh_core::ErrorDetail;
 use wgmesh_core::{Result, WgMeshError};
 
 use super::radix_sort_pairs::{RadixScratch, encode_radix_sort_pairs};
@@ -63,30 +64,30 @@ impl CsrResult {
 /// Validate host-side CSR inputs and return the number of elements as `u32`.
 fn validate_inputs(n_rows: u32, rows: &[u32], values: &[u32]) -> Result<u32> {
     if rows.len() != values.len() {
-        return Err(WgMeshError::InvalidInput(format!(
+        return Err(WgMeshError::InvalidInput(ErrorDetail::new(format!(
             "rows length {} does not match values length {}",
             rows.len(),
             values.len()
-        )));
+        ))));
     }
     let m = validate_len(rows.len())?;
     if n_rows == 0 {
         if m == 0 {
             return Ok(0);
         }
-        return Err(WgMeshError::InvalidInput(format!(
+        return Err(WgMeshError::InvalidInput(ErrorDetail::new(format!(
             "n_rows is 0 but rows has {m} entries"
-        )));
+        ))));
     }
     if n_rows == u32::MAX {
-        return Err(WgMeshError::InvalidInput(
+        return Err(WgMeshError::InvalidInput(ErrorDetail::new(
             "n_rows == u32::MAX does not fit offsets length n_rows + 1 in u32".to_owned(),
-        ));
+        )));
     }
     if let Some(&row) = rows.iter().find(|&&row| row >= n_rows) {
-        return Err(WgMeshError::InvalidInput(format!(
+        return Err(WgMeshError::InvalidInput(ErrorDetail::new(format!(
             "row {row} is out of range for n_rows {n_rows}"
-        )));
+        ))));
     }
     Ok(m)
 }
@@ -95,9 +96,9 @@ fn validate_blocks(ctx: &GpuContext, n: u32, what: &str) -> Result<()> {
     let blocks = workgroup_count(n);
     let max = ctx.limits()?.max_compute_workgroups_per_dimension;
     if blocks > max {
-        return Err(WgMeshError::LimitExceeded(format!(
+        return Err(WgMeshError::LimitExceeded(ErrorDetail::new(format!(
             "csr build {what} requires {blocks} workgroups, exceeding max_compute_workgroups_per_dimension {max}"
-        )));
+        ))));
     }
     Ok(())
 }
@@ -106,16 +107,16 @@ fn validate_offsets_size(ctx: &GpuContext, n_rows: u32) -> Result<()> {
     let bytes = u64::from(n_rows).saturating_add(1) * 4;
     let limits = ctx.limits()?;
     if bytes > limits.max_buffer_size {
-        return Err(WgMeshError::LimitExceeded(format!(
+        return Err(WgMeshError::LimitExceeded(ErrorDetail::new(format!(
             "csr offsets buffer size {bytes} exceeds max_buffer_size {}",
             limits.max_buffer_size
-        )));
+        ))));
     }
     if bytes > limits.max_storage_buffer_binding_size {
-        return Err(WgMeshError::LimitExceeded(format!(
+        return Err(WgMeshError::LimitExceeded(ErrorDetail::new(format!(
             "csr offsets buffer size {bytes} exceeds max_storage_buffer_binding_size {}",
             limits.max_storage_buffer_binding_size
-        )));
+        ))));
     }
     Ok(())
 }

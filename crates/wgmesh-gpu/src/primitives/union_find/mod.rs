@@ -5,6 +5,7 @@
 //! The root of a component is its minimum vertex id, independent of scheduling order.
 
 use bytemuck::{Pod, Zeroable};
+use wgmesh_core::ErrorDetail;
 use wgmesh_core::{Result, WgMeshError};
 
 use super::{validate_len, workgroup_count};
@@ -78,16 +79,16 @@ pub fn union_find_u32(
 fn validate_edges(n_vertices: u32, edges: &[[u32; 2]]) -> Result<u32> {
     let num_edges = validate_len(edges.len())?;
     if edges.len() > (u32::MAX / 2) as usize {
-        return Err(WgMeshError::InvalidInput(format!(
+        return Err(WgMeshError::InvalidInput(ErrorDetail::new(format!(
             "edge count {} exceeds u32 index range for flattened endpoints",
             edges.len()
-        )));
+        ))));
     }
     for (index, &[u, v]) in edges.iter().enumerate() {
         if u >= n_vertices || v >= n_vertices {
-            return Err(WgMeshError::InvalidInput(format!(
+            return Err(WgMeshError::InvalidInput(ErrorDetail::new(format!(
                 "edge {index} ({u}, {v}) references a vertex >= n_vertices {n_vertices}"
-            )));
+            ))));
         }
     }
     Ok(num_edges)
@@ -98,10 +99,10 @@ fn validate_dispatch(ctx: &GpuContext, n_vertices: u32, num_edges: u32) -> Resul
     for (label, items) in [("vertices", n_vertices), ("edges", num_edges)] {
         let blocks = workgroup_count(items);
         if blocks > max {
-            return Err(WgMeshError::LimitExceeded(format!(
+            return Err(WgMeshError::LimitExceeded(ErrorDetail::new(format!(
                 "union-find {label} require {blocks} workgroups, exceeding \
                  max_compute_workgroups_per_dimension {max}"
-            )));
+            ))));
         }
     }
     Ok(())
@@ -215,9 +216,9 @@ fn run_union_find(
         }
     }
     if !converged {
-        return Err(WgMeshError::InternalError(
+        return Err(WgMeshError::InternalError(ErrorDetail::new(
             "union-find hook did not converge".to_owned(),
-        ));
+        )));
     }
 
     let vertex_blocks = workgroup_count(params.num_vertices);

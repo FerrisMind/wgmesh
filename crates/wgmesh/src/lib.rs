@@ -42,9 +42,9 @@ mod queries;
 pub use mesh::Mesh;
 pub use wgmesh_core::{
     AdapterPreference, Backend, BoundaryLoops, ChartData, ChartOptions, ComponentIds,
-    ComputeChartsOptions, Connectivity, Csr, DistanceOptions, DistanceResult, FillHolesOptions,
-    Geometry, GpuFace, GpuVertex, MeshData, OpStats, PackOptions, RayTraceResult, RemeshGrid,
-    RemeshOptions, RemoveDegenerateOptions, RemoveSmallComponentsOptions, Result,
+    ComputeChartsOptions, Connectivity, Csr, DistanceOptions, DistanceResult, ErrorDetail,
+    FillHolesOptions, Geometry, GpuFace, GpuVertex, MeshData, OpStats, PackOptions, RayTraceResult,
+    RemeshGrid, RemeshOptions, RemoveDegenerateOptions, RemoveSmallComponentsOptions, Result,
     SignedDistanceMode, SignedDistanceOptions, SimplifyOptions, UvUnwrapData, UvUnwrapOptions,
     UvUnwrapResult, WgMeshError,
 };

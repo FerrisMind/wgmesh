@@ -17,6 +17,7 @@
 
 use std::sync::{OnceLock, mpsc};
 use std::time::Duration;
+use wgmesh_core::ErrorDetail;
 
 use bytemuck::{Pod, Zeroable};
 use wgmesh_core::{ChartData, ComputeChartsOptions, Result, WgMeshError};
@@ -26,7 +27,10 @@ use super::dispatch::checked_blocks;
 use super::geometry::build_face_geometry;
 use super::sort::{stable_sort_pairs_lex_u32_gpu, stable_sort_pairs_u32_gpu};
 use super::storage::{GpuMeshData, PassStats, validate_staging_buffer_len};
-use crate::error::capture_gpu_errors;
+use crate::error::{
+    capture_gpu_errors, map_buffer_async_error, map_map_callback_wait_error, map_map_range_error,
+    map_poll_error,
+};
 use crate::primitives::scan::{ScanParams, ScanScratch, encode_scan};
 use crate::{BindingSpec, BufferKind, BufferPool, GpuContext, PipelineCache};
 
@@ -168,32 +172,32 @@ fn vec4_bytes(len: u32) -> u64 {
 /// Pure preflight helper for chart mesh shape and dispatch/buffer limits.
 fn preflight_chart_shape(face_count: u32, vertex_count: u32, limits: &wgpu::Limits) -> Result<u32> {
     if face_count > 0 && vertex_count == 0 {
-        return Err(WgMeshError::InvalidInput(format!(
+        return Err(WgMeshError::InvalidInput(ErrorDetail::new(format!(
             "mesh has {face_count} faces but no vertices"
-        )));
+        ))));
     }
     if face_count > u32::MAX / 3 {
-        return Err(WgMeshError::LimitExceeded(format!(
+        return Err(WgMeshError::LimitExceeded(ErrorDetail::new(format!(
             "face count {face_count} exceeds u32 edge-slot limits"
-        )));
+        ))));
     }
     if vertex_count > i32::MAX as u32 {
-        return Err(WgMeshError::LimitExceeded(format!(
+        return Err(WgMeshError::LimitExceeded(ErrorDetail::new(format!(
             "vertex count {vertex_count} exceeds signed index limits"
-        )));
+        ))));
     }
-    let max_slots = face_count
-        .checked_mul(3)
-        .ok_or_else(|| WgMeshError::LimitExceeded("chart slot count overflow".to_owned()))?;
+    let max_slots = face_count.checked_mul(3).ok_or_else(|| {
+        WgMeshError::LimitExceeded(ErrorDetail::new("chart slot count overflow".to_owned()))
+    })?;
     let _ = checked_blocks(max_slots, limits)?;
     let buffer_limit = limits
         .max_buffer_size
         .min(limits.max_storage_buffer_binding_size);
     let required = u64::from(max_slots.max(1)) * 4;
     if required > buffer_limit {
-        return Err(WgMeshError::LimitExceeded(format!(
+        return Err(WgMeshError::LimitExceeded(ErrorDetail::new(format!(
             "chart key buffers require up to {required} bytes, exceeding device buffer limit {buffer_limit}"
-        )));
+        ))));
     }
     Ok(max_slots)
 }
@@ -376,9 +380,9 @@ fn copy_scalar_to_control(
 fn read_control(pool: &mut BufferPool, control: &wgpu::Buffer) -> Result<[u32; CONTROL_SLOTS]> {
     let raw = pool.readback::<u32>(control, CONTROL_SLOTS)?;
     if raw.len() != CONTROL_SLOTS {
-        return Err(WgMeshError::InternalError(
+        return Err(WgMeshError::InternalError(ErrorDetail::new(
             "chart control buffer readback is truncated".to_owned(),
-        ));
+        )));
     }
     Ok([raw[0], raw[1], raw[2], raw[3]])
 }
@@ -394,17 +398,21 @@ fn read_bulk_u32(
         let bytes = u64::try_from(len)
             .ok()
             .and_then(|value| value.checked_mul(4))
-            .ok_or_else(|| WgMeshError::LimitExceeded("chart readback size overflow".to_owned()))?;
+            .ok_or_else(|| {
+                WgMeshError::LimitExceeded(ErrorDetail::new(
+                    "chart readback size overflow".to_owned(),
+                ))
+            })?;
         if bytes > buffer.size() {
-            return Err(WgMeshError::InvalidInput(format!(
+            return Err(WgMeshError::InvalidInput(ErrorDetail::new(format!(
                 "chart readback of {bytes} bytes exceeds buffer size {}",
                 buffer.size()
-            )));
+            ))));
         }
         offsets.push((total_bytes, len, bytes));
-        total_bytes = total_bytes
-            .checked_add(bytes)
-            .ok_or_else(|| WgMeshError::LimitExceeded("chart readback size overflow".to_owned()))?;
+        total_bytes = total_bytes.checked_add(bytes).ok_or_else(|| {
+            WgMeshError::LimitExceeded(ErrorDetail::new("chart readback size overflow".to_owned()))
+        })?;
     }
     if total_bytes == 0 {
         return Ok(parts.iter().map(|_| Vec::new()).collect());
@@ -433,27 +441,25 @@ fn read_bulk_u32(
             });
         device
             .poll(wgpu::PollType::wait_indefinitely())
-            .map_err(|err| WgMeshError::BufferMapFailed(format!("device poll failed: {err}")))?;
+            .map_err(map_poll_error)?;
         match rx.recv_timeout(Duration::from_secs(30)) {
             Ok(Ok(())) => {}
-            Ok(Err(err)) => return Err(WgMeshError::BufferMapFailed(err.to_string())),
-            Err(err) => {
-                return Err(WgMeshError::BufferMapFailed(format!(
-                    "map callback wait failed: {err}"
-                )));
-            }
+            Ok(Err(err)) => return Err(map_buffer_async_error(err)),
+            Err(err) => return Err(map_map_callback_wait_error(err)),
         }
         let view = staging
             .slice(0..total_bytes)
             .get_mapped_range()
-            .map_err(|err| WgMeshError::InternalError(format!("mapped range failed: {err}")))?;
+            .map_err(map_map_range_error)?;
         let bytes = view[..total_bytes as usize].to_vec();
         drop(view);
         staging.unmap();
         let mut outputs = Vec::with_capacity(parts.len());
         for &(offset, len, byte_len) in &offsets {
             let start = usize::try_from(offset).map_err(|_| {
-                WgMeshError::InternalError("readback offset exceeds address space".to_owned())
+                WgMeshError::InternalError(ErrorDetail::new(
+                    "readback offset exceeds address space".to_owned(),
+                ))
             })?;
             let end = start + byte_len as usize;
             let mut values = Vec::with_capacity(len);
@@ -578,18 +584,18 @@ fn run_charts(
     let manifold_count = counts.manifold_face_adj_count;
     let edge_count = counts.edge_count;
     if manifold_count > i32::MAX as u32 {
-        return Err(WgMeshError::LimitExceeded(format!(
+        return Err(WgMeshError::LimitExceeded(ErrorDetail::new(format!(
             "manifold pair count {manifold_count} exceeds signed index limits"
-        )));
+        ))));
     }
     if edge_count > i32::MAX as u32 {
-        return Err(WgMeshError::LimitExceeded(format!(
+        return Err(WgMeshError::LimitExceeded(ErrorDetail::new(format!(
             "edge count {edge_count} exceeds signed index limits"
-        )));
+        ))));
     }
-    let pair_slots = manifold_count
-        .checked_mul(2)
-        .ok_or_else(|| WgMeshError::LimitExceeded("chart pair slot overflow".to_owned()))?;
+    let pair_slots = manifold_count.checked_mul(2).ok_or_else(|| {
+        WgMeshError::LimitExceeded(ErrorDetail::new("chart pair slot overflow".to_owned()))
+    })?;
     if pair_slots > 0 {
         let _ = checked_blocks(pair_slots, limits)?;
     }
@@ -766,7 +772,9 @@ fn run_charts(
                         &mut passes,
                     )?;
                     let slot_count = unique_pairs.checked_mul(2).ok_or_else(|| {
-                        WgMeshError::LimitExceeded("chart slot count overflow".to_owned())
+                        WgMeshError::LimitExceeded(ErrorDetail::new(
+                            "chart slot count overflow".to_owned(),
+                        ))
                     })?;
                     launch_chart(
                         ctx,
@@ -1007,7 +1015,9 @@ fn run_charts(
                     copy_scalar_to_control(ctx, &prefix, chart_count - 1, &control, 0)?;
                     let compressed = read_control(pool, &control)?;
                     let new_chart_count = compressed[0].checked_add(1).ok_or_else(|| {
-                        WgMeshError::InternalError("compressed chart count overflow".to_owned())
+                        WgMeshError::InternalError(ErrorDetail::new(
+                            "compressed chart count overflow".to_owned(),
+                        ))
                     })?;
                     Ok(CollapseStep::Continue { new_chart_count })
                 })();
@@ -1164,7 +1174,9 @@ fn run_charts(
                     copy_scalar_to_control(ctx, &prefix, face_count - 1, &control, 0)?;
                     let compressed = read_control(pool, &control)?;
                     let new_chart_count = compressed[0].checked_add(1).ok_or_else(|| {
-                        WgMeshError::InternalError("compressed chart count overflow".to_owned())
+                        WgMeshError::InternalError(ErrorDetail::new(
+                            "compressed chart count overflow".to_owned(),
+                        ))
                     })?;
                     std::mem::swap(&mut current_ids, &mut next_ids);
                     Ok(new_chart_count)
@@ -1287,7 +1299,9 @@ fn run_charts(
                 copy_scalar_to_control(ctx, &prefix, face_count - 1, &control, 0)?;
                 let compressed = read_control(pool, &control)?;
                 let new_chart_count = compressed[0].checked_add(1).ok_or_else(|| {
-                    WgMeshError::InternalError("compressed chart count overflow".to_owned())
+                    WgMeshError::InternalError(ErrorDetail::new(
+                        "compressed chart count overflow".to_owned(),
+                    ))
                 })?;
                 std::mem::swap(&mut current_ids, &mut next_ids);
                 Ok(new_chart_count)

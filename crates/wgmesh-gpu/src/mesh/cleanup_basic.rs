@@ -8,6 +8,7 @@
 //! scalar counts are read back to construct the resulting [`GpuMeshData`].
 
 use bytemuck::{Pod, Zeroable};
+use wgmesh_core::ErrorDetail;
 use wgmesh_core::{RemoveDegenerateOptions, RemoveSmallComponentsOptions, Result, WgMeshError};
 
 use super::connectivity::{build_connectivity, build_edge_adjacency, build_edges};
@@ -79,9 +80,9 @@ fn validate_blocks(ctx: &GpuContext, n: u32, what: &str) -> Result<u32> {
     let blocks = blocks_for(n);
     let max = ctx.limits()?.max_compute_workgroups_per_dimension;
     if blocks > max {
-        return Err(WgMeshError::LimitExceeded(format!(
+        return Err(WgMeshError::LimitExceeded(ErrorDetail::new(format!(
             "cleanup {what} requires {blocks} workgroups, exceeding max_compute_workgroups_per_dimension {max}"
-        )));
+        ))));
     }
     Ok(blocks)
 }
@@ -384,9 +385,9 @@ fn compact_with_keep(
         let new_face_count = raw[0];
         let new_vertex_count = raw[1];
         if new_face_count > face_count || new_vertex_count > vertex_count {
-            return Err(WgMeshError::InternalError(format!(
+            return Err(WgMeshError::InternalError(ErrorDetail::new(format!(
                 "compaction produced counts ({new_vertex_count}, {new_face_count}) exceeding input ({vertex_count}, {face_count})"
-            )));
+            ))));
         }
         GpuMeshData::from_buffers(
             out_positions.clone(),
@@ -432,10 +433,10 @@ impl super::GpuExecutor {
         let _ = ctx.limits()?;
         let face_count = mesh.face_count() as usize;
         if face_mask.len() != face_count {
-            return Err(WgMeshError::InvalidInput(format!(
+            return Err(WgMeshError::InvalidInput(ErrorDetail::new(format!(
                 "face mask length {} does not match face count {face_count}",
                 face_mask.len()
-            )));
+            ))));
         }
         let keep: Vec<bool> = face_mask.iter().map(|&removed| !removed).collect();
         let keep_buf = upload_keep_flags(&mut self.pool, &keep)?;

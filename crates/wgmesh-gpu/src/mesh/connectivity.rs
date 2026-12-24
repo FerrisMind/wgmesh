@@ -23,6 +23,7 @@
 //! without polling until the final readback.
 
 use bytemuck::{Pod, Zeroable};
+use wgmesh_core::ErrorDetail;
 use wgmesh_core::{BoundaryLoops, ComponentIds, Connectivity, Csr, Result, WgMeshError};
 
 use super::storage::PassStats;
@@ -221,9 +222,9 @@ pub(crate) fn read_counts(
 ) -> Result<ConnectivityCounts> {
     let raw = pool.readback::<u32>(counts, COUNTS_LEN)?;
     if raw.len() < COUNTS_LEN {
-        return Err(WgMeshError::InternalError(
+        return Err(WgMeshError::InternalError(ErrorDetail::new(
             "connectivity counts buffer is truncated".to_owned(),
-        ));
+        )));
     }
     Ok(ConnectivityCounts {
         edge_count: raw[COUNT_EDGE_COUNT],
@@ -245,9 +246,9 @@ fn validate_blocks(ctx: &GpuContext, n: u32, what: &str) -> Result<u32> {
     let blocks = blocks_for(n);
     let max = ctx.limits()?.max_compute_workgroups_per_dimension;
     if blocks > max {
-        return Err(WgMeshError::LimitExceeded(format!(
+        return Err(WgMeshError::LimitExceeded(ErrorDetail::new(format!(
             "mesh {what} requires {blocks} workgroups, exceeding max_compute_workgroups_per_dimension {max}"
-        )));
+        ))));
     }
     Ok(blocks)
 }
@@ -256,29 +257,28 @@ fn validate_mesh_shape(ctx: &GpuContext, mesh: &super::GpuMeshData) -> Result<u3
     // Touch the context first so CPU contexts fail with BackendUnsupported.
     let limits = ctx.limits()?;
     if mesh.face_count() > 0 && mesh.vertex_count() == 0 {
-        return Err(WgMeshError::InvalidInput(format!(
+        return Err(WgMeshError::InvalidInput(ErrorDetail::new(format!(
             "mesh has {} faces but no vertices",
             mesh.face_count()
-        )));
+        ))));
     }
     if mesh.face_count() > u32::MAX / 3 {
-        return Err(WgMeshError::LimitExceeded(format!(
+        return Err(WgMeshError::LimitExceeded(ErrorDetail::new(format!(
             "face count {} exceeds u32 edge-slot limits",
             mesh.face_count()
-        )));
+        ))));
     }
-    let max_slots = mesh
-        .face_count()
-        .checked_mul(3)
-        .ok_or_else(|| WgMeshError::LimitExceeded("edge slot count overflow".to_owned()))?;
+    let max_slots = mesh.face_count().checked_mul(3).ok_or_else(|| {
+        WgMeshError::LimitExceeded(ErrorDetail::new("edge slot count overflow".to_owned()))
+    })?;
     let buffer_limit = limits
         .max_buffer_size
         .min(limits.max_storage_buffer_binding_size);
     if u64::from(max_slots) * 8 > buffer_limit {
-        return Err(WgMeshError::LimitExceeded(format!(
+        return Err(WgMeshError::LimitExceeded(ErrorDetail::new(format!(
             "connectivity slot buffers require up to {} bytes, exceeding device buffer limit {buffer_limit}",
             u64::from(max_slots) * 8
-        )));
+        ))));
     }
     Ok(max_slots)
 }
@@ -293,26 +293,30 @@ fn zero_counts_slots(ctx: &GpuContext, counts: &wgpu::Buffer, slots: &[usize]) -
     let _ = ctx.limits()?;
     for &slot in slots {
         if slot >= COUNTS_LEN {
-            return Err(WgMeshError::InvalidInput(format!(
+            return Err(WgMeshError::InvalidInput(ErrorDetail::new(format!(
                 "counts slot {slot} is outside the {COUNTS_LEN}-slot counts contract"
-            )));
+            ))));
         }
         let offset = u64::try_from(slot)
             .ok()
             .and_then(|slot| slot.checked_mul(4))
-            .ok_or_else(|| WgMeshError::LimitExceeded("counts slot offset overflow".to_owned()))?;
+            .ok_or_else(|| {
+                WgMeshError::LimitExceeded(ErrorDetail::new(
+                    "counts slot offset overflow".to_owned(),
+                ))
+            })?;
         if offset + 4 > counts.size() {
-            return Err(WgMeshError::InvalidInput(format!(
+            return Err(WgMeshError::InvalidInput(ErrorDetail::new(format!(
                 "counts slot {slot} exceeds counts buffer size {}",
                 counts.size()
-            )));
+            ))));
         }
     }
     let queue = ctx.queue()?;
     for &slot in slots {
-        let offset = u64::try_from(slot)
-            .map_err(|_| WgMeshError::LimitExceeded("counts slot offset overflow".to_owned()))?
-            * 4;
+        let offset = u64::try_from(slot).map_err(|_| {
+            WgMeshError::LimitExceeded(ErrorDetail::new("counts slot offset overflow".to_owned()))
+        })? * 4;
         queue.write_buffer(counts, offset, &[0u8; 4]);
     }
     Ok(())
@@ -879,9 +883,9 @@ pub(crate) fn build_vert2face(
     let mut passes = PassStats::new();
     if max_slots == 0 {
         // F == 0: every row is empty; offsets are V + 1 zeros.
-        let offsets_len = vertex_count
-            .checked_add(1)
-            .ok_or_else(|| WgMeshError::LimitExceeded("vertex count overflow".to_owned()))?;
+        let offsets_len = vertex_count.checked_add(1).ok_or_else(|| {
+            WgMeshError::LimitExceeded(ErrorDetail::new("vertex count overflow".to_owned()))
+        })?;
         let mut temps = Temps::new();
         let result = (|| -> Result<(wgpu::Buffer, wgpu::Buffer)> {
             let offsets = temps.acquire(pool, u64::from(offsets_len) * 4)?;
@@ -1082,9 +1086,9 @@ pub(crate) fn build_vert2edge(
     let max_slots = validate_mesh_shape(ctx, mesh)?;
     let mut passes = PassStats::new();
     if max_slots == 0 {
-        let offsets_len = vertex_count
-            .checked_add(1)
-            .ok_or_else(|| WgMeshError::LimitExceeded("vertex count overflow".to_owned()))?;
+        let offsets_len = vertex_count.checked_add(1).ok_or_else(|| {
+            WgMeshError::LimitExceeded(ErrorDetail::new("vertex count overflow".to_owned()))
+        })?;
         let mut temps = Temps::new();
         let result = (|| -> Result<(wgpu::Buffer, wgpu::Buffer)> {
             let offsets = temps.acquire(pool, u64::from(offsets_len) * 4)?;
@@ -1127,9 +1131,11 @@ pub(crate) fn build_vert2edge(
         };
     }
 
-    let entry_capacity = max_slots
-        .checked_mul(2)
-        .ok_or_else(|| WgMeshError::LimitExceeded("vertex-edge entry count overflow".to_owned()))?;
+    let entry_capacity = max_slots.checked_mul(2).ok_or_else(|| {
+        WgMeshError::LimitExceeded(ErrorDetail::new(
+            "vertex-edge entry count overflow".to_owned(),
+        ))
+    })?;
     let mut temps = Temps::new();
     let device = ctx.device()?;
     let queue = ctx.queue()?;
@@ -1608,9 +1614,9 @@ pub(crate) fn build_edge_adjacency(
                 c: 0,
             },
         )?;
-        let values_buf = e2f_holder
-            .as_ref()
-            .ok_or_else(|| WgMeshError::InternalError("edge2face values missing".to_owned()))?;
+        let values_buf = e2f_holder.as_ref().ok_or_else(|| {
+            WgMeshError::InternalError(ErrorDetail::new("edge2face values missing".to_owned()))
+        })?;
         encode_kernel(
             ctx,
             cache,
@@ -1692,9 +1698,9 @@ pub(crate) fn build_vertex_adjacency(
     let mut passes = PassStats::new();
     if max_slots == 0 {
         zero_counts_slots(ctx, counts, &[COUNT_MANIFOLD_BOUND_ADJ])?;
-        let offsets_len = vertex_count
-            .checked_add(1)
-            .ok_or_else(|| WgMeshError::LimitExceeded("vertex count overflow".to_owned()))?;
+        let offsets_len = vertex_count.checked_add(1).ok_or_else(|| {
+            WgMeshError::LimitExceeded(ErrorDetail::new("vertex count overflow".to_owned()))
+        })?;
         let mut temps = Temps::new();
         let result = (|| -> Result<(
             wgpu::Buffer,
@@ -1831,7 +1837,9 @@ pub(crate) fn build_vertex_adjacency(
     }
 
     let entry_capacity = max_slots.checked_mul(2).ok_or_else(|| {
-        WgMeshError::LimitExceeded("vertex-boundary entry count overflow".to_owned())
+        WgMeshError::LimitExceeded(ErrorDetail::new(
+            "vertex-boundary entry count overflow".to_owned(),
+        ))
     })?;
     let mut temps = Temps::new();
     let device = ctx.device()?;
