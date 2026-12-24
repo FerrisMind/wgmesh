@@ -51,7 +51,7 @@ fn welded_vertex_normals_share_one_normal_per_position() {
         [0.0, 0.0, 1.0],
     ];
     let indices = vec![0, 1, 2, 3, 4, 5];
-    let normals = welded_vertex_normals(&vertices, &indices);
+    let normals = welded_vertex_normals(&vertices, &indices).expect("welded normals");
     assert_eq!(normals.len(), vertices.len());
     let expected = {
         let sum = [0.0_f32, -1.0, 1.0];
@@ -119,7 +119,8 @@ fn uv_unwrap_cube_produces_valid_atlas() {
     }
 
     // The atlas mesh validates with the shared area-weighted normals.
-    let normals = area_weighted_vertex_normals(&atlas.vertices, &atlas.indices);
+    let normals =
+        area_weighted_vertex_normals(&atlas.vertices, &atlas.indices).expect("atlas normals");
     assert_eq!(atlas.vmapping.len(), normals.len());
     for normal in &normals {
         let length = (normal[0] * normal[0] + normal[1] * normal[1] + normal[2] * normal[2]).sqrt();
@@ -257,7 +258,7 @@ fn vertex_normals_match_upstream_area_weighting() {
         [0.0, 1.0, 0.0],
     ];
     let indices = [0, 1, 2, 0, 2, 3];
-    let normals = area_weighted_vertex_normals(&vertices, &indices);
+    let normals = area_weighted_vertex_normals(&vertices, &indices).expect("quad normals");
     assert_eq!(4, normals.len());
     for normal in &normals {
         assert!(
@@ -269,7 +270,7 @@ fn vertex_normals_match_upstream_area_weighting() {
 
     // Degenerate faces contribute nothing and a lone vertex stays zero.
     let vertices = vec![[0.0; 3], [1.0, 0.0, 0.0], [2.0, 0.0, 0.0]];
-    let normals = area_weighted_vertex_normals(&vertices, &[0, 1, 2]);
+    let normals = area_weighted_vertex_normals(&vertices, &[0, 1, 2]).expect("degenerate normals");
     assert_eq!([[0.0; 3]; 3], normals[..]);
 }
 
@@ -892,4 +893,110 @@ fn weld_matches_merge_close_vertices_vertex_partition() {
         .copied()
         .collect();
     assert_eq!(merged.faces, kept, "same face partition");
+}
+
+/// Huge finite coordinates must keep a scale-proportional weld epsilon and
+/// bounded spatial-hash cells (previously the f32 diagonal overflowed to
+/// infinity, epsilon collapsed to 1e-9, and every cell key saturated i64).
+#[test]
+fn weld_handles_huge_finite_coordinates_with_bounded_cells() {
+    let far = 1.0e30_f32;
+    let near_far = far + 1.0e24_f32;
+    assert!(near_far.is_finite() && near_far > far);
+    let vertices = vec![[0.0, 0.0, 0.0], [far, 0.0, 0.0], [near_far, 0.0, 0.0]];
+    let epsilon = weld_epsilon(&vertices);
+    assert!(epsilon.is_finite());
+    assert!(
+        epsilon > 1.0e18,
+        "huge-scale epsilon must stay proportional to the diagonal, got {epsilon}"
+    );
+    let grid = WeldGrid::new(&vertices, epsilon);
+    for &point in &vertices {
+        let cell = grid.cell(point);
+        for coordinate in cell {
+            assert!(coordinate.abs() <= 4.0e18 as i64, "cell bounded: {cell:?}");
+        }
+    }
+    let (welded, welded_faces, origins) = weld_uv_input(&vertices, &[0, 1, 2]);
+    assert_eq!(2, welded.len(), "near duplicate at huge scale welds");
+    assert_eq!(vec![0, 1], origins);
+    assert_eq!(vec![0, 1, 1], welded_faces);
+}
+
+#[test]
+fn weld_handles_extreme_f32_coordinates_f64_fallback() {
+    let maximum = f32::MAX;
+    let previous = f32::from_bits(maximum.to_bits() - 1);
+    assert!(previous < maximum);
+    let vertices = vec![[0.0, 0.0, 0.0], [maximum, 0.0, 0.0], [previous, 0.0, 0.0]];
+    let epsilon = weld_epsilon(&vertices);
+    assert!(epsilon.is_finite());
+    let grid = WeldGrid::new(&vertices, epsilon);
+    assert!(!grid.legacy_f32, "squared epsilon overflows f32");
+    for &point in &vertices {
+        let cell = grid.cell(point);
+        for coordinate in cell {
+            assert!(coordinate.abs() <= 4.0e18 as i64, "cell bounded: {cell:?}");
+        }
+    }
+    let (welded, _, origins) = weld_uv_input(&vertices, &[0, 1, 2]);
+    assert_eq!(2, welded.len(), "near duplicates near f32::MAX weld");
+    assert_eq!(vec![0, 1], origins);
+}
+
+#[test]
+fn robust_uv_normalization_clamps_and_stacks_multi_atlas() {
+    let clamped = normalize_robust_uv([-2.0, 12.0], 0, 10.0, 10.0, 1.0, false);
+    assert_eq!([0.0, 1.0], clamped);
+    let framed = normalize_robust_uv([5.0, 5.0], 0, 10.0, 10.0, 1.0, false);
+    assert_eq!([0.5, 0.5], framed);
+    // V is clamped to [0, 1] before the per-atlas frame is stacked.
+    let stacked = normalize_robust_uv([5.0, 15.0], 2, 10.0, 10.0, 4.0, true);
+    assert_eq!([0.5, (1.0 + 2.0) / 4.0], stacked);
+    let over = normalize_robust_uv([5.0, 100.0], 3, 10.0, 10.0, 4.0, true);
+    assert_eq!([0.5, 1.0], over);
+}
+
+#[test]
+fn vertex_normals_validate_malformed_input() {
+    let vertices = vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]];
+
+    for result in [
+        area_weighted_vertex_normals(&vertices, &[0, 1]),
+        welded_vertex_normals(&vertices, &[0, 1]),
+    ] {
+        let error = result.expect_err("index count not divisible by 3");
+        assert!(error.to_string().contains("divisible by 3"), "{error}");
+    }
+
+    for result in [
+        area_weighted_vertex_normals(&vertices, &[0, 1, 3]),
+        welded_vertex_normals(&vertices, &[0, 1, 3]),
+    ] {
+        let error = result.expect_err("out-of-range index");
+        assert!(error.to_string().contains("outside"), "{error}");
+    }
+
+    let non_finite = vec![[0.0, 0.0, 0.0], [f32::NAN, 0.0, 0.0], [0.0, 1.0, 0.0]];
+    for result in [
+        area_weighted_vertex_normals(&non_finite, &[0, 1, 2]),
+        welded_vertex_normals(&non_finite, &[0, 1, 2]),
+    ] {
+        let error = result.expect_err("non-finite vertex");
+        assert!(error.to_string().contains("non-finite"), "{error}");
+    }
+
+    // Empty inputs are valid and produce one zero normal per vertex.
+    assert_eq!(
+        Vec::<[f32; 3]>::new(),
+        area_weighted_vertex_normals(&[], &[]).expect("empty mesh")
+    );
+    assert_eq!(
+        vec![[0.0; 3]; 3],
+        area_weighted_vertex_normals(&vertices, &[]).expect("empty indices")
+    );
+    assert_eq!(
+        vec![[0.0; 3]; 3],
+        welded_vertex_normals(&vertices, &[]).expect("empty welded indices")
+    );
 }

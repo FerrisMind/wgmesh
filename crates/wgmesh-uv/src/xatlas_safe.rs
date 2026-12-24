@@ -31,8 +31,40 @@
 //! [`WgMeshError::XatlasError`]. UVs are normalized like the reference binding
 //! (`uv / width`, `uv / height` when both dimensions are positive, `[0, 0]`
 //! otherwise, no clamp).
-
-#![allow(dead_code)] // consumed by the default uv_unwrap assembly in a later task
+//!
+//! # Dependency FFI limitation (tested `xatlas-rs-v2 0.1.4`)
+//!
+//! The safe wrapper's `Xatlas` keeps its raw handle private and has no
+//! per-mesh chart-count accessor; its `meshes()` unconditionally constructs
+//! `slice::from_raw_parts(mesh.chartArray, mesh.chartCount as usize)`, plus
+//! vertex/index slices, for every mesh. A zero-chart or zero-vertex output
+//! mesh with a null array pointer is therefore undefined behaviour inside
+//! `meshes()` before this crate can inspect it. Without unsafe code, vendoring
+//! or patching the dependency, no local guard can make that call sound for an
+//! arbitrary dependency build.
+//!
+//! The xatlas source does preserve
+//! `chartCount >= 1` for every mesh admitted by the predicate above:
+//! `AddMesh` (`:9107-9202`) drops faces with repeated consecutive indices,
+//! zero-length edges, NaN attributes or area `<= kAreaEpsilon`, and only
+//! records accepted faces in `MeshFaceGroups` (`:2855-2960`), which yields at
+//! least one face group for a mesh with one accepted face; `Xatlas::ComputeCharts`
+//! (`:7893-7990`) and `ClusteredCharts`/`ChartGroup` (`:5335-5520`,
+//! `:7500-7710`) create at least one chart per non-empty group, replacing
+//! invalid charts with piecewise charts under `XA_RECOMPUTE_CHARTS 1`
+//! (`:6584+`); and `BuildOutputMeshes` (`:9653-9780`) sizes each mesh's chart
+//! array from that chart count. The admission predicate above mirrors the
+//! C++ `AddMesh` arithmetic, so on this exact tested build every admitted
+//! mesh has non-empty chart/vertex/index arrays.
+//!
+//! Residual risk: any rounding or FMA mismatch between Rust and the compiled
+//! C++ predicate could make Rust admit a face xatlas rejects; the global
+//! `chart_count >= admitted_count` check is only defense-in-depth and cannot
+//! detect a per-mesh zero chart (`2 + 0` sums to `2`). Dependency fixes needed
+//! before dropping this caveat: make `meshes()`/`to_vec` use null-safe
+//! zero-length slices (or skip empty arrays), or expose per-mesh chart/vertex
+//! counts before `meshes()`; alternatively vendor xatlas with the guard
+//! applied.
 
 use wgmesh_core::{ChartOptions, PackOptions, Result, WgMeshError};
 use xatlas_rs_v2::{
@@ -184,8 +216,10 @@ pub(crate) fn run_atlas(
 
     // Pre-call guard: by the admission invariant every admitted mesh has at
     // least one chart, so a matching mesh count and a global chart count of
-    // at least admitted_count guarantee every per-mesh chart array is
-    // non-empty and `meshes()` cannot build a slice from a null pointer.
+    // at least admitted_count are consistent with every per-mesh chart array
+    // being non-empty. This aggregate check alone does not prove per-mesh
+    // non-emptiness; see the module docs for the source argument and
+    // the dependency `meshes()` limitation.
     let mesh_count = atlas.mesh_count();
     let chart_count = atlas.chart_count();
     if mesh_count != admitted_hint {
@@ -204,9 +238,10 @@ pub(crate) fn run_atlas(
     let atlas_height = atlas.height();
     let atlas_count = atlas.atlas_count();
 
-    // Safe to call: admitted_hint > 0, mesh count matches, chart_count is at
-    // least the number of admitted meshes, and each admitted mesh has at
-    // least one AddMesh-accepted face so xatlas creates at least one chart.
+    // Safe to call on the tested build: admitted_hint > 0, mesh count matches,
+    // chart_count is at least the number of admitted meshes, and each admitted
+    // mesh has at least one AddMesh-accepted face so xatlas creates at least
+    // one chart. See the module docs for the dependency limitation.
     let xatlas_meshes = atlas.meshes();
     if xatlas_meshes.len() != admitted_count {
         return Err(xatlas_error(format!(
