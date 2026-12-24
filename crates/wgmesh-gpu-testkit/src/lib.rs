@@ -1,5 +1,7 @@
 //! Headless wgpu test harness for WgMesh.
 
+#![forbid(unsafe_code)]
+
 use wgmesh_core::{ErrorDetail, Result, WgMeshError};
 
 /// Environment variable selecting the test backend mask.

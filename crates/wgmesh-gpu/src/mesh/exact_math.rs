@@ -1,6 +1,6 @@
 //! Shared portable exact WGSL arithmetic fragment.
 //!
-//! [`MESH_EXACT_MATH_WGSL`] holds the `xm_`-prefixed held double-float and
+//! `MESH_EXACT_MATH_WGSL` holds the `xm_`-prefixed held double-float and
 //! exact integer helpers shared by mesh shaders. It declares no bindings or
 //! entry points and can be prepended to any existing shader source. Callers
 //! pass a runtime-loaded zero word (`z`) to the held helpers; see the fragment
