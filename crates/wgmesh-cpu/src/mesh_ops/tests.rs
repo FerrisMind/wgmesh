@@ -659,9 +659,19 @@ fn postprocess_restores_holey_cube_without_decimation() {
     let incidence = edge_incidence(&result.faces);
     assert!(incidence.values().all(|&count| count == 2));
     assert!((signed_volume(&result.vertices, &result.faces) - 1.0).abs() < 1e-5);
+    // Provenance is relative to the original 8 input vertices: the centroid
+    // added for the hole inherits one boundary input vertex, so all entries
+    // are valid input indices and the eight originals appear exactly once.
+    assert_eq!(result.vertex_remap.len(), 9);
+    assert!(
+        result.vertex_remap.iter().all(|&old| (old as usize) < 8),
+        "remap must point into the original vertex buffer, got {:?}",
+        result.vertex_remap
+    );
     let mut sorted_remap = result.vertex_remap.clone();
     sorted_remap.sort_unstable();
-    assert_eq!(sorted_remap, (0..9).collect::<Vec<u32>>());
+    sorted_remap.dedup();
+    assert_eq!(sorted_remap, (0..8).collect::<Vec<u32>>());
 }
 
 #[test]
@@ -765,8 +775,8 @@ fn merge_close_vertices_respects_epsilon_and_determinism() {
 fn merge_close_vertices_degenerate_and_zero_epsilon_no_ops() {
     let (vertices, faces) = cube();
 
-    // Zero / negative / NaN epsilon: compacted input unchanged.
-    for epsilon in [0.0_f32, -1.0, f32::NAN] {
+    // Zero / negative / non-finite epsilon: compacted input unchanged.
+    for epsilon in [0.0_f32, -1.0, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
         let result = merge_close_vertices(&vertices, &faces, epsilon);
         assert_eq!(result.faces.len() / 3, 12);
         let mut sorted_remap = result.vertex_remap.clone();
@@ -1087,4 +1097,79 @@ fn remove_faces_rejects_mask_length_mismatch() {
         remove_faces(&vertices, &[0, 1], &[false]),
         Err(WgMeshError::InvalidInput(_))
     ));
+}
+
+#[test]
+fn merge_close_vertices_survives_huge_finite_coordinates() {
+    // `hash_cell` saturates the float-to-int cast at i64::MAX/MIN; neighbour
+    // keys must saturate too instead of overflowing in debug or wrapping in
+    // release. Both vertices share the boundary cell and weld.
+    let vertices: Vec<f32> = [
+        [1.0e30_f32, 0.0, 0.0],
+        [1.0e30_f32, 0.0, 0.0],
+        [0.0, 0.0, 0.0],
+        [1.0, 0.0, 0.0],
+        [-f32::MAX, f32::MAX, -f32::MAX],
+    ]
+    .iter()
+    .flatten()
+    .copied()
+    .collect();
+    let faces = [0u32, 2, 3];
+    let result = merge_close_vertices(&vertices, &faces, 1.0e-6);
+    assert_eq!(result.vertices.len() / 3, 4, "duplicate huge pair welds");
+    assert_eq!(result.vertex_remap, vec![0, 2, 3, 4]);
+    assert_eq!(result.faces, vec![0u32, 1, 2]);
+}
+
+#[test]
+fn fill_holes_nan_threshold_fills_nothing() {
+    let vertices = [0.0f32, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0];
+    let faces = [0u32, 1, 2];
+    // the reference `LessThanOp`: `perimeter < NaN` is false, so no loop is filled.
+    let (nan_vertices, nan_faces) = fill_holes_with_centroids(&vertices, &faces, f32::NAN);
+    assert_eq!(nan_vertices, vertices);
+    assert_eq!(nan_faces, faces);
+    // The welded extension shares the same threshold predicate.
+    let (nan_vertices, nan_faces) = fill_holes_with_centroids_robust(&vertices, &faces, f32::NAN);
+    assert_eq!(nan_vertices, vertices);
+    assert_eq!(nan_faces, faces);
+    // A finite positive threshold still fills the 3-edge loop.
+    let (filled_vertices, filled_faces) = fill_holes_with_centroids(&vertices, &faces, 4.0);
+    assert_eq!(filled_vertices.len() / 3, 4);
+    assert_eq!(filled_faces.len() / 3, 4);
+}
+
+#[test]
+fn postprocess_remap_stays_in_original_input_range() {
+    let (mut vertices, faces) = cube();
+    // Append an unreferenced input vertex; it must not leak into provenance
+    // even when a hole-fill centroid is appended at a later index.
+    let unreferenced_index = (vertices.len() / 3) as u32;
+    vertices.extend_from_slice(&[9.0, 9.0, 9.0]);
+    let holey: Vec<u32> = faces[..6]
+        .iter()
+        .chain(faces[9..].iter())
+        .copied()
+        .collect();
+    let input_vertex_count = vertices.len() / 3;
+    let result = postprocess_mesh(&vertices, &holey, 10.0, 0, 0.0);
+    assert_eq!(result.vertex_remap.len(), result.vertices.len() / 3);
+    assert!(
+        result
+            .vertex_remap
+            .iter()
+            .all(|&old| (old as usize) < input_vertex_count),
+        "postprocess remap escaped the original input vertex range: {:?}",
+        result.vertex_remap
+    );
+    assert!(
+        !result.vertex_remap.contains(&unreferenced_index),
+        "dropped unreferenced input vertex must not appear in provenance"
+    );
+    // The eight cube vertices survive and map to themselves.
+    let mut surviving = result.vertex_remap.clone();
+    surviving.sort_unstable();
+    surviving.dedup();
+    assert_eq!(surviving, (0..8).collect::<Vec<u32>>());
 }

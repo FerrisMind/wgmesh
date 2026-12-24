@@ -250,13 +250,26 @@ fn cos_cu(x: f32) -> f32 {
     sincos_cu(x, true)
 }
 
+/// Number of threads in a segmented reduction block.
+const CUB_BLOCK_THREADS: usize = 256;
+/// Items loaded by each thread per full tile.
+const CUB_ITEMS_PER_THREAD: usize = 16;
+/// Full tile size of a segmented reduction.
+const CUB_TILE_ITEMS: usize = CUB_BLOCK_THREADS * CUB_ITEMS_PER_THREAD;
+/// Warps in one reduction block.
+const CUB_WARPS: usize = CUB_BLOCK_THREADS / 32;
+
 /// Componentwise addition used by the segmented reduction model.
 trait CubAdd: Copy {
+    /// Number of items per vectorized load; `1` disables vectorized full tiles.
+    const VECTOR_LOAD_LENGTH: usize = 1;
     fn zero() -> Self;
     fn add(self, rhs: Self) -> Self;
 }
 
 impl CubAdd for f32 {
+    const VECTOR_LOAD_LENGTH: usize = 4;
+
     fn zero() -> Self {
         0.0
     }
@@ -276,32 +289,19 @@ impl CubAdd for [f32; 3] {
     }
 }
 
-/// Follows the segmented partial-tile reduction order for a segment shorter
-/// than
-/// 4096 elements: striped 256-thread accumulation, per-warp adjacent carry
-/// tree, then left-to-right warp aggregate combination.
-fn cub_segment_sum<T: CubAdd>(length: usize, value: impl Fn(usize) -> T) -> T {
-    if length == 0 {
+/// Block-wide reduction over the per-thread accumulators: five adjacent-lane
+/// shuffle-down steps (`1, 2, 4, 8, 16`) inside each warp, then warp lane-0
+/// aggregates combined left to right.
+fn cub_block_reduce<T: CubAdd>(accumulators: &[T; CUB_BLOCK_THREADS], valid_items: usize) -> T {
+    if valid_items == 0 {
         return T::zero();
-    }
-    let mut accumulators = [T::zero(); 256];
-    for (thread, slot) in accumulators.iter_mut().enumerate() {
-        if thread < length {
-            let mut sum = value(thread);
-            let mut index = thread + 256;
-            while index < length {
-                sum = T::add(sum, value(index));
-                index += 256;
-            }
-            *slot = sum;
-        }
     }
     let mut combined = T::zero();
     let mut has_warp = false;
     let mut warp = 0usize;
-    while warp < 8 && warp * 32 < length {
+    while warp < CUB_WARPS && warp * 32 < valid_items {
         let base = warp * 32;
-        let lane_count = (length - base).min(32);
+        let lane_count = (valid_items - base).min(32);
         let mut lanes = [T::zero(); 32];
         lanes[..lane_count].copy_from_slice(&accumulators[base..base + lane_count]);
         for offset in [1usize, 2, 4, 8, 16] {
@@ -325,6 +325,105 @@ fn cub_segment_sum<T: CubAdd>(length: usize, value: impl Fn(usize) -> T) -> T {
         warp += 1;
     }
     combined
+}
+
+/// Non-vectorized segmented accumulation: striped `thread + 256 * k` loads
+/// with per-thread sequential accumulation. This is the exact order for
+/// segments shorter than 4096 items and for types that are never vectorized
+/// (such as `float3`, whose `Traits::PRIMITIVE` is false).
+fn cub_segment_sum_scalar<T: CubAdd>(length: usize, value: impl Fn(usize) -> T) -> T {
+    let mut accumulators = [T::zero(); CUB_BLOCK_THREADS];
+    for (thread, slot) in accumulators.iter_mut().enumerate() {
+        if thread < length {
+            let mut sum = value(thread);
+            let mut index = thread + CUB_BLOCK_THREADS;
+            while index < length {
+                sum = T::add(sum, value(index));
+                index += CUB_BLOCK_THREADS;
+            }
+            *slot = sum;
+        }
+    }
+    cub_block_reduce(&accumulators, length.min(CUB_BLOCK_THREADS))
+}
+
+/// One thread's share of a full vectorized segmented reduction tile: `ITEMS_PER_THREAD` items
+/// loaded as `width` consecutive elements per vector, striped by block
+/// threads, and reduced sequentially (`items[0]` seeds the first tile).
+fn cub_vectorized_tile_thread<T: CubAdd>(
+    value: &impl Fn(usize) -> T,
+    block_offset: usize,
+    thread: usize,
+    seed: Option<T>,
+) -> T {
+    let width = T::VECTOR_LOAD_LENGTH;
+    let mut items = [T::zero(); CUB_ITEMS_PER_THREAD];
+    for (word, chunk) in items.chunks_exact_mut(width).enumerate() {
+        let base = block_offset + thread * width + word * CUB_BLOCK_THREADS * width;
+        for (component, slot) in chunk.iter_mut().enumerate() {
+            *slot = value(base + component);
+        }
+    }
+    let (mut sum, skip) = match seed {
+        Some(seed) => (seed, 0usize),
+        None => (items[0], 1usize),
+    };
+    for &item in &items[skip..] {
+        sum = T::add(sum, item);
+    }
+    sum
+}
+
+/// Vectorized full-tile accumulation followed by the scalar
+/// block-striped partial final tile.
+fn cub_segment_sum_vectorized<T: CubAdd>(length: usize, value: impl Fn(usize) -> T) -> T {
+    let mut accumulators = [T::zero(); CUB_BLOCK_THREADS];
+    let full_tiles = length / CUB_TILE_ITEMS;
+    for tile in 0..full_tiles {
+        let block_offset = tile * CUB_TILE_ITEMS;
+        for (thread, slot) in accumulators.iter_mut().enumerate() {
+            let seed = (tile != 0).then_some(*slot);
+            *slot = cub_vectorized_tile_thread(&value, block_offset, thread, seed);
+        }
+    }
+    let block_offset = full_tiles * CUB_TILE_ITEMS;
+    let valid_items = length - block_offset;
+    if valid_items > 0 {
+        for (thread, slot) in accumulators.iter_mut().enumerate() {
+            let mut offset = thread;
+            while offset < valid_items {
+                *slot = T::add(*slot, value(block_offset + offset));
+                offset += CUB_BLOCK_THREADS;
+            }
+        }
+    }
+    cub_block_reduce(&accumulators, CUB_BLOCK_THREADS)
+}
+
+/// Models the segmented reduction order for one segment at `segment_start`
+/// in the source buffer. Segments shorter than 4096 elements use the
+/// partial-tile path; longer segments load full tiles in vectorized blocks
+/// when the type is vectorizable and the segment start is aligned to
+/// `VECTOR_LOAD_LENGTH` elements (checking `d_in + segment_begin` against
+/// the vector width). Non-vectorized types and misaligned segments keep
+/// the striped scalar order for every length.
+fn cub_segment_sum<T: CubAdd>(
+    segment_start: usize,
+    length: usize,
+    value: impl Fn(usize) -> T,
+) -> T {
+    if length == 0 {
+        return T::zero();
+    }
+    let vectorized = T::VECTOR_LOAD_LENGTH > 1
+        && CUB_ITEMS_PER_THREAD.is_multiple_of(T::VECTOR_LOAD_LENGTH)
+        && length >= CUB_TILE_ITEMS
+        && segment_start.is_multiple_of(T::VECTOR_LOAD_LENGTH);
+    if vectorized {
+        cub_segment_sum_vectorized(length, value)
+    } else {
+        cub_segment_sum_scalar(length, value)
+    }
 }
 
 /// Unique chart-pair edge with its summed adjacency length.
@@ -484,10 +583,10 @@ fn compute_chart_cones(
         let start = chart_face_offsets[chart];
         let end = chart_face_offsets[chart + 1];
         let row_len = end - start;
-        let sum_area = cub_segment_sum(row_len, |index| {
+        let sum_area = cub_segment_sum(start, row_len, |index| {
             face_areas[face_order[start + index] as usize]
         });
-        let sum_normal = cub_segment_sum(row_len, |index| {
+        let sum_normal = cub_segment_sum(start, row_len, |index| {
             face_normals[face_order[start + index] as usize]
         });
         let axis = normalize_div(sum_normal);
