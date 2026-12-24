@@ -73,3 +73,25 @@ fn io_error_preserves_source() {
         .expect("source is the original io error");
     assert_eq!(io.kind(), std::io::ErrorKind::NotFound);
 }
+
+#[test]
+fn detail_payload_preserves_prefixed_context_and_source_chain() {
+    let detail = ErrorDetail::with_source("bad index", DependencyError { source: RootCause });
+    assert!(detail.has_source());
+    assert_eq!(detail.message(), "bad index");
+    let detail = detail.with_prefix("mesh.obj");
+    assert_eq!(detail.message(), "mesh.obj: bad index");
+    assert!(detail.has_source(), "with_prefix must retain the source");
+
+    let err = WgMeshError::InvalidInput(detail);
+    assert_eq!(err.to_string(), "invalid input: mesh.obj: bad index");
+    let source = std::error::Error::source(&err).expect("detail source is direct");
+    assert!(source.downcast_ref::<DependencyError>().is_some());
+    assert!(
+        source
+            .source()
+            .and_then(|root| root.downcast_ref::<RootCause>())
+            .is_some(),
+        "nested source chain is preserved"
+    );
+}

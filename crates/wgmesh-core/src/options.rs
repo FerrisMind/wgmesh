@@ -3,6 +3,7 @@
 //! All option types expose private fields, accessors and consuming `with_*`
 //! builders. Use [`Default`] for reference-compatible defaults.
 
+use crate::error::ErrorDetail;
 use crate::error::{Result, WgMeshError};
 
 /// Options for QEM mesh simplification.
@@ -89,9 +90,9 @@ impl SimplifyOptions {
     /// any weight is negative, NaN or infinite.
     pub fn validate(&self) -> Result<()> {
         if self.target_faces == 0 {
-            return Err(WgMeshError::InvalidInput(
-                "simplify target_faces must be greater than zero".into(),
-            ));
+            return Err(WgMeshError::InvalidInput(ErrorDetail::new(
+                "simplify target_faces must be greater than zero",
+            )));
         }
         validate_nonnegative("thresh", self.thresh)?;
         validate_nonnegative("lambda_edge_length", self.lambda_edge_length)?;
@@ -651,9 +652,9 @@ impl SignedDistanceOptions {
 
 fn validate_nonnegative(name: &str, value: f32) -> Result<()> {
     if !value.is_finite() || value < 0.0 {
-        return Err(WgMeshError::InvalidInput(format!(
+        return Err(WgMeshError::InvalidInput(ErrorDetail::new(format!(
             "{name} must be finite and non-negative, got {value}"
-        )));
+        ))));
     }
     Ok(())
 }

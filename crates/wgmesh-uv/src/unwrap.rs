@@ -15,6 +15,7 @@
 //! vertex/face counts that would exceed `u32` return
 //! [`WgMeshError::LimitExceeded`].
 
+use wgmesh_core::ErrorDetail;
 use wgmesh_core::{ChartData, Result, UvUnwrapData, UvUnwrapOptions, WgMeshError};
 
 use crate::xatlas_safe::{AtlasInput, AtlasOutput, run_atlas};
@@ -432,15 +433,15 @@ fn shift_face(face: [u32; 3], offset: u32) -> Result<[u32; 3]> {
 }
 
 fn invalid_input(message: impl Into<String>) -> WgMeshError {
-    WgMeshError::InvalidInput(message.into())
+    WgMeshError::InvalidInput(ErrorDetail::new(message))
 }
 
 fn xatlas_error(message: impl Into<String>) -> WgMeshError {
-    WgMeshError::XatlasError(message.into())
+    WgMeshError::XatlasError(ErrorDetail::new(message))
 }
 
 fn limit_exceeded(message: impl Into<String>) -> WgMeshError {
-    WgMeshError::LimitExceeded(message.into())
+    WgMeshError::LimitExceeded(ErrorDetail::new(message))
 }
 
 #[cfg(test)]

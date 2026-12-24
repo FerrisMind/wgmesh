@@ -7,6 +7,7 @@
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
+use wgmesh_core::ErrorDetail;
 
 use wgmesh_core::{MeshData, Result, WgMeshError};
 
@@ -27,14 +28,14 @@ pub(crate) fn parse(bytes: &[u8]) -> Result<MeshData> {
         return parse_ascii(bytes);
     }
     if bytes.len() < 84 {
-        return Err(WgMeshError::InvalidInput(format!(
+        return Err(WgMeshError::InvalidInput(ErrorDetail::new(format!(
             "truncated STL input: {} bytes is shorter than a binary header",
             bytes.len()
-        )));
+        ))));
     }
-    Err(WgMeshError::InvalidInput(
+    Err(WgMeshError::InvalidInput(ErrorDetail::new(
         "binary STL size does not match its triangle count".to_owned(),
-    ))
+    )))
 }
 
 /// Strips an optional UTF-8 byte-order mark before text detection/parsing.
@@ -64,12 +65,12 @@ fn starts_with_solid(bytes: &[u8]) -> bool {
 }
 
 fn read_u32_le(bytes: &[u8], offset: usize) -> Result<u32> {
-    let end = offset
-        .checked_add(4)
-        .ok_or_else(|| WgMeshError::InvalidInput("binary STL offset overflow".to_owned()))?;
-    let slice = bytes
-        .get(offset..end)
-        .ok_or_else(|| WgMeshError::InvalidInput("truncated binary STL".to_owned()))?;
+    let end = offset.checked_add(4).ok_or_else(|| {
+        WgMeshError::InvalidInput(ErrorDetail::new("binary STL offset overflow".to_owned()))
+    })?;
+    let slice = bytes.get(offset..end).ok_or_else(|| {
+        WgMeshError::InvalidInput(ErrorDetail::new("truncated binary STL".to_owned()))
+    })?;
     let mut array = [0u8; 4];
     array.copy_from_slice(slice);
     Ok(u32::from_le_bytes(array))
@@ -84,10 +85,10 @@ fn weld_vertex(
         return Ok(index);
     }
     let index = u32::try_from(positions.len()).map_err(|_| {
-        WgMeshError::LimitExceeded(format!(
+        WgMeshError::LimitExceeded(ErrorDetail::new(format!(
             "STL mesh exceeds u32 vertex limit: {} vertices",
             positions.len()
-        ))
+        )))
     })?;
     positions.push([
         f32::from_bits(bits[0]),
@@ -138,58 +139,62 @@ impl<'a> NonEmptyLines<'a> {
 }
 
 fn expect_keywords(lines: &mut NonEmptyLines<'_>, expected: &[&str]) -> Result<()> {
-    let (line_number, line) = lines
-        .next()
-        .ok_or_else(|| WgMeshError::InvalidInput("truncated STL ASCII input".to_owned()))?;
+    let (line_number, line) = lines.next().ok_or_else(|| {
+        WgMeshError::InvalidInput(ErrorDetail::new("truncated STL ASCII input".to_owned()))
+    })?;
     let mut tokens = line.split_ascii_whitespace();
     for word in expected {
         let matched = tokens
             .next()
             .is_some_and(|token| token.eq_ignore_ascii_case(word));
         if !matched {
-            return Err(WgMeshError::InvalidInput(format!(
+            return Err(WgMeshError::InvalidInput(ErrorDetail::new(format!(
                 "line {line_number}: expected {word:?} in STL ASCII input"
-            )));
+            ))));
         }
     }
     if tokens.next().is_some() {
-        return Err(WgMeshError::InvalidInput(format!(
+        return Err(WgMeshError::InvalidInput(ErrorDetail::new(format!(
             "line {line_number}: unexpected tokens in STL ASCII input"
-        )));
+        ))));
     }
     Ok(())
 }
 
 fn parse_ascii_f32(token: &str, line_number: usize, what: &str) -> Result<f32> {
-    let value = token.parse::<f32>().map_err(|_| {
-        WgMeshError::InvalidInput(format!(
-            "line {line_number}: invalid STL ASCII {what} {token:?}"
+    let value = token.parse::<f32>().map_err(|error| {
+        WgMeshError::InvalidInput(ErrorDetail::with_source(
+            format!("line {line_number}: invalid STL ASCII {what} {token:?}"),
+            error,
         ))
     })?;
     if !value.is_finite() {
-        return Err(WgMeshError::InvalidInput(format!(
+        return Err(WgMeshError::InvalidInput(ErrorDetail::new(format!(
             "line {line_number}: STL ASCII {what} must be finite, found {token:?}"
-        )));
+        ))));
     }
     Ok(value)
 }
 
 fn parse_ascii(bytes: &[u8]) -> Result<MeshData> {
     let text = std::str::from_utf8(strip_utf8_bom(bytes)).map_err(|error| {
-        WgMeshError::InvalidInput(format!("STL ASCII input is not valid UTF-8: {error}"))
+        WgMeshError::InvalidInput(ErrorDetail::with_source(
+            format!("STL ASCII input is not valid UTF-8: {error}"),
+            error,
+        ))
     })?;
     let mut lines = NonEmptyLines {
         lines: text.lines(),
         line_number: 0,
     };
-    let (line_number, first) = lines
-        .next()
-        .ok_or_else(|| WgMeshError::InvalidInput("STL input is empty".to_owned()))?;
+    let (line_number, first) = lines.next().ok_or_else(|| {
+        WgMeshError::InvalidInput(ErrorDetail::new("STL input is empty".to_owned()))
+    })?;
     let first_word = first.split_ascii_whitespace().next().unwrap_or_default();
     if !first_word.eq_ignore_ascii_case("solid") {
-        return Err(WgMeshError::InvalidInput(format!(
+        return Err(WgMeshError::InvalidInput(ErrorDetail::new(format!(
             "line {line_number}: STL ASCII input must start with 'solid'"
-        )));
+        ))));
     }
 
     let mut positions = Vec::new();
@@ -197,73 +202,75 @@ fn parse_ascii(bytes: &[u8]) -> Result<MeshData> {
     let mut index_map: BTreeMap<[u32; 3], u32> = BTreeMap::new();
     loop {
         let (line_number, line) = lines.next().ok_or_else(|| {
-            WgMeshError::InvalidInput("STL ASCII input is missing 'endsolid'".to_owned())
+            WgMeshError::InvalidInput(ErrorDetail::new(
+                "STL ASCII input is missing 'endsolid'".to_owned(),
+            ))
         })?;
         let mut tokens = line.split_ascii_whitespace();
         let keyword = tokens.next().unwrap_or_default();
         if keyword.eq_ignore_ascii_case("endsolid") {
             if lines.next().is_some() {
-                return Err(WgMeshError::InvalidInput(
+                return Err(WgMeshError::InvalidInput(ErrorDetail::new(
                     "unexpected content after STL 'endsolid'".to_owned(),
-                ));
+                )));
             }
             break;
         }
         if !keyword.eq_ignore_ascii_case("facet") {
-            return Err(WgMeshError::InvalidInput(format!(
+            return Err(WgMeshError::InvalidInput(ErrorDetail::new(format!(
                 "line {line_number}: expected 'facet' or 'endsolid', found {keyword:?}"
-            )));
+            ))));
         }
         let has_normal = tokens
             .next()
             .is_some_and(|token| token.eq_ignore_ascii_case("normal"));
         if !has_normal {
-            return Err(WgMeshError::InvalidInput(format!(
+            return Err(WgMeshError::InvalidInput(ErrorDetail::new(format!(
                 "line {line_number}: STL facet is missing 'normal'"
-            )));
+            ))));
         }
         for _ in 0..3 {
             let token = tokens.next().ok_or_else(|| {
-                WgMeshError::InvalidInput(format!(
+                WgMeshError::InvalidInput(ErrorDetail::new(format!(
                     "line {line_number}: STL facet normal has fewer than 3 components"
-                ))
+                )))
             })?;
             parse_ascii_f32(token, line_number, "facet normal")?;
         }
         if tokens.next().is_some() {
-            return Err(WgMeshError::InvalidInput(format!(
+            return Err(WgMeshError::InvalidInput(ErrorDetail::new(format!(
                 "line {line_number}: STL facet normal has more than 3 components"
-            )));
+            ))));
         }
         expect_keywords(&mut lines, &["outer", "loop"])?;
 
         let mut face = [0u32; 3];
         for slot in &mut face {
-            let (vertex_line, vertex_text) = lines
-                .next()
-                .ok_or_else(|| WgMeshError::InvalidInput("truncated STL ASCII facet".to_owned()))?;
+            let (vertex_line, vertex_text) = lines.next().ok_or_else(|| {
+                WgMeshError::InvalidInput(ErrorDetail::new("truncated STL ASCII facet".to_owned()))
+            })?;
             let mut vertex_tokens = vertex_text.split_ascii_whitespace();
             let has_vertex = vertex_tokens
                 .next()
                 .is_some_and(|token| token.eq_ignore_ascii_case("vertex"));
             if !has_vertex {
-                return Err(WgMeshError::InvalidInput(format!(
+                return Err(WgMeshError::InvalidInput(ErrorDetail::new(format!(
                     "line {vertex_line}: STL facet corner must start with 'vertex'"
-                )));
+                ))));
             }
             let mut coordinates = [0.0f32; 3];
             for coordinate in &mut coordinates {
                 let token = vertex_tokens.next().ok_or_else(|| {
-                    WgMeshError::InvalidInput(format!(
+                    WgMeshError::InvalidInput(ErrorDetail::new(format!(
                         "line {vertex_line}: STL vertex has fewer than 3 coordinates"
-                    ))
+                    )))
                 })?;
                 *coordinate = parse_ascii_f32(token, vertex_line, "vertex coordinate")?;
             }
             if vertex_tokens.next().is_some() {
-                return Err(WgMeshError::InvalidInput(format!(
+                return Err(WgMeshError::InvalidInput(ErrorDetail::new(format!(
                     "line {vertex_line}: STL vertex has more than 3 coordinates"
-                )));
+                ))));
             }
             let bits = [
                 coordinates[0].to_bits(),
@@ -344,10 +351,10 @@ fn write_ascii(mesh: &MeshData) -> Result<Vec<u8>> {
 
 fn write_binary(mesh: &MeshData) -> Result<Vec<u8>> {
     let triangle_count = u32::try_from(mesh.num_faces()).map_err(|_| {
-        WgMeshError::LimitExceeded(format!(
+        WgMeshError::LimitExceeded(ErrorDetail::new(format!(
             "mesh has {} faces, more than binary STL can store",
             mesh.num_faces()
-        ))
+        )))
     })?;
     let mut output = Vec::with_capacity(84 + mesh.num_faces() * 50);
     let mut header = [0u8; 80];

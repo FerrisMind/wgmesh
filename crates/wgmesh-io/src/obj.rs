@@ -1,6 +1,7 @@
 //! Wavefront OBJ triangle mesh reader and writer.
 
 use std::fmt::Write as _;
+use wgmesh_core::ErrorDetail;
 
 use wgmesh_core::{MeshData, Result, WgMeshError};
 
@@ -44,7 +45,10 @@ pub(crate) fn parse_with_uvs(bytes: &[u8]) -> Result<(MeshData, ObjUvs)> {
 
 fn parse_impl(bytes: &[u8], mode: ParseMode) -> Result<ParsedObj> {
     let text = std::str::from_utf8(bytes).map_err(|error| {
-        WgMeshError::InvalidInput(format!("OBJ input is not valid UTF-8: {error}"))
+        WgMeshError::InvalidInput(ErrorDetail::with_source(
+            format!("OBJ input is not valid UTF-8: {error}"),
+            error,
+        ))
     })?;
     let text = text.strip_prefix('\u{feff}').unwrap_or(text);
 
@@ -70,9 +74,9 @@ fn parse_impl(bytes: &[u8], mode: ParseMode) -> Result<ParsedObj> {
                 let mut coordinates = [0.0f32; 3];
                 for coordinate in &mut coordinates {
                     let token = tokens.next().ok_or_else(|| {
-                        WgMeshError::InvalidInput(format!(
+                        WgMeshError::InvalidInput(ErrorDetail::new(format!(
                             "line {line_number}: OBJ vertex has fewer than 3 coordinates"
-                        ))
+                        )))
                     })?;
                     *coordinate = parse_f32(token, line_number, "vertex coordinate")?;
                 }
@@ -81,9 +85,9 @@ fn parse_impl(bytes: &[u8], mode: ParseMode) -> Result<ParsedObj> {
                     parse_f32(token, line_number, "vertex coordinate")?;
                 }
                 if tokens.next().is_some() {
-                    return Err(WgMeshError::InvalidInput(format!(
+                    return Err(WgMeshError::InvalidInput(ErrorDetail::new(format!(
                         "line {line_number}: OBJ vertex has more than 4 coordinates"
-                    )));
+                    ))));
                 }
                 positions.push(coordinates);
             }
@@ -93,16 +97,16 @@ fn parse_impl(bytes: &[u8], mode: ParseMode) -> Result<ParsedObj> {
                 for token in tokens {
                     corner_count += 1;
                     if corner_count > 3 {
-                        return Err(WgMeshError::InvalidInput(format!(
+                        return Err(WgMeshError::InvalidInput(ErrorDetail::new(format!(
                             "line {line_number}: OBJ faces must be triangles, found more than 3 vertices"
-                        )));
+                        ))));
                     }
                     corners.push(parse_face_corner(token, line_number)?);
                 }
                 if corner_count != 3 {
-                    return Err(WgMeshError::InvalidInput(format!(
+                    return Err(WgMeshError::InvalidInput(ErrorDetail::new(format!(
                         "line {line_number}: OBJ faces must be triangles, found {corner_count} vertices"
-                    )));
+                    ))));
                 }
                 let mut face = [0u32; 3];
                 for (slot, &(raw_vertex, _, raw_normal)) in corners.iter().enumerate() {
@@ -115,9 +119,9 @@ fn parse_impl(bytes: &[u8], mode: ParseMode) -> Result<ParsedObj> {
                     let mut face_uv = [0u32; 3];
                     for (slot, &(_, raw_texcoord, _)) in corners.iter().enumerate() {
                         let raw_texcoord = raw_texcoord.ok_or_else(|| {
-                            WgMeshError::InvalidInput(format!(
+                            WgMeshError::InvalidInput(ErrorDetail::new(format!(
                                 "line {line_number}: OBJ face corner is missing a texture index"
-                            ))
+                            )))
                         })?;
                         face_uv[slot] = resolve_index(raw_texcoord, texcoords.len(), line_number)?;
                     }
@@ -128,29 +132,29 @@ fn parse_impl(bytes: &[u8], mode: ParseMode) -> Result<ParsedObj> {
             "vn" => {
                 for _ in 0..3 {
                     let token = tokens.next().ok_or_else(|| {
-                        WgMeshError::InvalidInput(format!(
+                        WgMeshError::InvalidInput(ErrorDetail::new(format!(
                             "line {line_number}: OBJ normal has fewer than 3 components"
-                        ))
+                        )))
                     })?;
                     parse_f32(token, line_number, "normal component")?;
                 }
                 if tokens.next().is_some() {
-                    return Err(WgMeshError::InvalidInput(format!(
+                    return Err(WgMeshError::InvalidInput(ErrorDetail::new(format!(
                         "line {line_number}: OBJ normal has more than 3 components"
-                    )));
+                    ))));
                 }
                 normals += 1;
             }
             "vt" if mode == ParseMode::WithUvs => {
                 let u = tokens.next().ok_or_else(|| {
-                    WgMeshError::InvalidInput(format!(
+                    WgMeshError::InvalidInput(ErrorDetail::new(format!(
                         "line {line_number}: OBJ texture coordinate has fewer than 2 components"
-                    ))
+                    )))
                 })?;
                 let v = tokens.next().ok_or_else(|| {
-                    WgMeshError::InvalidInput(format!(
+                    WgMeshError::InvalidInput(ErrorDetail::new(format!(
                         "line {line_number}: OBJ texture coordinate has fewer than 2 components"
-                    ))
+                    )))
                 })?;
                 let u = parse_f32(u, line_number, "texture coordinate")?;
                 let v = parse_f32(v, line_number, "texture coordinate")?;
@@ -159,9 +163,9 @@ fn parse_impl(bytes: &[u8], mode: ParseMode) -> Result<ParsedObj> {
                     parse_f32(token, line_number, "texture coordinate")?;
                 }
                 if tokens.next().is_some() {
-                    return Err(WgMeshError::InvalidInput(format!(
+                    return Err(WgMeshError::InvalidInput(ErrorDetail::new(format!(
                         "line {line_number}: OBJ texture coordinate has more than 3 components"
-                    )));
+                    ))));
                 }
                 texcoords.push([u, v]);
             }
@@ -178,21 +182,25 @@ fn parse_impl(bytes: &[u8], mode: ParseMode) -> Result<ParsedObj> {
 }
 
 fn parse_f32(token: &str, line_number: usize, what: &str) -> Result<f32> {
-    let value = token.parse::<f32>().map_err(|_| {
-        WgMeshError::InvalidInput(format!("line {line_number}: invalid OBJ {what} {token:?}"))
+    let value = token.parse::<f32>().map_err(|error| {
+        WgMeshError::InvalidInput(ErrorDetail::with_source(
+            format!("line {line_number}: invalid OBJ {what} {token:?}"),
+            error,
+        ))
     })?;
     if !value.is_finite() {
-        return Err(WgMeshError::InvalidInput(format!(
+        return Err(WgMeshError::InvalidInput(ErrorDetail::new(format!(
             "line {line_number}: OBJ {what} must be finite, found {token:?}"
-        )));
+        ))));
     }
     Ok(value)
 }
 
 fn parse_integer(token: &str, line_number: usize, what: &str) -> Result<i64> {
-    token.parse::<i64>().map_err(|_| {
-        WgMeshError::InvalidInput(format!(
-            "line {line_number}: invalid OBJ {what} index {token:?}"
+    token.parse::<i64>().map_err(|error| {
+        WgMeshError::InvalidInput(ErrorDetail::with_source(
+            format!("line {line_number}: invalid OBJ {what} index {token:?}"),
+            error,
         ))
     })
 }
@@ -202,54 +210,54 @@ fn parse_face_corner(token: &str, line_number: usize) -> Result<(i64, Option<i64
     let mut parts = token.split('/');
     let vertex = parts.next().unwrap_or_default();
     if vertex.is_empty() {
-        return Err(WgMeshError::InvalidInput(format!(
+        return Err(WgMeshError::InvalidInput(ErrorDetail::new(format!(
             "line {line_number}: OBJ face corner {token:?} is missing its vertex index"
-        )));
+        ))));
     }
     let vertex = parse_integer(vertex, line_number, "vertex")?;
     if vertex == 0 {
-        return Err(WgMeshError::InvalidInput(format!(
+        return Err(WgMeshError::InvalidInput(ErrorDetail::new(format!(
             "line {line_number}: OBJ indices are 1-based, found 0"
-        )));
+        ))));
     }
     let texcoord = parts.next();
     let normal = parts.next();
     if parts.next().is_some() {
-        return Err(WgMeshError::InvalidInput(format!(
+        return Err(WgMeshError::InvalidInput(ErrorDetail::new(format!(
             "line {line_number}: OBJ face corner {token:?} has too many components"
-        )));
+        ))));
     }
     let texcoord = match texcoord {
         None => None,
         Some("") => {
             if normal.is_none() {
-                return Err(WgMeshError::InvalidInput(format!(
+                return Err(WgMeshError::InvalidInput(ErrorDetail::new(format!(
                     "line {line_number}: OBJ face corner {token:?} has an empty texture index"
-                )));
+                ))));
             }
             None
         }
         Some(value) => {
             let index = parse_integer(value, line_number, "texture")?;
             if index == 0 {
-                return Err(WgMeshError::InvalidInput(format!(
+                return Err(WgMeshError::InvalidInput(ErrorDetail::new(format!(
                     "line {line_number}: OBJ indices are 1-based, found 0"
-                )));
+                ))));
             }
             Some(index)
         }
     };
     let normal = if let Some(normal) = normal {
         if normal.is_empty() {
-            return Err(WgMeshError::InvalidInput(format!(
+            return Err(WgMeshError::InvalidInput(ErrorDetail::new(format!(
                 "line {line_number}: OBJ face corner {token:?} has an empty normal index"
-            )));
+            ))));
         }
         let index = parse_integer(normal, line_number, "normal")?;
         if index == 0 {
-            return Err(WgMeshError::InvalidInput(format!(
+            return Err(WgMeshError::InvalidInput(ErrorDetail::new(format!(
                 "line {line_number}: OBJ indices are 1-based, found 0"
-            )));
+            ))));
         }
         Some(index)
     } else {
@@ -260,7 +268,9 @@ fn parse_face_corner(token: &str, line_number: usize) -> Result<(i64, Option<i64
 
 fn resolve_index(raw: i64, count: usize, line_number: usize) -> Result<u32> {
     let count_i64 = i64::try_from(count).map_err(|_| {
-        WgMeshError::LimitExceeded(format!("OBJ element count {count} exceeds i64 range"))
+        WgMeshError::LimitExceeded(ErrorDetail::new(format!(
+            "OBJ element count {count} exceeds i64 range"
+        )))
     })?;
     let resolved = if raw < 0 { count_i64 + raw + 1 } else { raw };
     if resolved < 1 || resolved > count_i64 {
@@ -270,9 +280,9 @@ fn resolve_index(raw: i64, count: usize, line_number: usize) -> Result<u32> {
         });
     }
     let index = u32::try_from(resolved - 1).map_err(|_| {
-        WgMeshError::LimitExceeded(format!(
+        WgMeshError::LimitExceeded(ErrorDetail::new(format!(
             "line {line_number}: OBJ index {resolved} does not fit in u32"
-        ))
+        )))
     })?;
     Ok(index)
 }
@@ -304,17 +314,17 @@ pub(crate) fn write_with_uv(
 ) -> Result<Vec<u8>> {
     mesh.validate()?;
     if face_uvs.len() != mesh.num_faces() {
-        return Err(WgMeshError::InvalidInput(format!(
+        return Err(WgMeshError::InvalidInput(ErrorDetail::new(format!(
             "face_uvs has {} entries but the mesh has {} faces",
             face_uvs.len(),
             mesh.num_faces()
-        )));
+        ))));
     }
     for (uv_index, uv) in uvs.iter().enumerate() {
         if !uv.iter().all(|coordinate| coordinate.is_finite()) {
-            return Err(WgMeshError::InvalidInput(format!(
+            return Err(WgMeshError::InvalidInput(ErrorDetail::new(format!(
                 "texture coordinate {uv_index} has a non-finite component"
-            )));
+            ))));
         }
     }
     for face_uv in face_uvs {

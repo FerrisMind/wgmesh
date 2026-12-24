@@ -5,6 +5,7 @@
 //! preserves input order.
 
 use bytemuck::{Pod, Zeroable};
+use wgmesh_core::ErrorDetail;
 use wgmesh_core::{Result, WgMeshError};
 
 use super::scan::{ScanParams, ScanScratch, encode_scan};
@@ -43,11 +44,11 @@ pub fn compact_u32(
     mask: &[u32],
 ) -> Result<Vec<u32>> {
     if values.len() != mask.len() {
-        return Err(WgMeshError::InvalidInput(format!(
+        return Err(WgMeshError::InvalidInput(ErrorDetail::new(format!(
             "values length {} does not match mask length {}",
             values.len(),
             mask.len()
-        )));
+        ))));
     }
     let n = validate_len(values.len())?;
     let _ = validate_len(mask.len())?;
@@ -55,13 +56,13 @@ pub fn compact_u32(
         return Ok(Vec::new());
     }
     let count = u32::try_from(mask.iter().filter(|&&m| m != 0).count())
-        .map_err(|_| WgMeshError::InvalidInput("compaction count exceeds u32".into()))?;
+        .map_err(|_| WgMeshError::InvalidInput(ErrorDetail::new("compaction count exceeds u32")))?;
     let blocks = workgroup_count(n);
     let max = ctx.limits()?.max_compute_workgroups_per_dimension;
     if blocks > max {
-        return Err(WgMeshError::LimitExceeded(format!(
+        return Err(WgMeshError::LimitExceeded(ErrorDetail::new(format!(
             "compact requires {blocks} workgroups, exceeding max_compute_workgroups_per_dimension {max}"
-        )));
+        ))));
     }
 
     let flags = flags(mask);

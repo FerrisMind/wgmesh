@@ -1,5 +1,6 @@
 //! CPU-side mesh value type shared by all WgMesh crates.
 
+use crate::error::ErrorDetail;
 use crate::error::{Result, WgMeshError};
 use crate::layout::{GpuFace, GpuVertex};
 
@@ -78,16 +79,16 @@ impl MeshData {
     /// documented on [`MeshData::new`] for invalid coordinates or indices.
     pub fn from_flat(vertices: &[f32], faces: &[u32]) -> Result<Self> {
         if !vertices.len().is_multiple_of(3) {
-            return Err(WgMeshError::InvalidInput(format!(
+            return Err(WgMeshError::InvalidInput(ErrorDetail::new(format!(
                 "vertex slice length {} is not a multiple of 3",
                 vertices.len()
-            )));
+            ))));
         }
         if !faces.len().is_multiple_of(3) {
-            return Err(WgMeshError::InvalidInput(format!(
+            return Err(WgMeshError::InvalidInput(ErrorDetail::new(format!(
                 "face slice length {} is not a multiple of 3",
                 faces.len()
-            )));
+            ))));
         }
         let positions = vertices.as_chunks::<3>().0.to_vec();
         let faces = faces.as_chunks::<3>().0.to_vec();
@@ -105,17 +106,17 @@ impl MeshData {
     pub fn validate(&self) -> Result<()> {
         if u32::try_from(self.positions.len()).is_err() || u32::try_from(self.faces.len()).is_err()
         {
-            return Err(WgMeshError::LimitExceeded(format!(
+            return Err(WgMeshError::LimitExceeded(ErrorDetail::new(format!(
                 "mesh exceeds u32 limits: {} vertices, {} faces",
                 self.positions.len(),
                 self.faces.len()
-            )));
+            ))));
         }
         for (vertex, position) in self.positions.iter().enumerate() {
             if !position.iter().all(|coordinate| coordinate.is_finite()) {
-                return Err(WgMeshError::InvalidInput(format!(
+                return Err(WgMeshError::InvalidInput(ErrorDetail::new(format!(
                     "vertex {vertex} has a non-finite coordinate"
-                )));
+                ))));
             }
         }
         let len = self.positions.len() as u64;

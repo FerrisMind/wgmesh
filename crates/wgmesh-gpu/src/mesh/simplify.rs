@@ -43,6 +43,7 @@
 use std::sync::OnceLock;
 
 use bytemuck::{Pod, Zeroable};
+use wgmesh_core::ErrorDetail;
 use wgmesh_core::{Result, SimplifyOptions, WgMeshError};
 
 use super::connectivity::{build_edges, build_vert2face, read_counts};
@@ -203,9 +204,9 @@ fn validate_blocks(ctx: &GpuContext, n: u32, what: &str) -> Result<u32> {
     let blocks = blocks_for(n);
     let max = ctx.limits()?.max_compute_workgroups_per_dimension;
     if blocks > max {
-        return Err(WgMeshError::LimitExceeded(format!(
+        return Err(WgMeshError::LimitExceeded(ErrorDetail::new(format!(
             "simplify {what} requires {blocks} workgroups, exceeding max_compute_workgroups_per_dimension {max}"
-        )));
+        ))));
     }
     Ok(blocks)
 }
@@ -501,9 +502,9 @@ fn run_simplify_pass(
         passes.merge(vert2face.passes).merge(edges.passes);
 
         let edge_count = read_counts(pool, &edges.counts)?.edge_count;
-        let slot_count = face_count
-            .checked_mul(3)
-            .ok_or_else(|| WgMeshError::LimitExceeded("simplify edge slot overflow".to_owned()))?;
+        let slot_count = face_count.checked_mul(3).ok_or_else(|| {
+            WgMeshError::LimitExceeded(ErrorDetail::new("simplify edge slot overflow".to_owned()))
+        })?;
 
         (|| -> Result<PassOutcome> {
             let device = ctx.device()?;
@@ -1360,9 +1361,9 @@ fn simplify_impl(
         return Ok(GpuOpResult::new(make_empty_mesh(pool)?, PassStats::new()));
     }
     if input_face_count > u32::MAX / 3 {
-        return Err(WgMeshError::LimitExceeded(format!(
+        return Err(WgMeshError::LimitExceeded(ErrorDetail::new(format!(
             "face count {input_face_count} exceeds u32 edge-slot limits"
-        )));
+        ))));
     }
     let max_slots = input_face_count * 3;
     let max_items = max_slots.max(vertex_count).max(input_face_count);
@@ -1370,22 +1371,22 @@ fn simplify_impl(
     let buffer_limit = limits
         .max_buffer_size
         .min(limits.max_storage_buffer_binding_size);
-    let largest_vertex_buffer = u64::from(vertex_count)
-        .checked_mul(40)
-        .ok_or_else(|| WgMeshError::LimitExceeded("simplify buffer size overflow".to_owned()))?;
-    let largest_face_buffer = u64::from(input_face_count)
-        .checked_mul(16)
-        .ok_or_else(|| WgMeshError::LimitExceeded("simplify buffer size overflow".to_owned()))?;
-    let largest_slot_buffer = u64::from(max_slots)
-        .checked_mul(8)
-        .ok_or_else(|| WgMeshError::LimitExceeded("simplify buffer size overflow".to_owned()))?;
+    let largest_vertex_buffer = u64::from(vertex_count).checked_mul(40).ok_or_else(|| {
+        WgMeshError::LimitExceeded(ErrorDetail::new("simplify buffer size overflow".to_owned()))
+    })?;
+    let largest_face_buffer = u64::from(input_face_count).checked_mul(16).ok_or_else(|| {
+        WgMeshError::LimitExceeded(ErrorDetail::new("simplify buffer size overflow".to_owned()))
+    })?;
+    let largest_slot_buffer = u64::from(max_slots).checked_mul(8).ok_or_else(|| {
+        WgMeshError::LimitExceeded(ErrorDetail::new("simplify buffer size overflow".to_owned()))
+    })?;
     if largest_vertex_buffer > buffer_limit
         || largest_face_buffer > buffer_limit
         || largest_slot_buffer > buffer_limit
     {
-        return Err(WgMeshError::LimitExceeded(format!(
+        return Err(WgMeshError::LimitExceeded(ErrorDetail::new(format!(
             "simplify buffers exceed device limit {buffer_limit}"
-        )));
+        ))));
     }
 
     let mut persistent = PoolKeep::new();
@@ -1417,12 +1418,12 @@ fn simplify_impl(
 
         let target = options.target_faces();
         if (valid_faces as usize) <= target {
-            let positions = persistent
-                .take(cur_pos_idx)
-                .ok_or_else(|| WgMeshError::InternalError("simplify result missing".to_owned()))?;
-            let faces = persistent
-                .take(cur_face_idx)
-                .ok_or_else(|| WgMeshError::InternalError("simplify result missing".to_owned()))?;
+            let positions = persistent.take(cur_pos_idx).ok_or_else(|| {
+                WgMeshError::InternalError(ErrorDetail::new("simplify result missing".to_owned()))
+            })?;
+            let faces = persistent.take(cur_face_idx).ok_or_else(|| {
+                WgMeshError::InternalError(ErrorDetail::new("simplify result missing".to_owned()))
+            })?;
             let result = GpuMeshData::from_buffers(positions, faces, vertex_count, valid_faces)?;
             return Ok(GpuOpResult::new(result, passes));
         }
@@ -1551,12 +1552,12 @@ fn simplify_impl(
         )?;
         passes.merge(final_passes);
 
-        let positions = persistent
-            .take(cur_alt_pos_idx)
-            .ok_or_else(|| WgMeshError::InternalError("simplify result missing".to_owned()))?;
-        let faces = persistent
-            .take(cur_alt_face_idx)
-            .ok_or_else(|| WgMeshError::InternalError("simplify result missing".to_owned()))?;
+        let positions = persistent.take(cur_alt_pos_idx).ok_or_else(|| {
+            WgMeshError::InternalError(ErrorDetail::new("simplify result missing".to_owned()))
+        })?;
+        let faces = persistent.take(cur_alt_face_idx).ok_or_else(|| {
+            WgMeshError::InternalError(ErrorDetail::new("simplify result missing".to_owned()))
+        })?;
         let _ = (cur_pos_idx, cur_face_idx);
         let result =
             GpuMeshData::from_buffers(positions, faces, final_vertex_count, face_count_now)?;

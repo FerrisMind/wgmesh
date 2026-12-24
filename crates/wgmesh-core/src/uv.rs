@@ -6,6 +6,7 @@
 //! `validate` method reports malformed input as
 //! [`WgMeshError::InvalidInput`].
 
+use crate::error::ErrorDetail;
 use crate::error::{Result, WgMeshError};
 use crate::stats::OpStats;
 
@@ -1023,18 +1024,18 @@ impl UvUnwrapResult {
 
 fn validate_threshold(value: f32) -> Result<()> {
     if !value.is_finite() || !(0.0..=std::f32::consts::PI).contains(&value) {
-        return Err(WgMeshError::InvalidInput(format!(
+        return Err(WgMeshError::InvalidInput(ErrorDetail::new(format!(
             "threshold_cone_half_angle_rad must be finite and within [0, PI], got {value}"
-        )));
+        ))));
     }
     Ok(())
 }
 
 fn validate_nonnegative(name: &str, value: f32) -> Result<()> {
     if !value.is_finite() || value < 0.0 {
-        return Err(WgMeshError::InvalidInput(format!(
+        return Err(WgMeshError::InvalidInput(ErrorDetail::new(format!(
             "{name} must be finite and non-negative, got {value}"
-        )));
+        ))));
     }
     Ok(())
 }

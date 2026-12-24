@@ -26,11 +26,6 @@
 
 #![forbid(unsafe_code)]
 
-mod format;
-mod obj;
-mod ply;
-mod stl;
-
 use std::ffi::OsString;
 use std::fmt;
 use std::fs::{self, File, OpenOptions};
@@ -38,7 +33,12 @@ use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use wgmesh_core::{MeshData, Result, WgMeshError};
+use wgmesh_core::{ErrorDetail, MeshData, Result, WgMeshError};
+
+mod format;
+mod obj;
+mod ply;
+mod stl;
 
 pub use format::MeshFormat;
 pub use obj::ObjUvs;
@@ -85,21 +85,21 @@ impl std::error::Error for NamedIoError {
 
 /// Adds a sanitized file-name prefix to content and I/O errors.
 ///
-/// I/O errors retain their [`std::error::Error::source`] chain. Parse errors
-/// with structured payloads that cannot carry a message
-/// ([`WgMeshError::IndexOutOfBounds`]) are converted to
-/// [`WgMeshError::InvalidInput`] with the sanitized file name in the message.
+/// I/O errors retain their [`std::error::Error::source`] chain through
+/// [`NamedIoError`]. Message-carrying errors keep any preserved source while
+/// prefixing the sanitized file name. Parse errors with structured payloads
+/// that cannot carry a message ([`WgMeshError::IndexOutOfBounds`]) are
+/// converted to [`WgMeshError::InvalidInput`] with the sanitized file name in
+/// the message.
 fn with_file_name(error: WgMeshError, name: &str) -> WgMeshError {
     match error {
-        WgMeshError::InvalidInput(message) => {
-            WgMeshError::InvalidInput(format!("{name}: {message}"))
+        WgMeshError::InvalidInput(detail) => WgMeshError::InvalidInput(detail.with_prefix(name)),
+        WgMeshError::LimitExceeded(detail) => WgMeshError::LimitExceeded(detail.with_prefix(name)),
+        WgMeshError::IndexOutOfBounds { index, len } => {
+            WgMeshError::InvalidInput(ErrorDetail::new(format!(
+                "{name}: index {index} out of bounds for length {len}"
+            )))
         }
-        WgMeshError::LimitExceeded(message) => {
-            WgMeshError::LimitExceeded(format!("{name}: {message}"))
-        }
-        WgMeshError::IndexOutOfBounds { index, len } => WgMeshError::InvalidInput(format!(
-            "{name}: index {index} out of bounds for length {len}"
-        )),
         WgMeshError::IoError(source) => {
             let kind = source.kind();
             WgMeshError::IoError(io::Error::new(
@@ -124,10 +124,10 @@ fn read_bounded(path: &Path, name: &str) -> Result<Vec<u8>> {
         .map_err(|error| with_file_name(WgMeshError::IoError(error), name))?;
     if metadata.is_file() && metadata.len() > MAX_INPUT_BYTES {
         return Err(with_file_name(
-            WgMeshError::LimitExceeded(format!(
+            WgMeshError::LimitExceeded(ErrorDetail::new(format!(
                 "file size {} bytes exceeds maximum supported input size {MAX_INPUT_BYTES} bytes",
                 metadata.len()
-            )),
+            ))),
             name,
         ));
     }
@@ -139,9 +139,9 @@ fn read_bounded(path: &Path, name: &str) -> Result<Vec<u8>> {
         .map_err(|error| with_file_name(WgMeshError::IoError(error), name))?;
     if bytes.len() as u64 > MAX_INPUT_BYTES {
         return Err(with_file_name(
-            WgMeshError::LimitExceeded(format!(
+            WgMeshError::LimitExceeded(ErrorDetail::new(format!(
                 "file content exceeds maximum supported input size {MAX_INPUT_BYTES} bytes"
-            )),
+            ))),
             name,
         ));
     }
@@ -214,9 +214,9 @@ fn unique_backup_sibling(parent: &Path, target_name: &std::ffi::OsStr) -> io::Re
 /// atomic and replaces the target directly.
 fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
     let name = file_name(path);
-    let target_name = path
-        .file_name()
-        .ok_or_else(|| WgMeshError::InvalidInput(format!("{name}: path has no file name")))?;
+    let target_name = path.file_name().ok_or_else(|| {
+        WgMeshError::InvalidInput(ErrorDetail::new(format!("{name}: path has no file name")))
+    })?;
     if let Ok(metadata) = fs::symlink_metadata(path)
         && metadata.is_dir()
     {
@@ -322,10 +322,10 @@ fn replace_after_rename_failure(
 pub fn load_mesh(path: impl AsRef<Path>) -> Result<MeshData> {
     let path = path.as_ref();
     let format = MeshFormat::from_path(path).ok_or_else(|| {
-        WgMeshError::InvalidInput(format!(
+        WgMeshError::InvalidInput(ErrorDetail::new(format!(
             "unsupported or missing mesh file extension for {}",
             file_name(path)
-        ))
+        )))
     })?;
     load_mesh_with_format(path, format)
 }
@@ -400,10 +400,10 @@ pub fn write_mesh(mesh: &MeshData, format: MeshFormat) -> Result<Vec<u8>> {
 pub fn save_mesh(path: impl AsRef<Path>, mesh: &MeshData) -> Result<()> {
     let path = path.as_ref();
     let format = MeshFormat::from_path(path).ok_or_else(|| {
-        WgMeshError::InvalidInput(format!(
+        WgMeshError::InvalidInput(ErrorDetail::new(format!(
             "unsupported or missing mesh file extension for {}",
             file_name(path)
-        ))
+        )))
     })?;
     save_mesh_with_format(path, mesh, format)
 }

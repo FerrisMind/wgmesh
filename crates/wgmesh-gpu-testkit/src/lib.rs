@@ -1,6 +1,6 @@
 //! Headless wgpu test harness for WgMesh.
 
-use wgmesh_core::{Result, WgMeshError};
+use wgmesh_core::{ErrorDetail, Result, WgMeshError};
 
 /// Environment variable selecting the test backend mask.
 pub const TEST_BACKEND_ENV: &str = "WGMESH_TEST_BACKEND";
@@ -78,9 +78,9 @@ pub fn parse_test_backends(spec: &str) -> Result<wgpu::Backends> {
             "metal" => wgpu::Backends::METAL,
             "primary" => wgpu::Backends::PRIMARY,
             _ => {
-                return Err(WgMeshError::InvalidInput(format!(
+                return Err(WgMeshError::InvalidInput(ErrorDetail::new(format!(
                     "unknown {TEST_BACKEND_ENV} backend {token:?}; expected vulkan, dx12, metal or primary"
-                )));
+                ))));
             }
         };
         backends |= backend;
@@ -96,10 +96,15 @@ fn read_env(name: &str) -> Result<Option<String>> {
     match std::env::var(name) {
         Ok(value) => Ok(Some(value)),
         Err(std::env::VarError::NotPresent) => Ok(None),
-        Err(std::env::VarError::NotUnicode(_)) => Err(WgMeshError::InvalidInput(format!(
-            "{name} is not valid UTF-8"
-        ))),
+        Err(error @ std::env::VarError::NotUnicode(_)) => Err(env_error(name, error)),
     }
+}
+
+fn env_error(name: &str, error: std::env::VarError) -> WgMeshError {
+    WgMeshError::InvalidInput(ErrorDetail::with_source(
+        format!("{name} is not valid UTF-8"),
+        error,
+    ))
 }
 
 fn select_adapter_index<'a>(
@@ -118,13 +123,13 @@ fn select_adapter_index<'a>(
         }
     }
     match (matched, selected) {
-        (0, _) => Err(WgMeshError::NoAdapter(format!(
+        (0, _) => Err(WgMeshError::NoAdapter(ErrorDetail::new(format!(
             "no adapter name contains {filter:?}"
-        ))),
+        )))),
         (1, Some(index)) => Ok(index),
-        _ => Err(WgMeshError::NoAdapter(format!(
+        _ => Err(WgMeshError::NoAdapter(ErrorDetail::new(format!(
             "adapter name filter {filter:?} matched {matched} adapters; require exactly one"
-        ))),
+        )))),
     }
 }
 
@@ -176,7 +181,9 @@ impl TestGpu {
                 compatible_surface: None,
                 apply_limit_buckets: false,
             }))
-            .map_err(|err| WgMeshError::NoAdapter(err.to_string()))?,
+            .map_err(|err| {
+                WgMeshError::NoAdapter(ErrorDetail::with_source(err.to_string(), err))
+            })?,
             Some(filter) => {
                 let adapters = pollster::block_on(instance.enumerate_adapters(selection.backends));
                 let names: Vec<String> = adapters
@@ -185,7 +192,9 @@ impl TestGpu {
                     .collect();
                 let index = select_adapter_index(names.iter().map(String::as_str), filter)?;
                 adapters.into_iter().nth(index).ok_or_else(|| {
-                    WgMeshError::NoAdapter("selected adapter disappeared".to_owned())
+                    WgMeshError::NoAdapter(ErrorDetail::new(
+                        "selected adapter disappeared".to_owned(),
+                    ))
                 })?
             }
         };
@@ -195,9 +204,9 @@ impl TestGpu {
             .flags
             .contains(wgpu::DownlevelFlags::COMPUTE_SHADERS)
         {
-            return Err(WgMeshError::BackendUnsupported(
+            return Err(WgMeshError::BackendUnsupported(ErrorDetail::new(
                 "adapter does not support compute shaders".to_owned(),
-            ));
+            )));
         }
 
         let adapter_info = adapter.get_info();
@@ -205,7 +214,7 @@ impl TestGpu {
             label: Some("wgmesh-gpu-testkit"),
             ..Default::default()
         }))
-        .map_err(|err| WgMeshError::DeviceLost(err.to_string()))?;
+        .map_err(|err| WgMeshError::DeviceLost(ErrorDetail::with_source(err.to_string(), err)))?;
 
         Ok(Self {
             adapter_info,

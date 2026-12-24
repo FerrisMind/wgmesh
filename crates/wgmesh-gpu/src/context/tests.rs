@@ -1,4 +1,5 @@
 use super::*;
+use wgmesh_core::ErrorDetail;
 
 #[test]
 fn power_preference_maps_adapter_preference() {
@@ -64,16 +65,16 @@ fn cpu_context_debug_reports_backends() {
 #[test]
 fn gpu_unavailability_classification() {
     assert!(is_gpu_unavailable(&WgMeshError::NoAdapter(
-        "none".to_owned()
+        ErrorDetail::new("none".to_owned())
     )));
     assert!(is_gpu_unavailable(&WgMeshError::BackendUnsupported(
-        "none".to_owned()
+        ErrorDetail::new("none".to_owned())
     )));
     assert!(is_gpu_unavailable(&WgMeshError::DeviceLost(
-        "lost".to_owned()
+        ErrorDetail::new("lost".to_owned())
     )));
     assert!(!is_gpu_unavailable(&WgMeshError::InternalError(
-        "internal".to_owned()
+        ErrorDetail::new("internal".to_owned())
     )));
 }
 

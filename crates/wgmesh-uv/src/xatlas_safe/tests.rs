@@ -852,3 +852,31 @@ fn multiple_admitted_meshes_each_report_at_least_one_chart() {
         assert!(!mesh.vertices.is_empty());
     }
 }
+
+#[test]
+fn add_mesh_error_mapping_is_explicit_and_has_no_source() {
+    let cases = [
+        (AddMeshError::Error, "xatlas failed to accept the mesh"),
+        (
+            AddMeshError::IndexOutOfRange,
+            "xatlas rejected a face index outside the vertex buffer",
+        ),
+        (
+            AddMeshError::InvalidFaceVertexCount,
+            "xatlas rejected an invalid face vertex count",
+        ),
+        (
+            AddMeshError::InvalidIndexCount,
+            "xatlas rejected an index count not divisible by 3",
+        ),
+    ];
+    for (upstream, message) in cases {
+        let error = map_add_mesh_error(upstream);
+        assert!(matches!(error, WgMeshError::XatlasError(_)), "{error:?}");
+        assert_eq!(error.to_string(), format!("xatlas error: {message}"));
+        assert!(
+            std::error::Error::source(&error).is_none(),
+            "AddMeshError does not implement std::error::Error"
+        );
+    }
+}

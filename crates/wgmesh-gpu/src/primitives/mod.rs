@@ -1,5 +1,6 @@
 //! GPU building blocks implemented in WGSL with no external runtime.
 
+use wgmesh_core::ErrorDetail;
 pub mod compact;
 pub mod csr_build;
 pub mod hash_table;
@@ -27,7 +28,9 @@ pub(crate) fn workgroup_count(items: u32) -> u32 {
 /// Convert a slice length to `u32`, rejecting sizes that cannot be addressed by WGSL indices.
 pub(crate) fn validate_len(len: usize) -> wgmesh_core::Result<u32> {
     u32::try_from(len).map_err(|_| {
-        wgmesh_core::WgMeshError::InvalidInput(format!("length {len} exceeds u32 index range"))
+        wgmesh_core::WgMeshError::InvalidInput(ErrorDetail::new(format!(
+            "length {len} exceeds u32 index range"
+        )))
     })
 }
 

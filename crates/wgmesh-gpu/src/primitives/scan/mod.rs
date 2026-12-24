@@ -5,6 +5,7 @@
 //! pass that adds block offsets (and the original value for inclusive scans).
 
 use bytemuck::{Pod, Zeroable};
+use wgmesh_core::ErrorDetail;
 use wgmesh_core::{Result, WgMeshError};
 
 use super::{validate_len, workgroup_count};
@@ -159,9 +160,9 @@ fn validate_blocks(ctx: &GpuContext, n: u32) -> Result<u32> {
     let blocks = workgroup_count(n);
     let max = ctx.limits()?.max_compute_workgroups_per_dimension;
     if blocks > max {
-        return Err(WgMeshError::LimitExceeded(format!(
+        return Err(WgMeshError::LimitExceeded(ErrorDetail::new(format!(
             "scan requires {blocks} workgroups, exceeding max_compute_workgroups_per_dimension {max}"
-        )));
+        ))));
     }
     Ok(blocks)
 }

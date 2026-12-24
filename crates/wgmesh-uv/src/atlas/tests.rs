@@ -1,5 +1,36 @@
 use super::*;
 
+#[test]
+fn add_mesh_errors_map_to_explicit_messages_without_source() {
+    let cases = [
+        (
+            xatlas_rs_v2::AddMeshError::IndexOutOfRange,
+            "UV unwrap rejected a face index outside the vertex buffer (xatlas)",
+        ),
+        (
+            xatlas_rs_v2::AddMeshError::InvalidIndexCount,
+            "UV unwrap needs a triangle index count divisible by 3 (xatlas)",
+        ),
+        (
+            xatlas_rs_v2::AddMeshError::InvalidFaceVertexCount,
+            "UV unwrap rejected an invalid face vertex count (xatlas)",
+        ),
+        (
+            xatlas_rs_v2::AddMeshError::Error,
+            "xatlas failed to accept the mesh",
+        ),
+    ];
+    for (upstream, message) in cases {
+        let error = map_add_mesh_error(upstream);
+        assert!(matches!(error, WgMeshError::XatlasError(_)), "{error:?}");
+        assert_eq!(error.to_string(), format!("xatlas error: {message}"));
+        assert!(
+            std::error::Error::source(&error).is_none(),
+            "AddMeshError is not a std::error::Error and must not fake a source"
+        );
+    }
+}
+
 /// Unit cube: 8 vertices, 12 triangles, outward winding.
 fn cube() -> (Vec<[f32; 3]>, Vec<u32>) {
     let vertices: Vec<[f32; 3]> = [

@@ -6,6 +6,7 @@
 //! result always lands in `keys_a`/`values_a`.
 
 use bytemuck::{Pod, Zeroable};
+use wgmesh_core::ErrorDetail;
 use wgmesh_core::{Result, WgMeshError};
 
 use super::{validate_len, workgroup_count};
@@ -196,11 +197,11 @@ pub fn radix_sort_pairs_u32(
     values: &[u32],
 ) -> Result<(Vec<u32>, Vec<u32>)> {
     if keys.len() != values.len() {
-        return Err(WgMeshError::InvalidInput(format!(
+        return Err(WgMeshError::InvalidInput(ErrorDetail::new(format!(
             "keys length {} does not match values length {}",
             keys.len(),
             values.len()
-        )));
+        ))));
     }
     let n = validate_len(keys.len())?;
     if n == 0 {
@@ -429,9 +430,9 @@ fn validate_blocks(ctx: &GpuContext, n: u32) -> Result<u32> {
     let blocks = workgroup_count(n);
     let max = ctx.limits()?.max_compute_workgroups_per_dimension;
     if blocks > max {
-        return Err(WgMeshError::LimitExceeded(format!(
+        return Err(WgMeshError::LimitExceeded(ErrorDetail::new(format!(
             "radix sort requires {blocks} workgroups, exceeding max_compute_workgroups_per_dimension {max}"
-        )));
+        ))));
     }
     Ok(blocks)
 }

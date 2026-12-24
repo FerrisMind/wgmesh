@@ -2,6 +2,7 @@
 
 use clap::Args;
 use serde::Serialize;
+use wgmesh::ErrorDetail;
 use wgmesh::io::load_mesh;
 use wgmesh::{
     Backend, FillHolesOptions, GpuContext, Mesh, OpStats, RemoveDegenerateOptions,
@@ -201,9 +202,9 @@ pub fn run(global: &GlobalArgs, requested: Backend, args: CleanArgs) -> Result<(
 
 fn build_stages(args: &CleanArgs) -> Result<Vec<StageKind>> {
     if args.repair_non_manifold_edges && args.remove_non_manifold_faces {
-        return Err(WgMeshError::InvalidInput(
-            "--repair-non-manifold-edges conflicts with --remove-non-manifold-faces".into(),
-        ));
+        return Err(WgMeshError::InvalidInput(ErrorDetail::new(
+            "--repair-non-manifold-edges conflicts with --remove-non-manifold-faces",
+        )));
     }
     let mut stages = Vec::new();
     if args.remove_duplicate_faces {

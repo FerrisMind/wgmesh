@@ -6,7 +6,7 @@
 //! three components are meaningful; the fourth component is zero padding that
 //! is stripped when reading the mesh back to [`MeshData`].
 
-use wgmesh_core::{MeshData, Result, WgMeshError};
+use wgmesh_core::{ErrorDetail, MeshData, Result, WgMeshError};
 
 use super::wgsl::{FACE_COMPONENTS, VERTEX_COMPONENTS};
 use crate::GpuContext;
@@ -53,16 +53,16 @@ pub(crate) fn validate_storage_buffer_len(
     what: &str,
 ) -> Result<()> {
     if bytes > limits.max_buffer_size {
-        return Err(WgMeshError::LimitExceeded(format!(
+        return Err(WgMeshError::LimitExceeded(ErrorDetail::new(format!(
             "{what} buffer requires {bytes} bytes, exceeding max_buffer_size {}",
             limits.max_buffer_size
-        )));
+        ))));
     }
     if bytes > limits.max_storage_buffer_binding_size {
-        return Err(WgMeshError::LimitExceeded(format!(
+        return Err(WgMeshError::LimitExceeded(ErrorDetail::new(format!(
             "{what} buffer requires {bytes} bytes, exceeding max_storage_buffer_binding_size {}",
             limits.max_storage_buffer_binding_size
-        )));
+        ))));
     }
     Ok(())
 }
@@ -78,10 +78,10 @@ pub(crate) fn validate_storage_buffer_len(
 /// Returns [`WgMeshError::LimitExceeded`] when `bytes` exceeds `max_buffer_size`.
 pub(crate) fn validate_staging_buffer_len(bytes: u64, limits: &wgpu::Limits) -> Result<()> {
     if bytes > limits.max_buffer_size {
-        return Err(WgMeshError::LimitExceeded(format!(
+        return Err(WgMeshError::LimitExceeded(ErrorDetail::new(format!(
             "readback staging buffer requires {bytes} bytes, exceeding max_buffer_size {}",
             limits.max_buffer_size
-        )));
+        ))));
     }
     Ok(())
 }
@@ -110,14 +110,14 @@ pub(crate) fn validate_buffer_lengths(
         u64::from(face_count) * FACE_BYTES
     };
     if position_bytes < required_positions {
-        return Err(WgMeshError::InvalidInput(format!(
+        return Err(WgMeshError::InvalidInput(ErrorDetail::new(format!(
             "position buffer has {position_bytes} bytes, but {vertex_count} vertices require {required_positions}"
-        )));
+        ))));
     }
     if face_bytes < required_faces {
-        return Err(WgMeshError::InvalidInput(format!(
+        return Err(WgMeshError::InvalidInput(ErrorDetail::new(format!(
             "face buffer has {face_bytes} bytes, but {face_count} faces require {required_faces}"
-        )));
+        ))));
     }
     Ok(())
 }
@@ -173,16 +173,16 @@ impl GpuMeshData {
     pub fn upload(ctx: &GpuContext, data: &MeshData) -> Result<Self> {
         data.validate()?;
         let vertex_count = u32::try_from(data.num_vertices()).map_err(|_| {
-            WgMeshError::LimitExceeded(format!(
+            WgMeshError::LimitExceeded(ErrorDetail::new(format!(
                 "vertex count {} exceeds u32 limits",
                 data.num_vertices()
-            ))
+            )))
         })?;
         let face_count = u32::try_from(data.num_faces()).map_err(|_| {
-            WgMeshError::LimitExceeded(format!(
+            WgMeshError::LimitExceeded(ErrorDetail::new(format!(
                 "face count {} exceeds u32 limits",
                 data.num_faces()
-            ))
+            )))
         })?;
 
         let device = ctx.device()?;
@@ -320,7 +320,9 @@ impl GpuMeshData {
 
         with_mapped_read(device, &staging, total_bytes, |bytes| {
             let vertex_len = usize::try_from(vertex_bytes).map_err(|_| {
-                WgMeshError::LimitExceeded("vertex readback byte length overflows usize".into())
+                WgMeshError::LimitExceeded(ErrorDetail::new(
+                    "vertex readback byte length overflows usize",
+                ))
             })?;
             let positions = decode_positions(&bytes[..vertex_len]);
             let faces = decode_faces(&bytes[vertex_len..]);

@@ -1,6 +1,7 @@
 //! Explicit unsupported stubs for commands reserved for future milestones.
 
 use clap::Args;
+use wgmesh::ErrorDetail;
 use wgmesh::{Result, WgMeshError};
 
 /// Arguments accepted by reserved commands.
@@ -25,7 +26,7 @@ pub struct StubArgs {
 /// Always returns [`WgMeshError::BackendUnsupported`] with the milestone
 /// message; the binary maps it to exit status 1.
 pub fn unsupported(command: &'static str) -> Result<()> {
-    Err(WgMeshError::BackendUnsupported(format!(
+    Err(WgMeshError::BackendUnsupported(ErrorDetail::new(format!(
         "{command} is not implemented in this milestone"
-    )))
+    ))))
 }

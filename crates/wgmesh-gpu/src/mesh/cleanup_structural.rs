@@ -30,6 +30,7 @@
 //! `u64`/`f64`, no floating-point atomics and no CPU-side graph work are used.
 
 use bytemuck::{Pod, Zeroable};
+use wgmesh_core::ErrorDetail;
 use wgmesh_core::{FillHolesOptions, Result, WgMeshError};
 
 use super::connectivity::{GpuConnectivity, build_components, build_connectivity, read_counts};
@@ -94,9 +95,9 @@ fn validate_blocks(ctx: &GpuContext, n: u32, what: &str) -> Result<u32> {
 fn validate_workgroups(ctx: &GpuContext, workgroups: u32, what: &str) -> Result<()> {
     let max = ctx.limits()?.max_compute_workgroups_per_dimension;
     if workgroups > max {
-        return Err(WgMeshError::LimitExceeded(format!(
+        return Err(WgMeshError::LimitExceeded(ErrorDetail::new(format!(
             "mesh {what} requires {workgroups} workgroups, exceeding max_compute_workgroups_per_dimension {max}"
-        )));
+        ))));
     }
     Ok(())
 }
@@ -431,9 +432,9 @@ impl super::GpuExecutor {
             let positions_capacity = u64::from(vertex_count) + u64::from(loop_count);
             let faces_capacity = u64::from(valid.count) + u64::from(loop_edge_count);
             if positions_capacity > u64::from(u32::MAX) || faces_capacity > u64::from(u32::MAX) {
-                return Err(WgMeshError::LimitExceeded(
+                return Err(WgMeshError::LimitExceeded(ErrorDetail::new(
                     "hole-filled mesh element count exceeds u32 limits".to_owned(),
-                ));
+                )));
             }
             if loop_count > 0 {
                 validate_workgroups(&ctx, loop_count, "hole loop reduction").and_then(|_| {
@@ -642,12 +643,13 @@ impl super::GpuExecutor {
             }
 
             let output_vertices = vertex_count.checked_add(selected_count).ok_or_else(|| {
-                WgMeshError::LimitExceeded("hole vertex count overflow".to_owned())
+                WgMeshError::LimitExceeded(ErrorDetail::new(
+                    "hole vertex count overflow".to_owned(),
+                ))
             })?;
-            let output_faces = valid
-                .count
-                .checked_add(fan_face_count)
-                .ok_or_else(|| WgMeshError::LimitExceeded("hole face count overflow".to_owned()))?;
+            let output_faces = valid.count.checked_add(fan_face_count).ok_or_else(|| {
+                WgMeshError::LimitExceeded(ErrorDetail::new("hole face count overflow".to_owned()))
+            })?;
             temps.untrack(&positions_out);
             temps.untrack(&faces_out);
             let out =
@@ -696,14 +698,13 @@ impl super::GpuExecutor {
         }
         let mut temps = Temps::new(pool);
         temps.track(BufferKind::Storage, &valid.faces);
-        let corner_count = valid
-            .count
-            .checked_mul(3)
-            .ok_or_else(|| WgMeshError::LimitExceeded("corner count overflow".to_owned()))?;
+        let corner_count = valid.count.checked_mul(3).ok_or_else(|| {
+            WgMeshError::LimitExceeded(ErrorDetail::new("corner count overflow".to_owned()))
+        })?;
         if corner_count > u32::MAX / 2 {
-            return Err(WgMeshError::LimitExceeded(
+            return Err(WgMeshError::LimitExceeded(ErrorDetail::new(
                 "corner count exceeds pair packing limits".to_owned(),
-            ));
+            )));
         }
 
         let mut connectivity: Option<GpuConnectivity> = None;
@@ -723,7 +724,9 @@ impl super::GpuExecutor {
                 .manifold_face_adj_count
                 .checked_mul(2)
                 .ok_or_else(|| {
-                    WgMeshError::LimitExceeded("corner pair count overflow".to_owned())
+                    WgMeshError::LimitExceeded(ErrorDetail::new(
+                        "corner pair count overflow".to_owned(),
+                    ))
                 })?;
             let pair_blocks = validate_blocks(&ctx, corner_count, "corner pairs")?;
             let corner_blocks = validate_blocks(&ctx, corner_count, "corner first")?;
@@ -941,14 +944,13 @@ impl super::GpuExecutor {
         }
         let mut temps = Temps::new(pool);
         temps.track(BufferKind::Storage, &valid.faces);
-        let corner_count = valid
-            .count
-            .checked_mul(3)
-            .ok_or_else(|| WgMeshError::LimitExceeded("corner count overflow".to_owned()))?;
+        let corner_count = valid.count.checked_mul(3).ok_or_else(|| {
+            WgMeshError::LimitExceeded(ErrorDetail::new("corner count overflow".to_owned()))
+        })?;
         if corner_count > u32::MAX / 2 {
-            return Err(WgMeshError::LimitExceeded(
+            return Err(WgMeshError::LimitExceeded(ErrorDetail::new(
                 "corner count exceeds parity packing limits".to_owned(),
-            ));
+            )));
         }
 
         let mut connectivity: Option<GpuConnectivity> = None;

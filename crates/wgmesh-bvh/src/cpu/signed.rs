@@ -42,6 +42,7 @@
 //! [`MeshBvh`]: super::MeshBvh
 //! [`MeshBvh::closest_point`]: super::MeshBvh::closest_point
 
+use wgmesh_core::ErrorDetail;
 use wgmesh_core::{Result, SignedDistanceMode, WgMeshError};
 
 use super::{
@@ -167,9 +168,9 @@ impl<'a> MeshBvh<'a> {
         stack: &mut Vec<u32>,
     ) -> Result<super::ClosestQuery> {
         self.query(point, None, stack).ok_or_else(|| {
-            WgMeshError::InternalError(
+            WgMeshError::InternalError(ErrorDetail::new(
                 "closest-point traversal found no triangle in a non-empty bvh".to_owned(),
-            )
+            ))
         })
     }
 

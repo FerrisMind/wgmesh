@@ -1,6 +1,7 @@
 //! Reusable GPU buffer pool with upload/readback helpers.
 
 use std::collections::BTreeMap;
+use wgmesh_core::ErrorDetail;
 
 use bytemuck::Pod;
 use wgmesh_core::{Result, WgMeshError};
@@ -59,30 +60,32 @@ fn aligned_size(size: u64) -> Result<u64> {
         return Ok(ALIGNMENT);
     }
     size.checked_next_multiple_of(ALIGNMENT).ok_or_else(|| {
-        WgMeshError::LimitExceeded(format!("buffer size {size} overflows alignment rounding"))
+        WgMeshError::LimitExceeded(ErrorDetail::new(format!(
+            "buffer size {size} overflows alignment rounding"
+        )))
     })
 }
 
 /// Validate an aligned buffer size against the device limits for `kind`.
 fn check_size(kind: BufferKind, aligned: u64, limits: &wgpu::Limits) -> Result<()> {
     if aligned > limits.max_buffer_size {
-        return Err(WgMeshError::LimitExceeded(format!(
+        return Err(WgMeshError::LimitExceeded(ErrorDetail::new(format!(
             "buffer size {aligned} exceeds max_buffer_size {}",
             limits.max_buffer_size
-        )));
+        ))));
     }
     match kind {
         BufferKind::Storage if aligned > limits.max_storage_buffer_binding_size => {
-            Err(WgMeshError::LimitExceeded(format!(
+            Err(WgMeshError::LimitExceeded(ErrorDetail::new(format!(
                 "buffer size {aligned} exceeds max_storage_buffer_binding_size {}",
                 limits.max_storage_buffer_binding_size
-            )))
+            ))))
         }
         BufferKind::Uniform if aligned > limits.max_uniform_buffer_binding_size => {
-            Err(WgMeshError::LimitExceeded(format!(
+            Err(WgMeshError::LimitExceeded(ErrorDetail::new(format!(
                 "buffer size {aligned} exceeds max_uniform_buffer_binding_size {}",
                 limits.max_uniform_buffer_binding_size
-            )))
+            ))))
         }
         _ => Ok(()),
     }
@@ -218,21 +221,21 @@ impl BufferPool {
     pub fn upload<T: Pod>(&mut self, data: &[T]) -> Result<wgpu::Buffer> {
         let elem_size = std::mem::size_of::<T>();
         if elem_size == 0 {
-            return Err(WgMeshError::InvalidInput(
+            return Err(WgMeshError::InvalidInput(ErrorDetail::new(
                 "cannot upload a zero-sized type".to_owned(),
-            ));
+            )));
         }
         if elem_size.checked_mul(data.len()).is_none() {
-            return Err(WgMeshError::InvalidInput(
+            return Err(WgMeshError::InvalidInput(ErrorDetail::new(
                 "upload byte length overflows usize".to_owned(),
-            ));
+            )));
         }
         let bytes = bytemuck::cast_slice(data);
         if !bytes.len().is_multiple_of(ALIGNMENT as usize) {
-            return Err(WgMeshError::InvalidInput(format!(
+            return Err(WgMeshError::InvalidInput(ErrorDetail::new(format!(
                 "upload byte length {} is not a multiple of {ALIGNMENT}",
                 bytes.len()
-            )));
+            ))));
         }
         self.upload_bytes(BufferKind::Storage, bytes)
     }
@@ -243,9 +246,9 @@ impl BufferPool {
     /// Same as [`BufferPool::upload`].
     pub fn upload_uniform<T: Pod>(&mut self, params: &T) -> Result<wgpu::Buffer> {
         if std::mem::size_of::<T>() == 0 {
-            return Err(WgMeshError::InvalidInput(
+            return Err(WgMeshError::InvalidInput(ErrorDetail::new(
                 "cannot upload a zero-sized type".to_owned(),
-            ));
+            )));
         }
         self.upload_bytes(BufferKind::Uniform, bytemuck::bytes_of(params))
     }
@@ -261,10 +264,10 @@ impl BufferPool {
     /// mapped wgpu errors from buffer creation/write.
     pub fn upload_bytes(&mut self, kind: BufferKind, bytes: &[u8]) -> Result<wgpu::Buffer> {
         if !bytes.len().is_multiple_of(ALIGNMENT as usize) {
-            return Err(WgMeshError::InvalidInput(format!(
+            return Err(WgMeshError::InvalidInput(ErrorDetail::new(format!(
                 "upload byte length {} is not a multiple of {ALIGNMENT}",
                 bytes.len()
-            )));
+            ))));
         }
         let buffer = if bytes.is_empty() {
             self.acquire_exact(kind, 0)?
@@ -294,29 +297,31 @@ impl BufferPool {
     pub fn readback<T: Pod>(&mut self, buffer: &wgpu::Buffer, len: usize) -> Result<Vec<T>> {
         let elem_size = std::mem::size_of::<T>();
         if elem_size == 0 {
-            return Err(WgMeshError::InvalidInput(
+            return Err(WgMeshError::InvalidInput(ErrorDetail::new(
                 "cannot read back a zero-sized type".to_owned(),
-            ));
+            )));
         }
         if std::mem::align_of::<T>() > ALIGNMENT as usize {
-            return Err(WgMeshError::InvalidInput(format!(
+            return Err(WgMeshError::InvalidInput(ErrorDetail::new(format!(
                 "type alignment {} exceeds buffer alignment {ALIGNMENT}",
                 std::mem::align_of::<T>()
-            )));
+            ))));
         }
         if len == 0 {
             return Ok(Vec::new());
         }
         let byte_len = len.checked_mul(elem_size).ok_or_else(|| {
-            WgMeshError::InvalidInput("readback byte length overflows usize".to_owned())
+            WgMeshError::InvalidInput(ErrorDetail::new(
+                "readback byte length overflows usize".to_owned(),
+            ))
         })?;
         self.readback_raw(buffer, byte_len, |bytes| {
             bytemuck::try_cast_slice::<u8, T>(bytes)
                 .map(<[T]>::to_vec)
                 .map_err(|err| {
-                    WgMeshError::InternalError(format!(
+                    WgMeshError::InternalError(ErrorDetail::new(format!(
                         "readback bytes cannot be reinterpreted as target type: {err}"
-                    ))
+                    )))
                 })
         })
     }
@@ -348,46 +353,52 @@ impl BufferPool {
     ) -> Result<(Vec<T>, Vec<T>)> {
         let elem_size = std::mem::size_of::<T>();
         if elem_size == 0 {
-            return Err(WgMeshError::InvalidInput(
+            return Err(WgMeshError::InvalidInput(ErrorDetail::new(
                 "cannot read back a zero-sized type".to_owned(),
-            ));
-        }
-        if std::mem::align_of::<T>() > ALIGNMENT as usize {
-            return Err(WgMeshError::InvalidInput(format!(
-                "type alignment {} exceeds buffer alignment {ALIGNMENT}",
-                std::mem::align_of::<T>()
             )));
         }
+        if std::mem::align_of::<T>() > ALIGNMENT as usize {
+            return Err(WgMeshError::InvalidInput(ErrorDetail::new(format!(
+                "type alignment {} exceeds buffer alignment {ALIGNMENT}",
+                std::mem::align_of::<T>()
+            ))));
+        }
         let first_bytes = first_len.checked_mul(elem_size).ok_or_else(|| {
-            WgMeshError::InvalidInput("readback byte length overflows usize".to_owned())
+            WgMeshError::InvalidInput(ErrorDetail::new(
+                "readback byte length overflows usize".to_owned(),
+            ))
         })?;
         let second_bytes = second_len.checked_mul(elem_size).ok_or_else(|| {
-            WgMeshError::InvalidInput("readback byte length overflows usize".to_owned())
+            WgMeshError::InvalidInput(ErrorDetail::new(
+                "readback byte length overflows usize".to_owned(),
+            ))
         })?;
         let first_bytes_u64 = u64::try_from(first_bytes).map_err(|_| {
-            WgMeshError::InvalidInput(format!("readback length {first_bytes} does not fit in u64"))
+            WgMeshError::InvalidInput(ErrorDetail::new(format!(
+                "readback length {first_bytes} does not fit in u64"
+            )))
         })?;
         let second_bytes_u64 = u64::try_from(second_bytes).map_err(|_| {
-            WgMeshError::InvalidInput(format!(
+            WgMeshError::InvalidInput(ErrorDetail::new(format!(
                 "readback length {second_bytes} does not fit in u64"
-            ))
+            )))
         })?;
         for (len, size, buffer, bytes) in [
             (first_len, elem_size, first, first_bytes_u64),
             (second_len, elem_size, second, second_bytes_u64),
         ] {
             if !bytes.is_multiple_of(ALIGNMENT) {
-                return Err(WgMeshError::InvalidInput(format!(
+                return Err(WgMeshError::InvalidInput(ErrorDetail::new(format!(
                     "readback length {} is not a multiple of {ALIGNMENT}",
                     len * size
-                )));
+                ))));
             }
             if bytes > buffer.size() {
-                return Err(WgMeshError::InvalidInput(format!(
+                return Err(WgMeshError::InvalidInput(ErrorDetail::new(format!(
                     "readback length {} exceeds buffer size {}",
                     len * size,
                     buffer.size()
-                )));
+                ))));
             }
         }
         if first_bytes == 0 && second_bytes == 0 {
@@ -396,7 +407,9 @@ impl BufferPool {
         let total_u64 = first_bytes_u64
             .checked_add(second_bytes_u64)
             .ok_or_else(|| {
-                WgMeshError::LimitExceeded("combined readback size overflows u64".to_owned())
+                WgMeshError::LimitExceeded(ErrorDetail::new(
+                    "combined readback size overflows u64".to_owned(),
+                ))
             })?;
         if total_u64 > self.limits.max_buffer_size {
             // A combined staging buffer would exceed the device limit even though each output
@@ -406,7 +419,9 @@ impl BufferPool {
             return Ok((first, second));
         }
         let total = usize::try_from(total_u64).map_err(|_| {
-            WgMeshError::LimitExceeded("combined readback size overflows usize".to_owned())
+            WgMeshError::LimitExceeded(ErrorDetail::new(
+                "combined readback size overflows usize".to_owned(),
+            ))
         })?;
         let staging = self.acquire(BufferKind::StagingRead, total_u64)?;
         let copy_result = {
@@ -434,16 +449,16 @@ impl BufferPool {
                 let first = bytemuck::try_cast_slice::<u8, T>(&bytes[..first_bytes])
                     .map(<[T]>::to_vec)
                     .map_err(|err| {
-                        WgMeshError::InternalError(format!(
+                        WgMeshError::InternalError(ErrorDetail::new(format!(
                             "readback bytes cannot be reinterpreted as target type: {err}"
-                        ))
+                        )))
                     })?;
                 let second = bytemuck::try_cast_slice::<u8, T>(&bytes[first_bytes..total])
                     .map(<[T]>::to_vec)
                     .map_err(|err| {
-                        WgMeshError::InternalError(format!(
+                        WgMeshError::InternalError(ErrorDetail::new(format!(
                             "readback bytes cannot be reinterpreted as target type: {err}"
-                        ))
+                        )))
                     })?;
                 Ok((first, second))
             }),
@@ -460,18 +475,20 @@ impl BufferPool {
         decode: impl FnOnce(&[u8]) -> Result<T>,
     ) -> Result<T> {
         let len_u64 = u64::try_from(len).map_err(|_| {
-            WgMeshError::InvalidInput(format!("readback length {len} does not fit in u64"))
+            WgMeshError::InvalidInput(ErrorDetail::new(format!(
+                "readback length {len} does not fit in u64"
+            )))
         })?;
         if len_u64 > buffer.size() {
-            return Err(WgMeshError::InvalidInput(format!(
+            return Err(WgMeshError::InvalidInput(ErrorDetail::new(format!(
                 "readback length {len} exceeds buffer size {}",
                 buffer.size()
-            )));
+            ))));
         }
         if !len_u64.is_multiple_of(ALIGNMENT) {
-            return Err(WgMeshError::InvalidInput(format!(
+            return Err(WgMeshError::InvalidInput(ErrorDetail::new(format!(
                 "readback length {len} is not a multiple of {ALIGNMENT}"
-            )));
+            ))));
         }
         let staging = self.acquire(BufferKind::StagingRead, len_u64)?;
         let copy_result = {

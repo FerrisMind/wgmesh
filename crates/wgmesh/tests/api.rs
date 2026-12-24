@@ -56,7 +56,9 @@ fn shared_explicit_gpu_context() -> ExplicitGpuOutcome {
                 Ok(ctx) => ExplicitGpuOutcome::Ready(ctx),
                 Err(WgMeshError::NoAdapter(_)) => ExplicitGpuOutcome::NoAdapter,
                 Err(WgMeshError::BackendUnsupported(_)) => ExplicitGpuOutcome::BackendUnsupported,
-                Err(WgMeshError::DeviceLost(message)) => ExplicitGpuOutcome::DeviceLost(message),
+                Err(WgMeshError::DeviceLost(message)) => {
+                    ExplicitGpuOutcome::DeviceLost(message.to_string())
+                }
                 Err(err) => ExplicitGpuOutcome::Unexpected(err.to_string()),
             }
         })

@@ -1526,7 +1526,6 @@ dependencies = [
  "bytemuck",
  "serde",
  "serde_json",
- "thiserror",
 ]
 
 [[package]]

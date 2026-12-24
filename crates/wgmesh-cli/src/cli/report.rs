@@ -6,7 +6,7 @@ use std::path::Path;
 use std::time::Duration;
 
 use serde::Serialize;
-use wgmesh::{Backend, GpuContext, Mesh, OpStats, WgMeshError};
+use wgmesh::{Backend, ErrorDetail, GpuContext, Mesh, OpStats, WgMeshError};
 
 /// I/O error wrapper keeping the original source while adding a sanitized name.
 #[derive(Debug)]
@@ -73,8 +73,12 @@ pub fn io_error(name: &str, error: io::Error) -> WgMeshError {
 /// Returns [`WgMeshError::InternalError`] if serialization fails and
 /// [`WgMeshError::IoError`] if writing stdout fails.
 pub fn print_json<T: Serialize>(report: &T) -> Result<(), WgMeshError> {
-    let line = serde_json::to_string(report)
-        .map_err(|error| WgMeshError::InternalError(format!("failed to encode JSON: {error}")))?;
+    let line = serde_json::to_string(report).map_err(|error| {
+        WgMeshError::InternalError(ErrorDetail::with_source(
+            format!("failed to encode JSON: {error}"),
+            error,
+        ))
+    })?;
     let mut stdout = io::stdout().lock();
     writeln!(stdout, "{line}").map_err(|error| io_error("stdout", error))
 }
@@ -177,3 +181,6 @@ impl ContextOpStatsReport {
         }
     }
 }
+
+#[cfg(test)]
+mod tests;

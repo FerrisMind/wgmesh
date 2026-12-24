@@ -91,6 +91,34 @@ fn adapter_matching_is_unique_case_insensitive_substring() {
 }
 
 #[test]
+fn env_unicode_error_preserves_var_error_source() {
+    let upstream = std::env::VarError::NotUnicode(std::ffi::OsString::from("invalid"));
+    let error = env_error(TEST_BACKEND_ENV, upstream);
+    assert!(matches!(error, WgMeshError::InvalidInput(_)), "{error:?}");
+    assert_eq!(
+        error.to_string(),
+        format!("invalid input: {TEST_BACKEND_ENV} is not valid UTF-8")
+    );
+    let source = std::error::Error::source(&error).expect("VarError source is preserved");
+    assert!(matches!(
+        source.downcast_ref::<std::env::VarError>(),
+        Some(std::env::VarError::NotUnicode(_))
+    ));
+}
+
+#[test]
+fn empty_backend_selection_preserves_request_adapter_source() {
+    let selection = TestSelection::new(wgpu::Backends::empty(), None);
+    let error = match TestGpu::with_selection(&selection) {
+        Ok(_) => panic!("empty backend mask cannot provide an adapter"),
+        Err(error) => error,
+    };
+    assert!(matches!(error, WgMeshError::NoAdapter(_)), "{error:?}");
+    let source = std::error::Error::source(&error).expect("adapter source is preserved");
+    assert!(source.downcast_ref::<wgpu::RequestAdapterError>().is_some());
+}
+
+#[test]
 fn testkit_initializes_or_reports_explicit_skip() {
     match TestGpu::new(wgpu::Backends::PRIMARY) {
         Ok(gpu) => assert!(!gpu.adapter_info.name.is_empty()),

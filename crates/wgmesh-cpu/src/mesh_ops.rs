@@ -27,6 +27,7 @@
 
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::collections::VecDeque;
+use wgmesh_core::ErrorDetail;
 use wgmesh_core::{Result, SimplifyOptions, WgMeshError};
 
 /// Result of an edit that may add, drop, or reorder vertices.
@@ -109,17 +110,17 @@ pub fn compact_mesh(vertices: &[f32], faces: &[u32]) -> MeshEditResult {
 /// of three or when `face_mask.len()` does not equal the face count.
 pub fn remove_faces(vertices: &[f32], faces: &[u32], face_mask: &[bool]) -> Result<MeshEditResult> {
     if !faces.len().is_multiple_of(3) {
-        return Err(WgMeshError::InvalidInput(format!(
+        return Err(WgMeshError::InvalidInput(ErrorDetail::new(format!(
             "face slice length {} is not a multiple of 3",
             faces.len()
-        )));
+        ))));
     }
     let face_count = faces.len() / 3;
     if face_mask.len() != face_count {
-        return Err(WgMeshError::InvalidInput(format!(
+        return Err(WgMeshError::InvalidInput(ErrorDetail::new(format!(
             "face mask length {} does not match face count {face_count}",
             face_mask.len()
-        )));
+        ))));
     }
     let mut kept = Vec::with_capacity(faces.len());
     for (face, &removed) in faces.as_chunks::<3>().0.iter().zip(face_mask) {

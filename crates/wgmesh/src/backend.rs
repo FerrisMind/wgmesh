@@ -5,6 +5,7 @@
 //! uploaded, and otherwise stays on the CPU. Explicit [`Backend::Gpu`]
 //! requests require a GPU context and never fall back to the CPU.
 
+use wgmesh_core::ErrorDetail;
 use wgmesh_core::{Backend, Result, WgMeshError};
 
 /// Resolves the effective backend for a mesh operation.
@@ -37,9 +38,9 @@ pub(crate) fn resolve_mesh_backend(
         }),
         Backend::Gpu(_) => match context_backend {
             Backend::Gpu(_) => Ok(context_backend),
-            Backend::Auto | Backend::Cpu => Err(WgMeshError::NoAdapter(
-                "GPU backend requested but no GPU adapter is available".into(),
-            )),
+            Backend::Auto | Backend::Cpu => Err(WgMeshError::NoAdapter(ErrorDetail::new(
+                "GPU backend requested but no GPU adapter is available",
+            ))),
         },
     }
 }

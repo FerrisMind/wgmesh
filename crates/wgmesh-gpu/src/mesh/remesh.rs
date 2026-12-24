@@ -15,6 +15,7 @@
 //! `checked_blocks` and typed buffer limits.
 
 use std::sync::OnceLock;
+use wgmesh_core::ErrorDetail;
 
 use bytemuck::{Pod, Zeroable};
 use wgmesh_core::{RemeshOptions, Result, WgMeshError};
@@ -315,47 +316,57 @@ fn current_threshold(scale: f32, current_res: u32) -> Result<f32> {
 /// Preflights the grid key space and returns `side = resolution + 1`.
 fn validate_grid_keys(resolution: u32) -> Result<u32> {
     if resolution == 0 || resolution > MAX_GRID_SIZE_PER_AXIS {
-        return Err(WgMeshError::LimitExceeded(format!(
+        return Err(WgMeshError::LimitExceeded(ErrorDetail::new(format!(
             "remesh resolution {resolution} exceeds supported range 1..={MAX_GRID_SIZE_PER_AXIS}"
-        )));
+        ))));
     }
     let side = resolution.checked_add(1).ok_or_else(|| {
-        WgMeshError::LimitExceeded(format!("remesh grid side for {resolution} overflows u32"))
+        WgMeshError::LimitExceeded(ErrorDetail::new(format!(
+            "remesh grid side for {resolution} overflows u32"
+        )))
     })?;
     if side > MAX_GRID_SIDE {
-        return Err(WgMeshError::LimitExceeded(format!(
+        return Err(WgMeshError::LimitExceeded(ErrorDetail::new(format!(
             "remesh grid side {side} exceeds {MAX_GRID_SIDE}"
-        )));
+        ))));
     }
     let max_coord = u64::from(side - 1);
     let max_hi = max_coord
         .checked_mul(u64::from(side))
         .and_then(|value| value.checked_add(max_coord))
-        .ok_or_else(|| WgMeshError::LimitExceeded("remesh grid key overflows u64".to_owned()))?;
+        .ok_or_else(|| {
+            WgMeshError::LimitExceeded(ErrorDetail::new("remesh grid key overflows u64".to_owned()))
+        })?;
     if max_hi > u64::from(u32::MAX) {
-        return Err(WgMeshError::LimitExceeded(format!(
+        return Err(WgMeshError::LimitExceeded(ErrorDetail::new(format!(
             "remesh grid key maximum {max_hi} overflows u32"
-        )));
+        ))));
     }
     Ok(side)
 }
 
 fn checked_children(count: u32) -> Result<u32> {
     count.checked_mul(8).ok_or_else(|| {
-        WgMeshError::LimitExceeded(format!("remesh 8 * {count} expansion overflows u32"))
+        WgMeshError::LimitExceeded(ErrorDetail::new(format!(
+            "remesh 8 * {count} expansion overflows u32"
+        )))
     })
 }
 
 fn checked_candidates(count: u32) -> Result<u32> {
     count.checked_mul(3).ok_or_else(|| {
-        WgMeshError::LimitExceeded(format!("remesh 3 * {count} candidates overflow u32"))
+        WgMeshError::LimitExceeded(ErrorDetail::new(format!(
+            "remesh 3 * {count} candidates overflow u32"
+        )))
     })
 }
 
 fn checked_faces(quads: u32) -> Result<u32> {
-    quads
-        .checked_mul(2)
-        .ok_or_else(|| WgMeshError::LimitExceeded(format!("remesh 2 * {quads} faces overflow u32")))
+    quads.checked_mul(2).ok_or_else(|| {
+        WgMeshError::LimitExceeded(ErrorDetail::new(format!(
+            "remesh 2 * {quads} faces overflow u32"
+        )))
+    })
 }
 
 fn used_word_count(active_count: u32) -> u32 {
@@ -363,9 +374,9 @@ fn used_word_count(active_count: u32) -> u32 {
 }
 
 fn used_word_bytes(words: u32) -> Result<u64> {
-    u64::from(words)
-        .checked_mul(4)
-        .ok_or_else(|| WgMeshError::LimitExceeded("remesh used bitmask bytes overflow u64".into()))
+    u64::from(words).checked_mul(4).ok_or_else(|| {
+        WgMeshError::LimitExceeded(ErrorDetail::new("remesh used bitmask bytes overflow u64"))
+    })
 }
 
 fn empty_remesh_mesh(pool: &mut BufferPool) -> Result<GpuMeshData> {
@@ -422,9 +433,9 @@ impl super::GpuExecutor {
         let needed_positions = u64::from(vertex_count) * 16;
         let needed_faces = u64::from(face_count) * 16;
         if data.positions().size() < needed_positions || data.faces().size() < needed_faces {
-            return Err(WgMeshError::InvalidInput(format!(
+            return Err(WgMeshError::InvalidInput(ErrorDetail::new(format!(
                 "remesh input buffers are smaller than {vertex_count} vertices and {face_count} faces"
-            )));
+            ))));
         }
 
         let bvh = GpuBvh::build(&ctx, data)?;
@@ -470,11 +481,13 @@ fn run_remesh(
     let base_cells_u64 = u64::from(base_res)
         .checked_mul(u64::from(base_res))
         .and_then(|value| value.checked_mul(u64::from(base_res)))
-        .ok_or_else(|| WgMeshError::LimitExceeded("remesh base grid size overflows u64".into()))?;
+        .ok_or_else(|| {
+            WgMeshError::LimitExceeded(ErrorDetail::new("remesh base grid size overflows u64"))
+        })?;
     let base_cells = u32::try_from(base_cells_u64).map_err(|_| {
-        WgMeshError::LimitExceeded(format!(
+        WgMeshError::LimitExceeded(ErrorDetail::new(format!(
             "remesh base grid size {base_cells_u64} exceeds u32 limits"
-        ))
+        )))
     })?;
 
     let device = ctx.device()?;
@@ -607,9 +620,9 @@ fn run_remesh(
             submit_encoder(device, queue, encoder)?;
             let active_count = pool.readback::<u32>(&counts, 1)?[0];
             if active_count > current_count {
-                return Err(WgMeshError::InternalError(format!(
+                return Err(WgMeshError::InternalError(ErrorDetail::new(format!(
                     "remesh active cell count {active_count} exceeds input {current_count}"
-                )));
+                ))));
             }
             temps.release_many(
                 pool,
@@ -636,7 +649,9 @@ fn run_remesh(
                 break;
             }
             current_res = current_res.checked_mul(2).ok_or_else(|| {
-                WgMeshError::LimitExceeded("remesh resolution doubling overflows u32".into())
+                WgMeshError::LimitExceeded(ErrorDetail::new(
+                    "remesh resolution doubling overflows u32",
+                ))
             })?;
             let expanded_count = checked_children(active_count)?;
             let expand_blocks = preflight_remesh_count(expanded_count, limits)?;
@@ -817,9 +832,9 @@ fn run_remesh(
             unique_count = pool.readback::<u32>(&counts, 1)?[0];
         }
         if unique_count > occurrence_count {
-            return Err(WgMeshError::InternalError(format!(
+            return Err(WgMeshError::InternalError(ErrorDetail::new(format!(
                 "remesh unique corner count {unique_count} exceeds occurrences {occurrence_count}"
-            )));
+            ))));
         }
         temps.release_many(
             pool,
@@ -1119,9 +1134,9 @@ fn run_remesh(
             valid_quad_count = pool.readback::<u32>(&counts, 1)?[0];
         }
         if valid_quad_count > candidate_count {
-            return Err(WgMeshError::InternalError(format!(
+            return Err(WgMeshError::InternalError(ErrorDetail::new(format!(
                 "remesh valid quad count {valid_quad_count} exceeds candidates {candidate_count}"
-            )));
+            ))));
         }
         temps.release_many(
             pool,
@@ -1257,19 +1272,19 @@ fn run_remesh(
             used_count = pool.readback::<u32>(&counts, 1)?[0];
         }
         if used_count > active_count {
-            return Err(WgMeshError::InternalError(format!(
+            return Err(WgMeshError::InternalError(ErrorDetail::new(format!(
                 "remesh used vertex count {used_count} exceeds active voxels {active_count}"
-            )));
+            ))));
         }
         if quad_count > 0 && used_count == 0 {
-            return Err(WgMeshError::InternalError(
+            return Err(WgMeshError::InternalError(ErrorDetail::new(
                 "remesh marked quads but produced zero used vertices".to_owned(),
-            ));
+            )));
         }
         if quad_count == 0 && used_count != 0 {
-            return Err(WgMeshError::InternalError(format!(
+            return Err(WgMeshError::InternalError(ErrorDetail::new(format!(
                 "remesh produced {used_count} used vertices without valid quads"
-            )));
+            ))));
         }
         temps.release_many(
             pool,

@@ -12,6 +12,7 @@
 
 use crate::connectivity::{self, Connectivity};
 use crate::cu_math::rsqrtf;
+use crate::error::ErrorDetail;
 use crate::error::{Result, WgMeshError};
 use crate::mesh_data::MeshData;
 
@@ -42,11 +43,11 @@ impl Geometry {
         vertex_normals: Vec<[f32; 3]>,
     ) -> Result<Self> {
         if face_areas.len() != face_normals.len() {
-            return Err(WgMeshError::InvalidInput(format!(
+            return Err(WgMeshError::InvalidInput(ErrorDetail::new(format!(
                 "face areas length {} does not match face normals length {}",
                 face_areas.len(),
                 face_normals.len()
-            )));
+            ))));
         }
         Ok(Self {
             face_areas,
@@ -111,10 +112,10 @@ pub fn compute_with_connectivity(data: &MeshData, connectivity: &Connectivity) -
         || connectivity.vert_is_boundary().len() != vertex_count
         || connectivity.vert_is_manifold().len() != vertex_count
     {
-        return Err(WgMeshError::InternalError(format!(
+        return Err(WgMeshError::InternalError(ErrorDetail::new(format!(
             "connectivity dimensions do not match mesh: {} vertices, {} faces",
             vertex_count, face_count
-        )));
+        ))));
     }
 
     let mut face_areas = Vec::with_capacity(face_count);
@@ -132,10 +133,10 @@ pub fn compute_with_connectivity(data: &MeshData, connectivity: &Connectivity) -
         if let Some(row) = connectivity.vert2face().row(vertex) {
             for &face_id in row {
                 let Some(face) = faces.get(face_id as usize) else {
-                    return Err(WgMeshError::InternalError(format!(
+                    return Err(WgMeshError::InternalError(ErrorDetail::new(format!(
                         "connectivity references face {face_id} outside {} faces",
                         face_count
-                    )));
+                    ))));
                 };
                 let cross = face_cross(positions, *face);
                 if first_cross.is_none() {

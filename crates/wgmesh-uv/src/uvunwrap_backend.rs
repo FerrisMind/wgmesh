@@ -34,9 +34,11 @@
 //! for non-empty input) and unexpected `uvunwrap` errors map to
 //! [`wgmesh_core::WgMeshError::InternalError`]. Multi-page rejection maps to
 //! [`wgmesh_core::WgMeshError::InvalidInput`]. No error maps to
-//! [`wgmesh_core::WgMeshError::XatlasError`].
+//! [`wgmesh_core::WgMeshError::XatlasError`]. Every error mapped from
+//! [`uvunwrap::Error`] preserves the original error as the returned
+//! [`std::error::Error::source`].
 
-use wgmesh_core::{Result, UvUnwrapData, WgMeshError};
+use wgmesh_core::{ErrorDetail, Result, UvUnwrapData, WgMeshError};
 
 pub use uvunwrap::{Density, MeshInput, Options, Packing};
 
@@ -71,10 +73,10 @@ pub fn uv_unwrap_uvunwrap(
     let input = MeshInput::new(vertices, &flat_indices);
     let atlas = uvunwrap::generate(&[input], options).map_err(map_error)?;
     if atlas.meshes.len() != 1 {
-        return Err(WgMeshError::InternalError(format!(
+        return Err(WgMeshError::InternalError(ErrorDetail::new(format!(
             "uvunwrap returned {} output meshes for one input mesh",
             atlas.meshes.len()
-        )));
+        ))));
     }
 
     validate_page_contract(faces.is_empty(), atlas.chart_count, atlas.page_count)?;
@@ -93,10 +95,10 @@ pub fn uv_unwrap_uvunwrap(
 
     let output = &atlas.meshes[0];
     if output.indices.len() % 3 != 0 {
-        return Err(WgMeshError::InternalError(format!(
+        return Err(WgMeshError::InternalError(ErrorDetail::new(format!(
             "uvunwrap output index count {} is not a multiple of 3",
             output.indices.len()
-        )));
+        ))));
     }
     if let Some(vertex) = output
         .vertices
@@ -115,15 +117,15 @@ pub fn uv_unwrap_uvunwrap(
     for vertex in &output.vertices {
         let xref = vertex.xref as usize;
         if xref >= vertices.len() {
-            return Err(WgMeshError::InternalError(format!(
+            return Err(WgMeshError::InternalError(ErrorDetail::new(format!(
                 "uvunwrap output xref {xref} is out of bounds for {} input vertices",
                 vertices.len()
-            )));
+            ))));
         }
         if vertex.uv.iter().any(|value| !value.is_finite()) {
-            return Err(WgMeshError::InternalError(
+            return Err(WgMeshError::InternalError(ErrorDetail::new(
                 "uvunwrap output contains a non-finite UV".to_string(),
-            ));
+            )));
         }
         out_vertices.push(vertices[xref]);
         out_uvs.push(vertex.uv);
@@ -136,10 +138,10 @@ pub fn uv_unwrap_uvunwrap(
             .iter()
             .any(|&index| index as usize >= out_vertices.len())
         {
-            return Err(WgMeshError::InternalError(format!(
+            return Err(WgMeshError::InternalError(ErrorDetail::new(format!(
                 "uvunwrap output face index is out of bounds for {} output vertices",
                 out_vertices.len()
-            )));
+            ))));
         }
         out_faces.push(face);
     }
@@ -165,16 +167,16 @@ pub fn uv_unwrap_uvunwrap(
 fn validate_page_contract(faces_empty: bool, chart_count: u32, page_count: u32) -> Result<()> {
     if faces_empty {
         if chart_count != 0 || page_count != 0 {
-            return Err(WgMeshError::InternalError(format!(
+            return Err(WgMeshError::InternalError(ErrorDetail::new(format!(
                 "uvunwrap empty input returned {chart_count} charts on {page_count} pages"
-            )));
+            ))));
         }
         return Ok(());
     }
     if page_count == 0 {
-        return Err(WgMeshError::InternalError(format!(
+        return Err(WgMeshError::InternalError(ErrorDetail::new(format!(
             "uvunwrap non-empty input reported {chart_count} charts on 0 atlas pages"
-        )));
+        ))));
     }
     if page_count > 1 {
         return Err(WgMeshError::invalid_input(format!(
@@ -185,8 +187,15 @@ fn validate_page_contract(faces_empty: bool, chart_count: u32, page_count: u32) 
     Ok(())
 }
 
+#[derive(Clone, Copy)]
+enum MappedCategory {
+    InvalidInput,
+    LimitExceeded,
+    InternalError,
+}
+
 fn map_error(error: uvunwrap::Error) -> WgMeshError {
-    match error {
+    let (category, prefix) = match &error {
         uvunwrap::Error::InvalidIndexCount { .. }
         | uvunwrap::Error::IndexOutOfRange { .. }
         | uvunwrap::Error::NonFinitePosition { .. }
@@ -196,15 +205,19 @@ fn map_error(error: uvunwrap::Error) -> WgMeshError {
         | uvunwrap::Error::UvCount { .. }
         | uvunwrap::Error::InvalidScale { .. }
         | uvunwrap::Error::InvalidOption { .. } => {
-            WgMeshError::invalid_input(format!("uvunwrap rejected input: {error}"))
+            (MappedCategory::InvalidInput, "uvunwrap rejected input")
         }
         uvunwrap::Error::AtlasTooLarge { .. } | uvunwrap::Error::ChartTooLarge { .. } => {
-            WgMeshError::LimitExceeded(format!("uvunwrap limit exceeded: {error}"))
+            (MappedCategory::LimitExceeded, "uvunwrap limit exceeded")
         }
-        uvunwrap::Error::Cancelled => {
-            WgMeshError::InternalError(format!("uvunwrap cancelled: {error}"))
-        }
-        _ => WgMeshError::InternalError(format!("uvunwrap failed: {error}")),
+        uvunwrap::Error::Cancelled => (MappedCategory::InternalError, "uvunwrap cancelled"),
+        _ => (MappedCategory::InternalError, "uvunwrap failed"),
+    };
+    let detail = ErrorDetail::with_source(format!("{prefix}: {error}"), error);
+    match category {
+        MappedCategory::InvalidInput => WgMeshError::InvalidInput(detail),
+        MappedCategory::LimitExceeded => WgMeshError::LimitExceeded(detail),
+        MappedCategory::InternalError => WgMeshError::InternalError(detail),
     }
 }
 

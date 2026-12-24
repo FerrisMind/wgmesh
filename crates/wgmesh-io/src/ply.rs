@@ -5,6 +5,7 @@
 //! the encoding selected with [`write_ply_with_encoding`].
 
 use std::fmt::Write as _;
+use wgmesh_core::ErrorDetail;
 
 use wgmesh_core::{MeshData, Result, WgMeshError};
 
@@ -69,43 +70,40 @@ impl ScalarType {
     }
 
     fn parse_ascii(self, token: &str) -> Result<Numeric> {
-        let parsed = match self {
+        match self {
             Self::I8 => token
                 .parse::<i8>()
                 .map(|value| Numeric::Signed(i64::from(value)))
-                .map_err(|_| ()),
+                .map_err(|error| invalid_ascii_value(token, self, error)),
             Self::U8 => token
                 .parse::<u8>()
                 .map(|value| Numeric::Unsigned(u64::from(value)))
-                .map_err(|_| ()),
+                .map_err(|error| invalid_ascii_value(token, self, error)),
             Self::I16 => token
                 .parse::<i16>()
                 .map(|value| Numeric::Signed(i64::from(value)))
-                .map_err(|_| ()),
+                .map_err(|error| invalid_ascii_value(token, self, error)),
             Self::U16 => token
                 .parse::<u16>()
                 .map(|value| Numeric::Unsigned(u64::from(value)))
-                .map_err(|_| ()),
+                .map_err(|error| invalid_ascii_value(token, self, error)),
             Self::I32 => token
                 .parse::<i32>()
                 .map(|value| Numeric::Signed(i64::from(value)))
-                .map_err(|_| ()),
+                .map_err(|error| invalid_ascii_value(token, self, error)),
             Self::U32 => token
                 .parse::<u32>()
                 .map(|value| Numeric::Unsigned(u64::from(value)))
-                .map_err(|_| ()),
+                .map_err(|error| invalid_ascii_value(token, self, error)),
             Self::F32 => token
                 .parse::<f32>()
                 .map(|value| Numeric::Float(f64::from(value)))
-                .map_err(|_| ()),
-            Self::F64 => token.parse::<f64>().map(Numeric::Float).map_err(|_| ()),
-        };
-        parsed.map_err(|()| {
-            WgMeshError::InvalidInput(format!(
-                "invalid {} value {token:?} in PLY body",
-                self.name()
-            ))
-        })
+                .map_err(|error| invalid_ascii_value(token, self, error)),
+            Self::F64 => token
+                .parse::<f64>()
+                .map(Numeric::Float)
+                .map_err(|error| invalid_ascii_value(token, self, error)),
+        }
     }
 
     fn read_binary(self, bytes: &[u8], pos: &mut usize, big_endian: bool) -> Result<Numeric> {
@@ -139,6 +137,17 @@ impl ScalarType {
         };
         Ok(value)
     }
+}
+
+fn invalid_ascii_value(
+    token: &str,
+    scalar: ScalarType,
+    error: impl std::error::Error + Send + Sync + 'static,
+) -> WgMeshError {
+    WgMeshError::InvalidInput(ErrorDetail::with_source(
+        format!("invalid {} value {token:?} in PLY body", scalar.name()),
+        error,
+    ))
 }
 
 trait IntBytes: Sized {
@@ -202,12 +211,12 @@ impl IntBytes for u64 {
 }
 
 fn read_slice<const N: usize>(bytes: &[u8], pos: &mut usize) -> Result<[u8; N]> {
-    let end = pos
-        .checked_add(N)
-        .ok_or_else(|| WgMeshError::InvalidInput("PLY body offset overflow".to_owned()))?;
-    let slice = bytes
-        .get(*pos..end)
-        .ok_or_else(|| WgMeshError::InvalidInput("truncated PLY body".to_owned()))?;
+    let end = pos.checked_add(N).ok_or_else(|| {
+        WgMeshError::InvalidInput(ErrorDetail::new("PLY body offset overflow".to_owned()))
+    })?;
+    let slice = bytes.get(*pos..end).ok_or_else(|| {
+        WgMeshError::InvalidInput(ErrorDetail::new("truncated PLY body".to_owned()))
+    })?;
     let mut array = [0u8; N];
     array.copy_from_slice(slice);
     *pos = end;
@@ -233,30 +242,36 @@ impl Numeric {
     fn to_u32(self, what: &str) -> Result<u32> {
         match self {
             Self::Signed(value) => u32::try_from(value).map_err(|_| {
-                WgMeshError::InvalidInput(format!(
+                WgMeshError::InvalidInput(ErrorDetail::new(format!(
                     "PLY {what} {value} is negative or does not fit in u32"
-                ))
+                )))
             }),
             Self::Unsigned(value) => u32::try_from(value).map_err(|_| {
-                WgMeshError::LimitExceeded(format!("PLY {what} {value} does not fit in u32"))
+                WgMeshError::LimitExceeded(ErrorDetail::new(format!(
+                    "PLY {what} {value} does not fit in u32"
+                )))
             }),
-            Self::Float(_) => Err(WgMeshError::InvalidInput(format!(
+            Self::Float(_) => Err(WgMeshError::InvalidInput(ErrorDetail::new(format!(
                 "PLY {what} must be an integer"
-            ))),
+            )))),
         }
     }
 
     fn to_count(self) -> Result<usize> {
         match self {
             Self::Signed(value) => usize::try_from(value).map_err(|_| {
-                WgMeshError::InvalidInput(format!("PLY list count {value} is negative"))
+                WgMeshError::InvalidInput(ErrorDetail::new(format!(
+                    "PLY list count {value} is negative"
+                )))
             }),
             Self::Unsigned(value) => usize::try_from(value).map_err(|_| {
-                WgMeshError::LimitExceeded(format!("PLY list count {value} exceeds usize range"))
+                WgMeshError::LimitExceeded(ErrorDetail::new(format!(
+                    "PLY list count {value} exceeds usize range"
+                )))
             }),
-            Self::Float(_) => Err(WgMeshError::InvalidInput(
+            Self::Float(_) => Err(WgMeshError::InvalidInput(ErrorDetail::new(
                 "PLY list count must be an integer".to_owned(),
-            )),
+            ))),
         }
     }
 }
@@ -296,9 +311,9 @@ pub(crate) fn parse(bytes: &[u8], expected: Option<PlyEncoding>) -> Result<MeshD
             PlyEncoding::BinaryLittleEndian => InputEncoding::BinaryLittleEndian,
         };
         if header.encoding != expected {
-            return Err(WgMeshError::InvalidInput(
+            return Err(WgMeshError::InvalidInput(ErrorDetail::new(
                 "PLY header encoding does not match the requested encoding".to_owned(),
-            ));
+            )));
         }
     }
     let plans = plan_elements(&header)?;
@@ -306,7 +321,10 @@ pub(crate) fn parse(bytes: &[u8], expected: Option<PlyEncoding>) -> Result<MeshD
     let mut reader = match header.encoding {
         InputEncoding::Ascii => {
             let text = std::str::from_utf8(body).map_err(|error| {
-                WgMeshError::InvalidInput(format!("PLY ASCII body is not valid UTF-8: {error}"))
+                WgMeshError::InvalidInput(ErrorDetail::with_source(
+                    format!("PLY ASCII body is not valid UTF-8: {error}"),
+                    error,
+                ))
             })?;
             BodyReader::Ascii(text.split_ascii_whitespace())
         }
@@ -379,9 +397,9 @@ pub(crate) fn parse(bytes: &[u8], expected: Option<PlyEncoding>) -> Result<MeshD
                         }
                     }
                     if !saw_polygon {
-                        return Err(WgMeshError::InvalidInput(
+                        return Err(WgMeshError::InvalidInput(ErrorDetail::new(
                             "PLY face element has no vertex_indices list".to_owned(),
-                        ));
+                        )));
                     }
                     triangulate_fan(&polygon, &mut faces)?;
                 }
@@ -395,10 +413,10 @@ pub(crate) fn parse(bytes: &[u8], expected: Option<PlyEncoding>) -> Result<MeshD
 
 fn triangulate_fan(polygon: &[u32], faces: &mut Vec<[u32; 3]>) -> Result<()> {
     if polygon.len() < 3 {
-        return Err(WgMeshError::InvalidInput(format!(
+        return Err(WgMeshError::InvalidInput(ErrorDetail::new(format!(
             "PLY face has {} vertices; at least 3 are required",
             polygon.len()
-        )));
+        ))));
     }
     let first = polygon[0];
     for pair in polygon[1..].windows(2) {
@@ -420,9 +438,9 @@ impl BodyReader<'_> {
     fn read(&mut self, ty: ScalarType) -> Result<Numeric> {
         match self {
             Self::Ascii(tokens) => {
-                let token = tokens
-                    .next()
-                    .ok_or_else(|| WgMeshError::InvalidInput("truncated PLY body".to_owned()))?;
+                let token = tokens.next().ok_or_else(|| {
+                    WgMeshError::InvalidInput(ErrorDetail::new("truncated PLY body".to_owned()))
+                })?;
                 ty.parse_ascii(token)
             }
             Self::Binary {
@@ -476,9 +494,9 @@ fn plan_elements(header: &Header) -> Result<Vec<ElementPlan>> {
     for element in &header.elements {
         if element.name.eq_ignore_ascii_case("vertex") {
             if saw_vertex {
-                return Err(WgMeshError::InvalidInput(
+                return Err(WgMeshError::InvalidInput(ErrorDetail::new(
                     "PLY header declares more than one vertex element".to_owned(),
-                ));
+                )));
             }
             saw_vertex = true;
             let mut x = None;
@@ -491,18 +509,18 @@ fn plan_elements(header: &Header) -> Result<Vec<ElementPlan>> {
                 let scalar = match &property.kind {
                     PropertyKind::Scalar(scalar) => *scalar,
                     PropertyKind::List { .. } => {
-                        return Err(WgMeshError::InvalidInput(format!(
+                        return Err(WgMeshError::InvalidInput(ErrorDetail::new(format!(
                             "PLY vertex property {} must be a float scalar",
                             property.name
-                        )));
+                        ))));
                     }
                 };
                 if !matches!(scalar, ScalarType::F32 | ScalarType::F64) {
-                    return Err(WgMeshError::InvalidInput(format!(
+                    return Err(WgMeshError::InvalidInput(ErrorDetail::new(format!(
                         "PLY vertex property {} must use float32 or float64, found {}",
                         property.name,
                         scalar.name()
-                    )));
+                    ))));
                 }
                 if property.name == "x" {
                     x = Some(index);
@@ -513,16 +531,16 @@ fn plan_elements(header: &Header) -> Result<Vec<ElementPlan>> {
                 }
             }
             let (Some(x), Some(y), Some(z)) = (x, y, z) else {
-                return Err(WgMeshError::InvalidInput(
+                return Err(WgMeshError::InvalidInput(ErrorDetail::new(
                     "PLY vertex element must have float x, y and z properties".to_owned(),
-                ));
+                )));
             };
             plans.push(ElementPlan::Vertex { x, y, z });
         } else if element.name.eq_ignore_ascii_case("face") {
             if saw_face {
-                return Err(WgMeshError::InvalidInput(
+                return Err(WgMeshError::InvalidInput(ErrorDetail::new(
                     "PLY header declares more than one face element".to_owned(),
-                ));
+                )));
             }
             saw_face = true;
             let mut indices = None;
@@ -531,20 +549,20 @@ fn plan_elements(header: &Header) -> Result<Vec<ElementPlan>> {
                     && (property.name == "vertex_indices" || property.name == "vertex_index")
                 {
                     if !item.is_integer() {
-                        return Err(WgMeshError::InvalidInput(format!(
+                        return Err(WgMeshError::InvalidInput(ErrorDetail::new(format!(
                             "PLY face list {} must use an integer item type, found {}",
                             property.name,
                             item.name()
-                        )));
+                        ))));
                     }
                     indices = Some(index);
                     break;
                 }
             }
             if element.count > 0 && indices.is_none() {
-                return Err(WgMeshError::InvalidInput(
+                return Err(WgMeshError::InvalidInput(ErrorDetail::new(
                     "PLY face element must have a vertex_indices list property".to_owned(),
-                ));
+                )));
             }
             plans.push(ElementPlan::Face { indices });
         } else {
@@ -552,9 +570,9 @@ fn plan_elements(header: &Header) -> Result<Vec<ElementPlan>> {
         }
     }
     if !saw_vertex {
-        return Err(WgMeshError::InvalidInput(
+        return Err(WgMeshError::InvalidInput(ErrorDetail::new(
             "PLY header is missing a vertex element".to_owned(),
-        ));
+        )));
     }
     Ok(plans)
 }
@@ -578,25 +596,37 @@ fn next_header_line<'a>(bytes: &'a [u8], cursor: &mut usize) -> Option<&'a [u8]>
 
 fn parse_header(bytes: &[u8]) -> Result<(Header, usize)> {
     let mut cursor = 0usize;
-    let first = next_header_line(bytes, &mut cursor)
-        .ok_or_else(|| WgMeshError::InvalidInput("PLY input is empty".to_owned()))?;
-    let first = std::str::from_utf8(first)
-        .map_err(|_| WgMeshError::InvalidInput("PLY header is not valid UTF-8".to_owned()))?;
+    let first = next_header_line(bytes, &mut cursor).ok_or_else(|| {
+        WgMeshError::InvalidInput(ErrorDetail::new("PLY input is empty".to_owned()))
+    })?;
+    let first = std::str::from_utf8(first).map_err(|error| {
+        WgMeshError::InvalidInput(ErrorDetail::with_source(
+            "PLY header is not valid UTF-8",
+            error,
+        ))
+    })?;
     let first = first.trim_start_matches('\u{feff}').trim();
     if first != "ply" {
-        return Err(WgMeshError::InvalidInput(
+        return Err(WgMeshError::InvalidInput(ErrorDetail::new(
             "PLY input must start with 'ply'".to_owned(),
-        ));
+        )));
     }
 
     let mut encoding = None;
     let mut elements: Vec<Element> = Vec::new();
     loop {
         let raw_line = next_header_line(bytes, &mut cursor).ok_or_else(|| {
-            WgMeshError::InvalidInput("PLY header is missing 'end_header'".to_owned())
+            WgMeshError::InvalidInput(ErrorDetail::new(
+                "PLY header is missing 'end_header'".to_owned(),
+            ))
         })?;
         let line = std::str::from_utf8(raw_line)
-            .map_err(|_| WgMeshError::InvalidInput("PLY header is not valid UTF-8".to_owned()))?
+            .map_err(|error| {
+                WgMeshError::InvalidInput(ErrorDetail::with_source(
+                    "PLY header is not valid UTF-8",
+                    error,
+                ))
+            })?
             .trim();
         if line.is_empty() {
             continue;
@@ -606,47 +636,58 @@ fn parse_header(bytes: &[u8]) -> Result<(Header, usize)> {
         match keyword {
             "format" => {
                 if encoding.is_some() {
-                    return Err(WgMeshError::InvalidInput(
+                    return Err(WgMeshError::InvalidInput(ErrorDetail::new(
                         "PLY header has more than one format line".to_owned(),
-                    ));
+                    )));
                 }
                 let encoding_name = tokens.next().ok_or_else(|| {
-                    WgMeshError::InvalidInput("PLY format line is missing an encoding".to_owned())
+                    WgMeshError::InvalidInput(ErrorDetail::new(
+                        "PLY format line is missing an encoding".to_owned(),
+                    ))
                 })?;
                 let version = tokens.next().ok_or_else(|| {
-                    WgMeshError::InvalidInput("PLY format line is missing a version".to_owned())
+                    WgMeshError::InvalidInput(ErrorDetail::new(
+                        "PLY format line is missing a version".to_owned(),
+                    ))
                 })?;
                 if tokens.next().is_some() || version != "1.0" {
-                    return Err(WgMeshError::InvalidInput(format!(
+                    return Err(WgMeshError::InvalidInput(ErrorDetail::new(format!(
                         "unsupported PLY format line {line:?}"
-                    )));
+                    ))));
                 }
                 encoding = Some(match encoding_name {
                     "ascii" => InputEncoding::Ascii,
                     "binary_little_endian" => InputEncoding::BinaryLittleEndian,
                     "binary_big_endian" => InputEncoding::BinaryBigEndian,
                     _ => {
-                        return Err(WgMeshError::InvalidInput(format!(
+                        return Err(WgMeshError::InvalidInput(ErrorDetail::new(format!(
                             "unsupported PLY encoding {encoding_name:?}"
-                        )));
+                        ))));
                     }
                 });
             }
             "comment" | "obj_info" => {}
             "element" => {
                 let name = tokens.next().ok_or_else(|| {
-                    WgMeshError::InvalidInput("PLY element line is missing a name".to_owned())
+                    WgMeshError::InvalidInput(ErrorDetail::new(
+                        "PLY element line is missing a name".to_owned(),
+                    ))
                 })?;
                 let count = tokens.next().ok_or_else(|| {
-                    WgMeshError::InvalidInput("PLY element line is missing a count".to_owned())
+                    WgMeshError::InvalidInput(ErrorDetail::new(
+                        "PLY element line is missing a count".to_owned(),
+                    ))
                 })?;
                 if tokens.next().is_some() {
-                    return Err(WgMeshError::InvalidInput(format!(
+                    return Err(WgMeshError::InvalidInput(ErrorDetail::new(format!(
                         "malformed PLY element line {line:?}"
-                    )));
+                    ))));
                 }
-                let count = count.parse::<usize>().map_err(|_| {
-                    WgMeshError::InvalidInput(format!("invalid PLY element count {count:?}"))
+                let count = count.parse::<usize>().map_err(|error| {
+                    WgMeshError::InvalidInput(ErrorDetail::with_source(
+                        format!("invalid PLY element count {count:?}"),
+                        error,
+                    ))
                 })?;
                 elements.push(Element {
                     name: name.to_owned(),
@@ -656,44 +697,50 @@ fn parse_header(bytes: &[u8]) -> Result<(Header, usize)> {
             }
             "property" => {
                 let element = elements.last_mut().ok_or_else(|| {
-                    WgMeshError::InvalidInput("PLY property appears before any element".to_owned())
+                    WgMeshError::InvalidInput(ErrorDetail::new(
+                        "PLY property appears before any element".to_owned(),
+                    ))
                 })?;
                 let first = tokens.next().ok_or_else(|| {
-                    WgMeshError::InvalidInput("PLY property line is missing a type".to_owned())
+                    WgMeshError::InvalidInput(ErrorDetail::new(
+                        "PLY property line is missing a type".to_owned(),
+                    ))
                 })?;
                 if first == "list" {
                     let count_name = tokens.next().ok_or_else(|| {
-                        WgMeshError::InvalidInput(
+                        WgMeshError::InvalidInput(ErrorDetail::new(
                             "PLY list property is missing a count type".to_owned(),
-                        )
+                        ))
                     })?;
                     let item_name = tokens.next().ok_or_else(|| {
-                        WgMeshError::InvalidInput(
+                        WgMeshError::InvalidInput(ErrorDetail::new(
                             "PLY list property is missing an item type".to_owned(),
-                        )
+                        ))
                     })?;
                     let name = tokens.next().ok_or_else(|| {
-                        WgMeshError::InvalidInput("PLY list property is missing a name".to_owned())
+                        WgMeshError::InvalidInput(ErrorDetail::new(
+                            "PLY list property is missing a name".to_owned(),
+                        ))
                     })?;
                     if tokens.next().is_some() {
-                        return Err(WgMeshError::InvalidInput(format!(
+                        return Err(WgMeshError::InvalidInput(ErrorDetail::new(format!(
                             "malformed PLY list property line {line:?}"
-                        )));
+                        ))));
                     }
                     let count = ScalarType::parse(count_name).ok_or_else(|| {
-                        WgMeshError::InvalidInput(format!(
+                        WgMeshError::InvalidInput(ErrorDetail::new(format!(
                             "unsupported PLY list count type {count_name:?}"
-                        ))
+                        )))
                     })?;
                     if !count.is_integer() {
-                        return Err(WgMeshError::InvalidInput(format!(
+                        return Err(WgMeshError::InvalidInput(ErrorDetail::new(format!(
                             "PLY list count type must be an integer, found {count_name:?}"
-                        )));
+                        ))));
                     }
                     let item = ScalarType::parse(item_name).ok_or_else(|| {
-                        WgMeshError::InvalidInput(format!(
+                        WgMeshError::InvalidInput(ErrorDetail::new(format!(
                             "unsupported PLY value type {item_name:?}"
-                        ))
+                        )))
                     })?;
                     element.properties.push(Property {
                         name: name.to_owned(),
@@ -701,17 +748,19 @@ fn parse_header(bytes: &[u8]) -> Result<(Header, usize)> {
                     });
                 } else {
                     let ty = ScalarType::parse(first).ok_or_else(|| {
-                        WgMeshError::InvalidInput(format!(
+                        WgMeshError::InvalidInput(ErrorDetail::new(format!(
                             "unsupported PLY property type {first:?}"
-                        ))
+                        )))
                     })?;
                     let name = tokens.next().ok_or_else(|| {
-                        WgMeshError::InvalidInput("PLY property line is missing a name".to_owned())
+                        WgMeshError::InvalidInput(ErrorDetail::new(
+                            "PLY property line is missing a name".to_owned(),
+                        ))
                     })?;
                     if tokens.next().is_some() {
-                        return Err(WgMeshError::InvalidInput(format!(
+                        return Err(WgMeshError::InvalidInput(ErrorDetail::new(format!(
                             "malformed PLY property line {line:?}"
-                        )));
+                        ))));
                     }
                     element.properties.push(Property {
                         name: name.to_owned(),
@@ -721,21 +770,23 @@ fn parse_header(bytes: &[u8]) -> Result<(Header, usize)> {
             }
             "end_header" => {
                 if tokens.next().is_some() {
-                    return Err(WgMeshError::InvalidInput(
+                    return Err(WgMeshError::InvalidInput(ErrorDetail::new(
                         "malformed PLY end_header line".to_owned(),
-                    ));
+                    )));
                 }
                 break;
             }
             _ => {
-                return Err(WgMeshError::InvalidInput(format!(
+                return Err(WgMeshError::InvalidInput(ErrorDetail::new(format!(
                     "unsupported PLY header directive {keyword:?}"
-                )));
+                ))));
             }
         }
     }
     let encoding = encoding.ok_or_else(|| {
-        WgMeshError::InvalidInput("PLY header is missing a format line".to_owned())
+        WgMeshError::InvalidInput(ErrorDetail::new(
+            "PLY header is missing a format line".to_owned(),
+        ))
     })?;
     Ok((Header { encoding, elements }, cursor))
 }
