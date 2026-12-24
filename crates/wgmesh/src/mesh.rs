@@ -236,8 +236,12 @@ impl Mesh {
     /// Returns cached face/vertex geometry, computing it if necessary.
     ///
     /// Face areas use squared length units, face normals are unit vectors in
-    /// face order, and vertex normals are area-weighted unit vectors in vertex
-    /// order. Computing geometry also ensures the connectivity cache is
+    /// face order, and vertex normals are area-weighted normals in vertex
+    /// order. Vertex normals are normalized unit vectors when the area-weighted
+    /// face cross sum has a valid direction, zero for isolated vertices or
+    /// when both the sum and the first incident cross lack a valid direction,
+    /// and otherwise the raw (unnormalized) first incident face cross.
+    /// Computing geometry also ensures the connectivity cache is
     /// populated. GPU-backed meshes compute geometry with the GPU pipeline and
     /// read back the validated CPU value. Under [`Backend::Auto`], an
     /// unsupported or device-limit preflight failure from either the

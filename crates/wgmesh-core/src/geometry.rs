@@ -66,7 +66,12 @@ impl Geometry {
         &self.face_normals
     }
 
-    /// Returns the area-weighted unit normal of each vertex.
+    /// Returns the area-weighted normal of each vertex.
+    ///
+    /// The normal is a unit vector when the area-weighted face cross sum has a
+    /// valid direction, zero for an isolated vertex or when both the sum and
+    /// the first incident cross lack a valid direction, and otherwise the raw
+    /// (unnormalized) first incident face cross.
     pub fn vertex_normals(&self) -> &[[f32; 3]] {
         &self.vertex_normals
     }
