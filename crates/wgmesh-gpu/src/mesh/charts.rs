@@ -23,9 +23,11 @@ use wgmesh_core::{ChartData, ComputeChartsOptions, Result, WgMeshError};
 
 use super::connectivity::{build_edge_adjacency, build_edges, read_counts};
 use super::dispatch::checked_blocks;
+use super::exact_math::exact_math_source;
 use super::geometry::build_face_geometry;
 use super::sort::{stable_sort_pairs_lex_u32_gpu, stable_sort_pairs_u32_gpu};
 use super::storage::{GpuMeshData, PassStats, validate_staging_buffer_len};
+use super::wgsl::concatenate_sources;
 use crate::error::capture_gpu_errors;
 use crate::primitives::scan::{ScanParams, ScanScratch, encode_scan};
 use crate::{BindingSpec, BufferKind, BufferPool, GpuContext, PipelineCache};
@@ -34,7 +36,7 @@ const CHARTS_WGSL: &str = include_str!("../shaders/mesh_charts.wgsl");
 
 fn chart_source() -> &'static str {
     static SOURCE: OnceLock<String> = OnceLock::new();
-    SOURCE.get_or_init(|| CHARTS_WGSL.to_owned())
+    SOURCE.get_or_init(|| concatenate_sources(&[exact_math_source(), CHARTS_WGSL]))
 }
 
 /// Number of `u32` slots in the scalar control buffer.

@@ -710,6 +710,14 @@ fn grid_refine_iterations_one_parity() {
 #[test]
 fn shader_source_parses_and_validates() {
     let source = super::chart_source();
+    assert!(
+        source.starts_with(crate::mesh::exact_math::exact_math_source()),
+        "chart shader must prepend the shared exact math fragment"
+    );
+    assert!(
+        source.contains("bitcast<u32>(params.f3)"),
+        "chart shader must load its runtime zero word from the uniform"
+    );
     let module = match wgpu::naga::front::wgsl::parse_str(source) {
         Ok(module) => module,
         Err(err) => panic!("WGSL parse error: {}", err.emit_to_string(source)),
