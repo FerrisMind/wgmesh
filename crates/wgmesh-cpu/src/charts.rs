@@ -3,22 +3,26 @@
 //! This module is the readable specification of the locked CPU/GPU chart
 //! pipeline: chart-pair collapse driven by normal-cone costs, chart refinement
 //! by smooth score, disconnected-chart reassignment with a union-find, and the
-//! final chart-mesh construction. All arithmetic is `f32` in the exact
-//! operation order documented on [`compute_charts`]: no fused multiply-add, no
-//! expression rearrangement and sequential sums in canonical ascending order.
+//! final chart-mesh construction. `f32` arithmetic follows the reference
+//! operation order on finite normal geometry, including fused multiply-add
+//! behavior, trigonometric approximations, raw `rsqrtf` normalization, and
+//! segmented-reduction order for small segments.
 //!
 //! Determinism: chart adjacency pairs are built in manifold-pair order and
 //! stable-sorted by ascending chart-pair key, chart-edge CSR rows are sorted
-//! by `(chart, edge)`, chart cones are reduced in ascending face order,
-//! compressed ids are ranked by ascending unique value, and DSU roots hook the
-//! larger root to the smaller root. Two calls with identical input therefore
-//! produce identical [`wgmesh_core::ChartData`].
+//! by `(chart, edge)`, chart cones are reduced over ascending face order with
+//! a canonical segmented-reduction partial-tile tree, compressed ids are
+//! ranked by ascending
+//! unique value, and DSU roots hook the larger root to the smaller root. Two
+//! calls with identical input therefore produce identical
+//! [`wgmesh_core::ChartData`].
 //!
 //! Robust extensions relative to the reference: zero or non-finite sums normalize to
 //! the zero vector, `acos` clamps out-of-range and NaN inputs, the ratio cost
 //! term is skipped when `new_area` is not finite or not positive, and
 //! propagation stores the signed `min_eid = -1` sentinel as `0xFFFF_FFFF`.
 
+use wgmesh_core::cu_math::rsqrtf;
 use wgmesh_core::{
     ChartData, ComputeChartsOptions, MeshData, Result, WgMeshError, connectivity, geometry,
 };
@@ -133,17 +137,27 @@ fn empty_chart_data() -> Result<ChartData> {
 }
 
 fn dot3(a: [f32; 3], b: [f32; 3]) -> f32 {
-    let xy = a[0] * b[0] + a[1] * b[1];
-    xy + a[2] * b[2]
+    // Reference dot order: y product, then fused x, then fused z.
+    let p = a[1] * b[1];
+    let p = a[0].mul_add(b[0], p);
+    a[2].mul_add(b[2], p)
+}
+
+fn norm2_components(dx: f32, dy: f32, dz: f32) -> f32 {
+    // Reference norm2 order: y product, then fused x, then fused z.
+    let t = dy * dy;
+    let t = dx.mul_add(dx, t);
+    dz.mul_add(dz, t)
 }
 
 fn length3(dx: f32, dy: f32, dz: f32) -> f32 {
-    let sum = (dx * dx + dy * dy) + dz * dz;
-    sum.sqrt()
+    norm2_components(dx, dy, dz).sqrt()
 }
 
 fn normalize_div(vector: [f32; 3]) -> [f32; 3] {
-    let len_sq = (vector[0] * vector[0] + vector[1] * vector[1]) + vector[2] * vector[2];
+    // Reference normalization: sqrt then componentwise correctly rounded
+    // division. The zero/non-finite fallback is a WgMesh robust extension.
+    let len_sq = norm2_components(vector[0], vector[1], vector[2]);
     let norm = len_sq.sqrt();
     if norm.is_finite() && norm > 0.0 {
         [vector[0] / norm, vector[1] / norm, vector[2] / norm]
@@ -152,15 +166,165 @@ fn normalize_div(vector: [f32; 3]) -> [f32; 3] {
     }
 }
 
-fn acos_clamped(value: f32) -> f32 {
-    let clamped = if value.is_nan() || value >= 1.0 {
-        1.0
-    } else if value <= -1.0 {
-        -1.0
+fn normalize_rsqrt(vector: [f32; 3]) -> [f32; 3] {
+    // Reference normalization: raw rsqrtf then componentwise multiply.
+    // Invalid inputs fall back to zero instead of propagating NaN.
+    let len_sq = norm2_components(vector[0], vector[1], vector[2]);
+    if len_sq.is_finite() && len_sq > 0.0 {
+        let inv = rsqrtf(len_sq);
+        [vector[0] * inv, vector[1] * inv, vector[2] * inv]
     } else {
-        value
+        [0.0, 0.0, 0.0]
+    }
+}
+
+#[allow(clippy::manual_clamp)] // `clamp` propagates NaN; the reference maps NaN to 1.0.
+fn acos_clamped(value: f32) -> f32 {
+    // Reference clamp: fmaxf(fminf(value, 1), -1); NaN maps to 1.0.
+    let x = value.min(1.0_f32).max(-1.0_f32);
+    let ax = x.abs();
+    let t = (-ax).mul_add(0.5_f32, 0.5_f32);
+    let r = rsqrtf(t);
+    let y = t * r;
+    let rh = r * 0.5_f32;
+    let s = (-y).mul_add(rh, 0.5_f32);
+    let s = y.mul_add(s, y);
+    let mut u = if ax != 1.0_f32 { s } else { 0.0_f32 };
+    let cutoff = f32::from_bits(0x3f0f_5c29);
+    if ax <= cutoff {
+        u = ax;
+    }
+    u = if x.is_sign_negative() { -u } else { u };
+    let z = u * u;
+    let mut p = f32::from_bits(0x3d10_ecef);
+    p = z.mul_add(p, f32::from_bits(0x3c8b_1abb));
+    p = z.mul_add(p, f32::from_bits(0x3cfc_028c));
+    p = z.mul_add(p, f32::from_bits(0x3d37_2139));
+    p = z.mul_add(p, f32::from_bits(0x3d99_93db));
+    p = z.mul_add(p, f32::from_bits(0x3e2a_aac6));
+    let phi = u.mul_add(z * p, u);
+    let mut res = if ax > cutoff { phi } else { -phi };
+    if x <= cutoff {
+        res = f32::from_bits(0x3fd7_74eb).mul_add(f32::from_bits(0x3f6e_e581), res);
+    }
+    if ax > cutoff {
+        res = res + res;
+    }
+    res
+}
+
+fn sincos_cu(x: f32, want_cos: bool) -> f32 {
+    // Reference fast path (valid for |x| < 105615): Cody-Waite reduction
+    // and minimax polynomial. F2I converts the ties-to-even integer.
+    let scaled = x * f32::from_bits(0x3f22_f983);
+    let mut j = scaled.round_ties_even() as i64;
+    let jf = j as f32;
+    let mut r = jf.mul_add(f32::from_bits(0xbfc9_0fda), x);
+    r = jf.mul_add(f32::from_bits(0xb3a2_2168), r);
+    r = jf.mul_add(f32::from_bits(0xa7c2_34c5), r);
+    let r2 = r * r;
+    if want_cos {
+        j += 1;
+    }
+    let odd = (j & 1) != 0;
+    let neg = (j & 2) != 0;
+    let out = if !odd {
+        let mut p = f32::from_bits(0xb94d_4153);
+        p = r2.mul_add(p, f32::from_bits(0x3c08_85e4));
+        p = r2.mul_add(p, f32::from_bits(0xbe2a_aaa8));
+        p.mul_add(r * r2, r)
+    } else {
+        let mut p = r2.mul_add(f32::from_bits(0x37cb_ac00), f32::from_bits(0xbab6_07ed));
+        p = r2.mul_add(p, f32::from_bits(0x3d2a_aabb));
+        p = r2.mul_add(p, f32::from_bits(0xbeff_ffff));
+        p.mul_add(r2, 1.0_f32)
     };
-    clamped.acos()
+    if neg { -out } else { out }
+}
+
+fn sin_cu(x: f32) -> f32 {
+    sincos_cu(x, false)
+}
+
+fn cos_cu(x: f32) -> f32 {
+    sincos_cu(x, true)
+}
+
+/// Componentwise addition used by the segmented reduction model.
+trait CubAdd: Copy {
+    fn zero() -> Self;
+    fn add(self, rhs: Self) -> Self;
+}
+
+impl CubAdd for f32 {
+    fn zero() -> Self {
+        0.0
+    }
+
+    fn add(self, rhs: Self) -> Self {
+        self + rhs
+    }
+}
+
+impl CubAdd for [f32; 3] {
+    fn zero() -> Self {
+        [0.0, 0.0, 0.0]
+    }
+
+    fn add(self, rhs: Self) -> Self {
+        [self[0] + rhs[0], self[1] + rhs[1], self[2] + rhs[2]]
+    }
+}
+
+/// Follows the segmented partial-tile reduction order for a segment shorter
+/// than
+/// 4096 elements: striped 256-thread accumulation, per-warp adjacent carry
+/// tree, then left-to-right warp aggregate combination.
+fn cub_segment_sum<T: CubAdd>(length: usize, value: impl Fn(usize) -> T) -> T {
+    if length == 0 {
+        return T::zero();
+    }
+    let mut accumulators = [T::zero(); 256];
+    for (thread, slot) in accumulators.iter_mut().enumerate() {
+        if thread < length {
+            let mut sum = value(thread);
+            let mut index = thread + 256;
+            while index < length {
+                sum = T::add(sum, value(index));
+                index += 256;
+            }
+            *slot = sum;
+        }
+    }
+    let mut combined = T::zero();
+    let mut has_warp = false;
+    let mut warp = 0usize;
+    while warp < 8 && warp * 32 < length {
+        let base = warp * 32;
+        let lane_count = (length - base).min(32);
+        let mut lanes = [T::zero(); 32];
+        lanes[..lane_count].copy_from_slice(&accumulators[base..base + lane_count]);
+        for offset in [1usize, 2, 4, 8, 16] {
+            let previous = lanes;
+            let mut next = previous;
+            let mut lane = 0usize;
+            while lane < lane_count {
+                if lane + offset < lane_count {
+                    next[lane] = T::add(previous[lane], previous[lane + offset]);
+                }
+                lane += 1;
+            }
+            lanes = next;
+        }
+        if has_warp {
+            combined = T::add(combined, lanes[0]);
+        } else {
+            combined = lanes[0];
+            has_warp = true;
+        }
+        warp += 1;
+    }
+    combined
 }
 
 /// Unique chart-pair edge with its summed adjacency length.
@@ -319,20 +483,18 @@ fn compute_chart_cones(
     for chart in 0..chart_capacity {
         let start = chart_face_offsets[chart];
         let end = chart_face_offsets[chart + 1];
-        let row = &face_order[start..end];
-        let mut sum_area = 0.0_f32;
-        let mut sum_normal = [0.0_f32; 3];
-        for &face in row {
-            let face_index = face as usize;
-            sum_area += face_areas[face_index];
-            sum_normal[0] += face_normals[face_index][0];
-            sum_normal[1] += face_normals[face_index][1];
-            sum_normal[2] += face_normals[face_index][2];
-        }
+        let row_len = end - start;
+        let sum_area = cub_segment_sum(row_len, |index| {
+            face_areas[face_order[start + index] as usize]
+        });
+        let sum_normal = cub_segment_sum(row_len, |index| {
+            face_normals[face_order[start + index] as usize]
+        });
         let axis = normalize_div(sum_normal);
         let mut half_angle = 0.0_f32;
-        for &face in row {
-            let deviation = acos_clamped(dot3(axis, face_normals[face as usize]));
+        for &face in &face_order[start..end] {
+            let face = face as usize;
+            let deviation = acos_clamped(dot3(axis, face_normals[face]));
             if deviation > half_angle {
                 half_angle = deviation;
             }
@@ -369,19 +531,17 @@ fn compute_costs(
             let angle = acos_clamped(cos_angle);
             let low = (-half0).min(angle - half1);
             let high = half0.max(angle + half1);
-            let half = (high - low) * 0.5_f32;
             let new_area = cones.areas[c0] + cones.areas[c1];
             let new_perimeter =
                 (adjacency.perimeters[c0] + adjacency.perimeters[c1]) - 2.0_f32 * pair.length;
-            let mut cost = half;
-            cost += area_penalty_weight * new_area;
             let ratio = if new_area.is_finite() && new_area > 0.0 {
                 (new_perimeter * new_perimeter) / new_area
             } else {
                 0.0_f32
             };
-            cost += perimeter_area_ratio_weight * ratio;
-            cost
+            let area_term = new_area * area_penalty_weight;
+            let cost0 = (high - low).mul_add(0.5_f32, area_term);
+            ratio.mul_add(perimeter_area_ratio_weight, cost0)
         })
         .collect()
 }
@@ -443,20 +603,21 @@ fn collapse_edges(
             axis0
         } else {
             let new_angle = (high + low) * 0.5_f32;
+            let neg_cos = -cos_angle;
             let dir_raw = [
-                axis1[0] - axis0[0] * cos_angle,
-                axis1[1] - axis0[1] * cos_angle,
-                axis1[2] - axis0[2] * cos_angle,
+                axis0[0].mul_add(neg_cos, axis1[0]),
+                axis0[1].mul_add(neg_cos, axis1[1]),
+                axis0[2].mul_add(neg_cos, axis1[2]),
             ];
-            let dir = normalize_div(dir_raw);
-            let cos_angle_new = new_angle.cos();
-            let sin_angle_new = new_angle.sin();
+            let dir = normalize_rsqrt(dir_raw);
+            let cos_angle_new = cos_cu(new_angle);
+            let sin_angle_new = sin_cu(new_angle);
             let combined = [
-                axis0[0] * cos_angle_new + dir[0] * sin_angle_new,
-                axis0[1] * cos_angle_new + dir[1] * sin_angle_new,
-                axis0[2] * cos_angle_new + dir[2] * sin_angle_new,
+                dir[0].mul_add(sin_angle_new, axis0[0] * cos_angle_new),
+                dir[1].mul_add(sin_angle_new, axis0[1] * cos_angle_new),
+                dir[2].mul_add(sin_angle_new, axis0[2] * cos_angle_new),
             ];
-            normalize_div(combined)
+            normalize_rsqrt(combined)
         };
         cones.axes[c0] = new_axis;
         cones.half_angles[c0] = new_half;
@@ -530,8 +691,7 @@ fn refine_charts(
             if geo_similarity <= 0.0 {
                 continue;
             }
-            let smooth_similarity = smooth_scores[index] * smooth_strength;
-            let total = geo_similarity + smooth_similarity;
+            let total = smooth_scores[index].mul_add(smooth_strength, geo_similarity);
             if candidate == current_chart && best_total == -1e9 {
                 best_total = total;
                 best_chart = candidate;
@@ -697,3 +857,6 @@ fn construct_chart_mesh(
         chart_count,
     )
 }
+
+#[cfg(test)]
+mod tests;

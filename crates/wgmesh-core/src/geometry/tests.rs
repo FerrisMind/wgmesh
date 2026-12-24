@@ -6,6 +6,80 @@ fn mesh(positions: Vec<[f32; 3]>, faces: Vec<[u32; 3]>) -> MeshData {
     MeshData::new(positions, faces).expect("test mesh should be valid")
 }
 
+#[test]
+fn face_cross_matches_fused_multiply_add_order() {
+    let positions = [
+        [-0.5100382, 0.30808166, 0.34948424],
+        [7.845839, -12.908111, 4.5137906],
+        [0.4509483, -0.16119641, -5.0753756],
+    ];
+    let cross = face_cross(&positions, [0, 1, 2]);
+
+    assert_eq!(
+        cross.map(f32::to_bits),
+        [0x4293_4ce8, 0x4245_5342, 0x410c_783b]
+    );
+}
+
+#[test]
+fn norm2_matches_validated_accumulation_order() {
+    let cross = [73.65021, 49.331306, 8.779353];
+
+    assert_eq!(norm2(cross).to_bits(), 0x45f7_f811);
+}
+
+#[test]
+fn normalize_uses_raw_rsqrt_multiplication() {
+    let cross = [3.7, 1.4849999, 4.7475];
+
+    assert_eq!(norm2(cross).to_bits(), 0x4219_bc66);
+    assert_eq!(
+        normalize(cross).map(f32::to_bits),
+        [0x3f18_c942, 0x3e75_48a1, 0x3f44_0a89]
+    );
+}
+
+#[test]
+fn face_geometry_matches_validated_cuda_arithmetic_bits() {
+    let data = mesh(
+        vec![
+            [-0.5100382, 0.30808166, 0.34948424],
+            [7.845839, -12.908111, 4.5137906],
+            [0.4509483, -0.16119641, -5.0753756],
+        ],
+        vec![[0, 1, 2]],
+    );
+    let geometry = compute(&data).expect("mesh is valid");
+
+    assert_eq!(geometry.face_areas()[0].to_bits(), 0x4232_2847);
+    assert_eq!(
+        geometry.face_normals()[0].map(f32::to_bits),
+        [0x3f53_a923, 0x3f0d_c57f, 0x3dc9_d869]
+    );
+}
+
+#[test]
+fn vertex_normal_sums_raw_crosses_in_ascending_face_order() {
+    let data = mesh(
+        vec![
+            [-0.90712714, 0.69875664, 8.3330965],
+            [-0.20480865, 2.9603436, 3.236345],
+            [11.797943, 1.319334, 0.13758467],
+            [5.6085215, -15.405255, -0.23462656],
+            [-4.432243, 0.29191682, 0.52738786],
+            [0.16521026, 2.3371437, -3.2631423],
+            [7.395631, -0.8137382, -7.2140913],
+        ],
+        vec![[0, 1, 2], [0, 3, 4], [0, 5, 6]],
+    );
+    let geometry = compute(&data).expect("mesh is valid");
+
+    assert_eq!(
+        geometry.vertex_normals()[0].map(f32::to_bits),
+        [0x3ef3_b793, 0xbedb_b5d1, 0xbf44_83f9]
+    );
+}
+
 fn cube() -> MeshData {
     let positions = vec![
         [0.0, 0.0, 0.0],

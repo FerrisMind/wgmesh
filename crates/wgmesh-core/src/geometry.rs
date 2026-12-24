@@ -10,6 +10,7 @@
 //! first incident face.
 
 use crate::connectivity::{self, Connectivity};
+use crate::cu_math::rsqrtf;
 use crate::error::{Result, WgMeshError};
 use crate::mesh_data::MeshData;
 
@@ -167,23 +168,28 @@ fn face_cross(positions: &[[f32; 3]], face: [u32; 3]) -> [f32; 3] {
     let e2 = [v2[0] - v0[0], v2[1] - v0[1], v2[2] - v0[2]];
 
     [
-        e1[1] * e2[2] - e1[2] * e2[1],
-        e1[2] * e2[0] - e1[0] * e2[2],
-        e1[0] * e2[1] - e1[1] * e2[0],
+        e1[1].mul_add(e2[2], -(e1[2] * e2[1])),
+        e1[2].mul_add(e2[0], -(e1[0] * e2[2])),
+        e1[0].mul_add(e2[1], -(e1[1] * e2[0])),
     ]
 }
 
-fn cross_norm(vector: [f32; 3]) -> f32 {
+fn norm2(vector: [f32; 3]) -> f32 {
     let [x, y, z] = vector;
-    (x * x + y * y + z * z).sqrt()
+    let t = y * y;
+    let t = x.mul_add(x, t);
+    z.mul_add(z, t)
+}
+
+fn cross_norm(vector: [f32; 3]) -> f32 {
+    norm2(vector).sqrt()
 }
 
 fn has_valid_direction(vector: [f32; 3]) -> bool {
     if !vector.iter().all(|component| component.is_finite()) {
         return false;
     }
-    let [x, y, z] = vector;
-    let length_sq = x * x + y * y + z * z;
+    let length_sq = norm2(vector);
     length_sq.is_finite() && length_sq > 0.0
 }
 
@@ -192,8 +198,7 @@ fn normalize(vector: [f32; 3]) -> [f32; 3] {
         return [0.0; 3];
     }
     let [x, y, z] = vector;
-    let length_sq = x * x + y * y + z * z;
-    let inv_length = 1.0_f32 / length_sq.sqrt();
+    let inv_length = rsqrtf(norm2(vector));
     let normalized = [x * inv_length, y * inv_length, z * inv_length];
     if normalized.iter().all(|component| component.is_finite()) {
         normalized
