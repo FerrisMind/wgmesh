@@ -335,3 +335,29 @@ fn default_merge_round_cap_matches_reference() {
     assert_eq!(256, NORMAL_CONE_MAX_ROUNDS);
     assert_eq!(256, NormalConeOptions::default().max_rounds);
 }
+
+/// Open meshes only count chart-adjacency edges towards the perimeter, matching
+/// the reference behavior. Two coplanar triangles on an open unit square share one
+/// diagonal of length sqrt(2); with the default face-edge perimeter the cost
+/// term would be 16 and block the merge, while the chart-boundary perimeter
+/// cancels to zero and the coplanar pair merges.
+#[test]
+fn open_mesh_perimeter_uses_chart_adjacency_only() {
+    let vertices = [
+        [0.0, 0.0, 0.0],
+        [1.0, 0.0, 0.0],
+        [1.0, 1.0, 0.0],
+        [0.0, 1.0, 0.0],
+    ];
+    let faces = [0, 1, 2, 0, 2, 3];
+    let options = NormalConeOptions {
+        cone_half_angle_rad: 0.0,
+        area_weight: 0.0,
+        perimeter_area_weight: 1.0,
+        max_rounds: 1,
+    };
+    let partition = normal_cone_clusters(&vertices, &faces, &options).expect("valid mesh");
+    assert_eq!(partition.clusters, vec![vec![0, 1]]);
+    assert_eq!(partition.rounds, 1);
+    assert_partition_consistent(&partition, 2);
+}

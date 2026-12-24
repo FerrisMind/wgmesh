@@ -389,26 +389,6 @@ pub(super) fn simplify_cumesh_with(
     }
 }
 
-#[cfg(test)]
-fn simplify_pass(
-    positions: &[[f32; 3]],
-    origins: &[u32],
-    faces: &[[u32; 3]],
-    threshold: f32,
-    lambda_edge_length: f32,
-    lambda_skinny: f32,
-) -> PassOutput {
-    simplify_pass_with_target(
-        positions,
-        origins,
-        faces,
-        threshold,
-        lambda_edge_length,
-        lambda_skinny,
-        None,
-    )
-}
-
 fn simplify_pass_with_target(
     positions: &[[f32; 3]],
     origins: &[u32],

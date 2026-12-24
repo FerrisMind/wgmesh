@@ -842,3 +842,41 @@ fn official_cumesh_goldens_match() {
     }
     assert!(compared > 0, "no official remesh goldens were compared");
 }
+
+/// Regression for the narrow-band cutoff boundary: rounding `eps + threshold`
+/// or its square can prune a point whose queried distance still satisfies
+/// `|distance - eps| < threshold`. The constants come from an f32 search for
+/// a squared distance one ULP above `(eps + threshold)^2` whose square root
+/// still passes the strict filter.
+#[test]
+fn narrow_band_cutoff_keeps_boundary_distance() {
+    let eps = 6.800_295e12_f32;
+    let threshold = 9.954_804e11_f32;
+    let old_cutoff = eps + threshold;
+    let old_sq = old_cutoff * old_cutoff;
+    let boundary_sq = f32::from_bits(old_sq.to_bits() + 1);
+    let boundary_distance = boundary_sq.sqrt();
+    assert!(
+        (boundary_distance - eps).abs() < threshold,
+        "boundary distance must pass the exact narrow-band filter"
+    );
+    assert!(
+        boundary_sq > old_sq,
+        "old cutoff squared must reject the boundary distance"
+    );
+
+    let cutoff = narrow_band_cutoff(eps, threshold);
+    assert!(cutoff.is_finite());
+    assert!(
+        boundary_sq <= cutoff * cutoff,
+        "new cutoff must admit the boundary squared distance"
+    );
+}
+
+#[test]
+fn narrow_band_cutoff_saturates_and_rounds_up() {
+    assert_eq!(narrow_band_cutoff(f32::MAX, f32::MAX), f32::MAX);
+    let cutoff = narrow_band_cutoff(0.0, 1.0);
+    assert!(cutoff.is_finite());
+    assert!(cutoff >= 1.0);
+}

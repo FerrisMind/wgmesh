@@ -213,7 +213,7 @@ pub fn fill_holes_with_centroids(
     faces: &[u32],
     max_hole_perimeter: f32,
 ) -> (Vec<f32>, Vec<u32>) {
-    fill_holes_with_centroids_impl(vertices, faces, max_hole_perimeter, false)
+    fill_holes_with_centroids_impl(vertices, faces, max_hole_perimeter, false, None)
 }
 
 /// Extension: the reference hole filling plus welded-geometric pinhole closure.
@@ -229,7 +229,21 @@ pub fn fill_holes_with_centroids_robust(
     faces: &[u32],
     max_hole_perimeter: f32,
 ) -> (Vec<f32>, Vec<u32>) {
-    fill_holes_with_centroids_impl(vertices, faces, max_hole_perimeter, true)
+    fill_holes_with_centroids_impl(vertices, faces, max_hole_perimeter, true, None)
+}
+
+/// Internal entry point: when `origins` is `Some`, it is extended with one
+/// provenance entry per appended centroid vertex (the origin of a boundary
+/// vertex belonging to the filled loop). Callers pass an `origins` slice whose
+/// length equals `vertices.len() / 3`; entries for pre-existing vertices are
+/// left untouched.
+fn fill_holes_with_centroids_tracked(
+    vertices: &[f32],
+    faces: &[u32],
+    max_hole_perimeter: f32,
+    origins: &mut Vec<u32>,
+) -> (Vec<f32>, Vec<u32>) {
+    fill_holes_with_centroids_impl(vertices, faces, max_hole_perimeter, false, Some(origins))
 }
 
 fn fill_holes_with_centroids_impl(
@@ -237,6 +251,7 @@ fn fill_holes_with_centroids_impl(
     faces: &[u32],
     max_hole_perimeter: f32,
     close_welded: bool,
+    mut origins: Option<&mut Vec<u32>>,
 ) -> (Vec<f32>, Vec<u32>) {
     let vertex_count = vertices.len() / 3;
     let vertex_count_u32 = vertex_count as u32;
@@ -379,7 +394,10 @@ fn fill_holes_with_centroids_impl(
                 midpoint_sum[1] += (a[1] + b[1]) * 0.5;
                 midpoint_sum[2] += (a[2] + b[2]) * 0.5;
             }
-            if perimeter.is_nan() || perimeter >= max_hole_perimeter {
+            // the reference masks loops with `LessThanOp`: a NaN threshold or
+            // perimeter fails the strict comparison and rejects the loop.
+            let within_limit = perimeter < max_hole_perimeter;
+            if !within_limit {
                 continue;
             }
 
@@ -390,6 +408,14 @@ fn fill_holes_with_centroids_impl(
                 midpoint_sum[2] / count_f,
             ];
             let centroid_index = (new_vertices.len() / 3) as u32;
+            if let Some(origins) = origins.as_deref_mut() {
+                debug_assert_eq!(origins.len(), centroid_index as usize);
+                // Inherit the origin of the loop's first sorted boundary
+                // edge endpoint so attribute transfer has an in-range input
+                // index even for added centroid vertices.
+                let inherited = origins[boundary_edges[edges_idx[0] as usize][0] as usize];
+                origins.push(inherited);
+            }
             new_vertices.extend_from_slice(&centroid);
             for &ei in edges_idx {
                 // the reference packs `(min << 32) | max`, then decodes
@@ -408,7 +434,12 @@ fn fill_holes_with_centroids_impl(
     // by welding positions for the cycle search; the emitted triangles
     // reference one representative index per welded position.
     if close_welded {
-        fill_welded_boundary_cycles(&mut new_vertices, &mut new_faces, max_hole_perimeter);
+        fill_welded_boundary_cycles(
+            &mut new_vertices,
+            &mut new_faces,
+            max_hole_perimeter,
+            origins,
+        );
     }
 
     (new_vertices, new_faces)
@@ -429,6 +460,7 @@ fn fill_welded_boundary_cycles(
     vertices: &mut Vec<f32>,
     faces: &mut Vec<u32>,
     max_hole_perimeter: f32,
+    mut origins: Option<&mut Vec<u32>>,
 ) {
     if faces.len() < 3 {
         return;
@@ -602,7 +634,9 @@ fn fill_welded_boundary_cycles(
             let b = weld_positions[loop_welded[(i + 1) % n] as usize];
             perimeter += dist(a, b);
         }
-        if perimeter.is_nan() || perimeter >= max_hole_perimeter {
+        // Same `LessThanOp` NaN rejection as the reference pass.
+        let within_limit = perimeter < max_hole_perimeter;
+        if !within_limit {
             continue;
         }
         // Follow the owning face's direction: the fill must traverse every
@@ -697,6 +731,11 @@ fn fill_welded_boundary_cycles(
             continue;
         }
         let centroid_index = (vertices.len() / 3) as u32;
+        if let Some(origins) = origins.as_deref_mut() {
+            debug_assert_eq!(origins.len(), centroid_index as usize);
+            let inherited = origins[representative(loop_welded[0]) as usize];
+            origins.push(inherited);
+        }
         vertices.extend_from_slice(&centroid);
         for i in 0..n {
             let cur = representative(loop_welded[i]);
@@ -1068,8 +1107,9 @@ fn unify_face_orientations_impl(vertices: &[f32], faces: &[u32], outward: bool) 
 ///   produced by the merge) are dropped, matching what the following
 ///   decimation pass would discard anyway.
 /// - `epsilon` is an absolute distance in world units. `epsilon <= 0`, NaN,
-///   or an empty mesh returns the compacted input unchanged (pymeshlab with
-///   a zero threshold merges nothing).
+///   infinite, or an empty mesh returns the compacted input unchanged
+///   (pymeshlab with a zero threshold merges nothing; non-finite thresholds
+///   are not merge-everything sentinels).
 /// - Non-finite vertices are treated as unmergeable (they stay their own
 ///   representatives, and only their out-of-range faces are dropped).
 pub fn merge_close_vertices(vertices: &[f32], faces: &[u32], epsilon: f32) -> MeshEditResult {
@@ -1081,11 +1121,7 @@ pub fn merge_close_vertices(vertices: &[f32], faces: &[u32], epsilon: f32) -> Me
         return compact_mesh(vertices, faces);
     }
 
-    let epsilon_sq = if epsilon.is_infinite() {
-        f32::INFINITY
-    } else {
-        epsilon * epsilon
-    };
+    let epsilon_sq = epsilon * epsilon;
     let cell_size = epsilon;
 
     // Spatial hash: cell key -> kept representative indices (insertion order).
@@ -1105,7 +1141,15 @@ pub fn merge_close_vertices(vertices: &[f32], faces: &[u32], epsilon: f32) -> Me
             for dx in -1_i64..=1 {
                 for dy in -1_i64..=1 {
                     for dz in -1_i64..=1 {
-                        let key = [cell[0] + dx, cell[1] + dy, cell[2] + dz];
+                        // Saturating adds mirror `hash_cell`'s saturating
+                        // float-to-int casts: huge finite coordinates collapse
+                        // into the boundary cells instead of overflowing the
+                        // neighbour key in debug builds or wrapping in release.
+                        let key = [
+                            cell[0].saturating_add(dx),
+                            cell[1].saturating_add(dy),
+                            cell[2].saturating_add(dz),
+                        ];
                         let Some(reps) = cells.get(&key) else {
                             continue;
                         };
@@ -1351,6 +1395,13 @@ pub fn simplify_mesh_with_options(
 /// 11. `unify_face_orientations`
 /// 12. `compact_mesh`
 ///
+/// `vertex_remap` is composed through every stage back to the original input
+/// vertex buffer: a surviving vertex maps to the input index it descends from
+/// (simplification/repair keep the provenance of the collapsed or split
+/// representative). A centroid vertex added by a hole-fill pass inherits the
+/// input index of a boundary vertex of the loop it closes, so every returned
+/// mapping is always a valid index into the input vertex buffer.
+///
 /// Free of pipeline-specific types; usable by any family.
 pub fn postprocess_mesh(
     vertices: &[f32],
@@ -1359,36 +1410,65 @@ pub fn postprocess_mesh(
     decimation_target: usize,
     min_component_area: f32,
 ) -> MeshEditResult {
-    let (vertices, faces) = fill_holes_with_centroids(vertices, faces, fill_hole_perimeter);
+    let input_vertex_count = vertices.len() / 3;
+    let mut origins: Vec<u32> = (0..input_vertex_count as u32).collect();
+
+    let (vertices, faces) =
+        fill_holes_with_centroids_tracked(vertices, faces, fill_hole_perimeter, &mut origins);
     let result = if decimation_target > 0 {
         // Step 1: aggressive simplification to 3x the final target.
         simplify_mesh(&vertices, &faces, decimation_target.saturating_mul(3))
     } else {
         compact_mesh(&vertices, &faces)
     };
-    let (vertices, faces) = (result.vertices, result.faces);
+    let (vertices, faces, mut origins) = compose_stage(result, origins);
 
     let faces = remove_duplicate_faces(vertices.len() / 3, &faces);
     let repaired = repair_non_manifold_edges(&vertices, &faces);
-    let (vertices, faces) = (repaired.vertices, repaired.faces);
+    let (vertices, faces, origins2) = compose_stage(repaired, origins);
+    origins = origins2;
     let faces = remove_small_connected_components(&vertices, &faces, min_component_area);
 
-    let (vertices, faces) = fill_holes_with_centroids(&vertices, &faces, fill_hole_perimeter);
+    let (vertices, faces) =
+        fill_holes_with_centroids_tracked(&vertices, &faces, fill_hole_perimeter, &mut origins);
     let result = if decimation_target > 0 {
         simplify_mesh(&vertices, &faces, decimation_target)
     } else {
         compact_mesh(&vertices, &faces)
     };
-    let (vertices, faces) = (result.vertices, result.faces);
+    let (vertices, faces, mut origins) = compose_stage(result, origins);
 
     let faces = remove_duplicate_faces(vertices.len() / 3, &faces);
     let repaired = repair_non_manifold_edges(&vertices, &faces);
-    let (vertices, faces) = (repaired.vertices, repaired.faces);
+    let (vertices, faces, origins2) = compose_stage(repaired, origins);
+    origins = origins2;
     let faces = remove_small_connected_components(&vertices, &faces, min_component_area);
 
-    let (vertices, faces) = fill_holes_with_centroids(&vertices, &faces, fill_hole_perimeter);
+    let (vertices, faces) =
+        fill_holes_with_centroids_tracked(&vertices, &faces, fill_hole_perimeter, &mut origins);
     let faces = unify_face_orientations(&vertices, &faces);
-    compact_mesh(&vertices, &faces)
+    let staged = compact_mesh(&vertices, &faces);
+    let vertex_remap = staged
+        .vertex_remap
+        .iter()
+        .map(|&old| origins[old as usize])
+        .collect();
+    MeshEditResult {
+        vertices: staged.vertices,
+        faces: staged.faces,
+        vertex_remap,
+    }
+}
+
+/// Applies a stage's `vertex_remap` to the running provenance vector so the
+/// returned origins still point at original input vertices.
+fn compose_stage(result: MeshEditResult, origins: Vec<u32>) -> (Vec<f32>, Vec<u32>, Vec<u32>) {
+    let composed = result
+        .vertex_remap
+        .iter()
+        .map(|&old| origins[old as usize])
+        .collect();
+    (result.vertices, result.faces, composed)
 }
 
 // ---------------------------------------------------------------------------

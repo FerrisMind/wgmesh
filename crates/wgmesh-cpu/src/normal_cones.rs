@@ -122,8 +122,6 @@ struct FaceGeom {
     /// `1e-20` (reference behaviour).
     normal: [f32; 3],
     area: f32,
-    /// Lengths of the edges `v0v1`, `v1v2`, `v2v0`.
-    edge_len: [f32; 3],
 }
 
 /// Second-face registration state for one undirected vertex-index edge.
@@ -246,7 +244,6 @@ pub fn normal_cone_clusters(
                 normal_raw[2] * inv,
             ],
             area: 0.5 * cross_len,
-            edge_len: [length(e1), length(sub(p2, p1)), length(sub(p0, p2))],
         });
     }
 
@@ -356,15 +353,15 @@ pub fn normal_cone_clusters(
             half[ci] = half[ci].max(deviation);
         }
 
-        // Chart-pair shared boundary length; same-chart manifold edges are
-        // interior and get subtracted from the perimeter.
+        // Chart-pair boundary length, as in the reference behavior: only edges
+        // separating two charts contribute. Same-chart manifold edges are
+        // interior, and open or non-manifold boundary edges are not part of
+        // the chart adjacency, so neither enters the perimeter.
         let mut pair_len: BTreeMap<u64, f32> = BTreeMap::new();
-        let mut shared_in = vec![0.0f32; c];
         for &(a, b, len) in &adjacency {
             let ca = chart[a as usize] as usize;
             let cb = chart[b as usize] as usize;
             if ca == cb {
-                shared_in[ca] += 2.0 * len;
                 continue;
             }
             let (lo, hi) = if ca < cb { (ca, cb) } else { (cb, ca) };
@@ -373,14 +370,14 @@ pub fn normal_cone_clusters(
                 .or_insert(0.0) += len;
         }
 
-        // perimeter = total face-edge length - interior manifold length.
+        // the reference `get_chart_edge_cnt_kernel` adds each chart-pair edge length
+        // to both incident chart perimeters.
         let mut perim = vec![0.0f32; c];
-        for (face, &chart_id) in chart.iter().enumerate() {
-            let geom = face_geom[nd_faces[face] as usize].expect("non-degenerate face");
-            perim[chart_id as usize] += geom.edge_len[0] + geom.edge_len[1] + geom.edge_len[2];
-        }
-        for ci in 0..c {
-            perim[ci] -= shared_in[ci];
+        for (&key, &len) in &pair_len {
+            let c0 = (key >> 32) as usize;
+            let c1 = (key & 0xFFFF_FFFF) as usize;
+            perim[c0] += len;
+            perim[c1] += len;
         }
 
         // Pair costs. The BTreeMap iterates in (c0, c1) order, so `pairs` is

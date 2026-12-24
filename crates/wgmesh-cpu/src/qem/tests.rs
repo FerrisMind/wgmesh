@@ -1,5 +1,24 @@
 use super::*;
 
+fn simplify_pass(
+    positions: &[[f32; 3]],
+    origins: &[u32],
+    faces: &[[u32; 3]],
+    threshold: f32,
+    lambda_edge_length: f32,
+    lambda_skinny: f32,
+) -> PassOutput {
+    simplify_pass_with_target(
+        positions,
+        origins,
+        faces,
+        threshold,
+        lambda_edge_length,
+        lambda_skinny,
+        None,
+    )
+}
+
 #[test]
 fn qem_evaluates_plane_distance_squared() {
     let mut q = Qem::default();

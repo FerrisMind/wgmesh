@@ -201,7 +201,7 @@ fn cub_segmented_sum_matches_cuda_probe_for_small_segments() {
         (300, 0x0000_0000, 0x3f60_0000),
     ];
     for (length, expected, expected_sequential) in cases {
-        let actual = cub_segment_sum(length, sample_value);
+        let actual = cub_segment_sum(0, length, sample_value);
         assert_bits(actual, expected, &format!("cub sum length {length}"));
         assert_bits(
             sequential_sum(length),
@@ -217,7 +217,7 @@ fn cub_segmented_sum_matches_cuda_probe_for_small_segments() {
         }
     }
     assert_bits(
-        cub_segment_sum(0, |_| 1.0_f32),
+        cub_segment_sum(0, 0, |_| 1.0_f32),
         0x0000_0000,
         "empty segment",
     );
@@ -232,11 +232,62 @@ fn cub_segmented_float3_sum_matches_cuda_probe() {
         (300, [0x0000_0000, 0x443a_0000, 0x0000_0000]),
     ];
     for (length, expected) in cases {
-        let actual = cub_segment_sum(length, sample_vec3);
+        let actual = cub_segment_sum(0, length, sample_vec3);
         assert_vec_bits(actual, expected, &format!("cub float3 sum length {length}"));
     }
     assert_eq!(
-        cub_segment_sum(0, |_| [1.0_f32, 2.0, 3.0]),
+        cub_segment_sum(0, 0, |_| [1.0_f32, 2.0, 3.0]),
         [0.0_f32, 0.0, 0.0]
     );
+}
+
+/// Expected bit patterns for one segmented sum spanning the 4096-item
+/// tile boundary and every start alignment 0..4.
+#[test]
+fn cub_segmented_sum_large_segments_match_cuda_probe() {
+    let cases: [(usize, [u32; 4]); 7] = [
+        (4095, [0x0000_0000; 4]),
+        (4096, [0x431f_c000, 0, 0, 0]),
+        (4097, [0x4cbe_bc33, 0x4cbe_bc20, 0x4cbe_bc20, 0x4cbe_bc20]),
+        (5000, [0; 4]),
+        (8192, [0x431f_e000, 0, 0, 0]),
+        (10000, [0; 4]),
+        (16384, [0x4320_2000, 0, 0, 0]),
+    ];
+    for (length, expected_by_start) in cases {
+        for (start, expected) in expected_by_start.into_iter().enumerate() {
+            let actual = cub_segment_sum(start, length, sample_value);
+            assert_bits(
+                actual,
+                expected,
+                &format!("cub sum length {length} start {start}"),
+            );
+        }
+    }
+}
+
+/// Expected bit patterns for a `float3` accumulator. `float3` is not a
+/// primitive vector type, so every start alignment keeps the scalar
+/// striped order.
+#[test]
+fn cub_segmented_float3_large_segments_match_cuda_probe() {
+    let cases: [(usize, [u32; 3]); 7] = [
+        (4095, [0x0000_0000, 0x461f_de00, 0x0000_0000]),
+        (4096, [0x0000_0000, 0x4976_a390, 0x0000_0000]),
+        (4097, [0x4cbe_bc20, 0x461f_ec00, 0xccbe_bc20]),
+        (5000, [0x0000_0000, 0x4643_3200, 0x0000_0000]),
+        (8192, [0x0000_0000, 0x469f_f400, 0x0000_0000]),
+        (10000, [0x0000_0000, 0x497a_3e58, 0x0000_0000]),
+        (16384, [0x0000_0000, 0x497e_2388, 0x0000_0000]),
+    ];
+    for (length, expected) in cases {
+        for start in 0..4 {
+            let actual = cub_segment_sum(start, length, sample_vec3);
+            assert_vec_bits(
+                actual,
+                expected,
+                &format!("cub float3 sum length {length} start {start}"),
+            );
+        }
+    }
 }

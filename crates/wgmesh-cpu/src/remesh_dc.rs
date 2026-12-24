@@ -147,6 +147,34 @@ const QUAD_SPLIT_2_P: [usize; 6] = [0, 3, 1, 3, 2, 1];
 /// result vector stays bounded on high-resolution grids.
 const QUERY_CHUNK: usize = 1 << 16;
 
+/// Next representable positive f32 above `value`.
+fn next_up_positive(value: f32) -> f32 {
+    if !value.is_finite() || value <= 0.0 {
+        return value;
+    }
+    f32::from_bits(value.to_bits() + 1)
+}
+
+/// Upper bound for the narrow-band BVH cutoff. The exact narrow-band edge is
+/// `eps + threshold`, but the f32 cutoff also gets squared inside the BVH
+/// distance comparison; rounding `eps + threshold` and that square (or the
+/// distance square) in the wrong direction can prune a point whose queried
+/// `unsigned_distance` still satisfies `|distance - eps| < threshold`. Round
+/// the sum upward and add two ULPs of headroom. Non-finite sums saturate to
+/// `f32::MAX`, which the BVH accepts as a finite cutoff.
+fn narrow_band_cutoff(eps: f32, threshold: f32) -> f32 {
+    let exact = eps as f64 + threshold as f64;
+    if !exact.is_finite() || exact >= f32::MAX as f64 {
+        return f32::MAX;
+    }
+    let mut cutoff = exact as f32;
+    if (cutoff as f64) < exact {
+        cutoff = next_up_positive(cutoff);
+    }
+    cutoff = next_up_positive(next_up_positive(cutoff));
+    if cutoff.is_finite() { cutoff } else { f32::MAX }
+}
+
 /// Options for [`remesh_narrow_band_dc`].
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct RemeshDcOptions {
@@ -280,9 +308,10 @@ pub fn remesh_narrow_band_dc<'mesh>(
         // its center is within `eps + threshold` of the input surface. Passing
         // that cutoff to the BVH prunes every node whose AABB lower bound is
         // already outside the narrow band, instead of walking the whole tree
-        // for ambient grid cells far from the surface.
-        let cutoff = eps + threshold;
-        let cutoff = if cutoff.is_finite() { cutoff } else { f32::MAX };
+        // for ambient grid cells far from the surface. The cutoff rounds up
+        // with headroom so squared-distance comparisons in the BVH cannot
+        // reject a point the exact strict filter below would keep.
+        let cutoff = narrow_band_cutoff(eps, threshold);
         // The UDF queries are independent and `bvh.closest_points_within` is
         // `&self`; fan the chunks out across threads. `par_chunks` is an
         // indexed parallel iterator, so the collected `kept` order is serial.
