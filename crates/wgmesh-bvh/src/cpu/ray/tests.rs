@@ -129,6 +129,63 @@ fn ray_triangle_t_boundaries_and_rejections() {
 }
 
 #[test]
+fn ray_triangle_t_rejects_nan_and_overflowed_barycentrics() {
+    let a = [0.0, 0.0, 0.0];
+    let b = [1.0, 0.0, 0.0];
+    let c = [0.0, 1.0, 0.0];
+    let downward = [0.0, 0.0, -1.0];
+
+    // NaN components must fail the positive acceptance predicate instead of
+    // slipping through negated comparisons.
+    assert_eq!(
+        ray_triangle_t([f32::NAN, 0.25, 1.0], downward, a, b, c),
+        REJECTED_RAY_T
+    );
+    assert_eq!(
+        ray_triangle_t([0.25, 0.25, 1.0], [f32::NAN, 0.0, -1.0], a, b, c),
+        REJECTED_RAY_T
+    );
+
+    // Huge finite triangle and ray: the f32 barycentric math overflows to
+    // NaN, which must reject rather than record a bogus finite `t`.
+    let huge_a = [0.0, 0.0, 0.0];
+    let huge_b = [0.0, 1e19, 0.0];
+    let huge_c = [0.0, 0.0, 1e19];
+    let huge_t = ray_triangle_t([0.0, 1e19, 1e19], [1e35, 0.0, 0.0], huge_a, huge_b, huge_c);
+    assert_eq!(huge_t, REJECTED_RAY_T);
+}
+
+#[test]
+fn ray_aabb_entry_handles_extreme_finite_coordinates_without_nan() {
+    let min = [0.0, 0.0, 0.0];
+    let max = [1.0, 1.0, 1.0];
+
+    // Subtraction overflows to infinity; the slab entry must remain a clean
+    // miss rather than a NaN.
+    let entry = ray_aabb_entry([-f32::MAX, 0.5, 0.5], [1e35, 0.0, 0.0], min, max);
+    assert!(!entry.is_nan(), "extreme slab entry is NaN: {entry}");
+    assert!(entry > MAX_RAY_DISTANCE, "extreme ray must miss: {entry}");
+
+    // Zero-direction axis with finite extreme coordinates stays a clean miss.
+    let entry = ray_aabb_entry([f32::MAX, 0.5, 0.5], [0.0, 1.0, 0.0], min, max);
+    assert!(!entry.is_nan());
+    assert!(
+        entry > MAX_RAY_DISTANCE,
+        "outside slab must reject: {entry}"
+    );
+
+    // Origin exactly on an extreme finite slab boundary is accepted.
+    let extreme = [-f32::MAX, 0.0, 0.0];
+    let entry = ray_aabb_entry(
+        extreme,
+        [0.0, 1.0, 0.0],
+        [extreme[0], 0.0, 0.0],
+        [extreme[0], 1.0, 1.0],
+    );
+    assert_eq!(entry, 0.0);
+}
+
+#[test]
 fn ray_aabb_entry_uses_explicit_zero_slab_and_handles_equality() {
     let min = [0.0, 0.0, 0.0];
     let max = [1.0, 1.0, 1.0];

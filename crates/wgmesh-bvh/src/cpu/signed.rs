@@ -24,7 +24,12 @@
 //!   weight and returns NaN in that case (WgMesh extension).
 //! * Signing uses Rust `f32::copysign(distance, dot(avg_normal, point -
 //!   closest_point))`: the sign bit, including signed zero, is copied from
-//!   the normal-side dot product.
+//!   the normal-side dot product. If the f32 side dot is non-finite on
+//!   extreme finite inputs, the side is recomputed in f64 before taking its
+//!   sign.
+//! * Extreme finite meshes/query points use the overflow-safe f64
+//!   closest-point path. Result-returning distance APIs reject distances that
+//!   cannot be represented as finite `f32` with [`WgMeshError::InvalidInput`].
 //! * RayStab casts the same 32 Fibonacci-lattice stab rays as the
 //!   reference in both `-d` and `+d` directions using the ray module's
 //!   exact predicates; any miss means positive, all 64 hits mean negative.
@@ -40,8 +45,8 @@
 use wgmesh_core::{Result, SignedDistanceMode, WgMeshError};
 
 use super::{
-    MeshBvh, aabb_distance_sq, add, closest_point_on_triangle, cross, dist_sq, dot, scale, sub,
-    vertex,
+    MeshBvh, aabb_distance_sq, add, closest_point_on_triangle, cross, dist_sq, dot, dot_f64,
+    f64_point, scale, sub, sub_f64, vertex,
 };
 
 /// Squared-distance threshold for triangles averaged into the Watertight
@@ -83,16 +88,20 @@ impl<'a> MeshBvh<'a> {
     /// # Errors
     ///
     /// Returns [`WgMeshError::InvalidInput`] if any query point is
-    /// non-finite. All points are validated before any query runs. Empty
-    /// input returns an empty `Vec`.
+    /// non-finite or its closest distance exceeds the finite `f32` range. All
+    /// points are validated before any query runs. Empty input returns an
+    /// empty `Vec`.
     pub fn unsigned_distance(&self, points: &[[f32; 3]]) -> Result<Vec<DistanceHit>> {
         validate_points(points)?;
         let mut stack = Vec::with_capacity(64);
         let mut hits = Vec::with_capacity(points.len());
         for &point in points {
-            let closest = self.closest_point_for_distance(point, &mut stack);
+            let closest = self.closest_point_for_distance(point, &mut stack)?;
+            let distance = closest.finite_distance().ok_or_else(|| {
+                WgMeshError::invalid_input("closest distance exceeds the finite f32 range")
+            })?;
             hits.push(DistanceHit {
-                distance: closest.unsigned_distance,
+                distance,
                 face_id: closest.tri_id,
                 uvw: closest.uvw,
             });
@@ -111,8 +120,9 @@ impl<'a> MeshBvh<'a> {
     /// # Errors
     ///
     /// Returns [`WgMeshError::InvalidInput`] if any query point is
-    /// non-finite. All points are validated before any query runs. Empty
-    /// input returns an empty `Vec`.
+    /// non-finite or its closest distance exceeds the finite `f32` range. All
+    /// points are validated before any query runs. Empty input returns an
+    /// empty `Vec`.
     pub fn signed_distance(
         &self,
         points: &[[f32; 3]],
@@ -122,13 +132,15 @@ impl<'a> MeshBvh<'a> {
         let mut stack = Vec::with_capacity(64);
         let mut hits = Vec::with_capacity(points.len());
         for &point in points {
-            let closest = self.closest_point_for_distance(point, &mut stack);
+            let closest = self.closest_point_for_distance(point, &mut stack)?;
+            let unsigned = closest.finite_distance().ok_or_else(|| {
+                WgMeshError::invalid_input("closest distance exceeds the finite f32 range")
+            })?;
             let distance = match mode {
                 SignedDistanceMode::Watertight => {
-                    let unsigned = closest.unsigned_distance;
                     match self.watertight_sign_normal(closest.position, closest.tri_id) {
                         Some(normal) => {
-                            let side = dot(normal, sub(point, closest.position));
+                            let side = watertight_side(normal, point, closest.position);
                             f32::copysign(unsigned, side)
                         }
                         // No valid normal: positive distance directly so an
@@ -136,9 +148,7 @@ impl<'a> MeshBvh<'a> {
                         None => unsigned,
                     }
                 }
-                SignedDistanceMode::RayStab => {
-                    self.raystab_signed_distance(point, closest.unsigned_distance)
-                }
+                SignedDistanceMode::RayStab => self.raystab_signed_distance(point, unsigned),
             };
             hits.push(DistanceHit {
                 distance,
@@ -155,9 +165,12 @@ impl<'a> MeshBvh<'a> {
         &self,
         point: [f32; 3],
         stack: &mut Vec<u32>,
-    ) -> super::ClosestPoint {
-        self.query(point, None, stack)
-            .expect("a built BVH has at least one triangle")
+    ) -> Result<super::ClosestQuery> {
+        self.query(point, None, stack).ok_or_else(|| {
+            WgMeshError::InternalError(
+                "closest-point traversal found no triangle in a non-empty bvh".to_owned(),
+            )
+        })
     }
 
     /// Unit sign normal for Watertight mode around `sample`.
@@ -244,6 +257,20 @@ impl<'a> MeshBvh<'a> {
         }
         -distance
     }
+}
+
+/// Signing dot product with an f64 fallback when f32 subtraction or dot
+/// multiplication overflows or produces NaN for extreme finite coordinates.
+fn watertight_side(normal: [f32; 3], point: [f32; 3], closest: [f32; 3]) -> f32 {
+    let side = dot(normal, sub(point, closest));
+    if side.is_finite() {
+        return side;
+    }
+    let side = dot_f64(
+        f64_point(normal),
+        sub_f64(f64_point(point), f64_point(closest)),
+    );
+    if side.is_nan() { 0.0 } else { side as f32 }
 }
 
 /// Validate all query points before traversal.

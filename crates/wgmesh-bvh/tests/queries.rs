@@ -303,10 +303,10 @@ fn reference_ray_triangle(
     let u = d * -dot(q, v2v0);
     let v = d * dot(q, v1v0);
     let t = d * -dot(n, rov0);
-    if u < 0.0 || u > 1.0 || v < 0.0 || (u + v) > 1.0 || t < 0.0 {
-        1e6
-    } else {
+    if (0.0..=1.0).contains(&u) && (0.0..=1.0).contains(&v) && (u + v) <= 1.0 && t >= 0.0 {
         t
+    } else {
+        1e6
     }
 }
 
@@ -866,6 +866,24 @@ fn ray_extreme_finite_inputs_are_validated() {
 }
 
 #[test]
+fn ray_huge_triangle_overflow_is_a_miss_not_a_bogus_hit() {
+    // With the old negated predicate, NaN barycentrics slipped through and
+    // this out-of-triangle ray recorded face 0 with depth -0.0.
+    let vertices = [0.0f32, 0.0, 0.0, 0.0, 1.0e19, 0.0, 0.0, 0.0, 1.0e19];
+    let bvh = MeshBvh::build(&vertices, &[0u32, 1, 2]).expect("build huge triangle");
+    let hit = bvh
+        .ray_trace(&[[0.0, 1.0e19, 1.0e19]], &[[1.0e35, 0.0, 0.0]])
+        .expect("finite ray endpoint")
+        .remove(0);
+    assert_eq!(hit.face_id, None, "overflowed barycentrics must reject");
+    assert_eq!(hit.depth, 1000.0);
+    assert!(hit.position.iter().all(|value| value.is_finite()));
+    assert!(hit.position[0] > 1.0e37);
+    assert_eq!(hit.position[1], 1.0e19);
+    assert_eq!(hit.position[2], 1.0e19);
+}
+
+#[test]
 fn ray_hostile_inputs_and_empty_queries() {
     let (vertices, faces) = square_plane();
     let bvh = MeshBvh::build(&vertices, &faces).expect("build plane");
@@ -1119,6 +1137,128 @@ fn unsigned_distance_is_unbounded() {
     assert_eq!(hit.face_id, 0);
     assert_close(hit.distance, 1999.0, 1e-4, "unbounded distance");
     assert_eq!(hit.uvw, [0.0, 1.0, 0.0]);
+}
+
+#[test]
+fn extreme_finite_coordinates_never_panic_or_overflow_distances() {
+    // Regression: f32 edge/dot products overflowed to NaN, returning no hit
+    // and panicking in unsigned_distance/signed_distance (1e20 and 1e38).
+    let vertices = [0.0f32, 0.0, 0.0, 1.0e20, 0.0, 0.0, 0.0, 1.0e20, 0.0];
+    let faces = [0u32, 1, 2];
+    let bvh = MeshBvh::build(&vertices, &faces).expect("build extreme triangle");
+    let points = [
+        [3.0e19, 3.0e19, 0.0],
+        [1.0e20, 1.0e20, 0.0],
+        [1.0e20, -1.0e20, 0.5],
+    ];
+    let unsigned = bvh
+        .unsigned_distance(&points)
+        .expect("extreme finite coordinates must produce a finite result");
+    assert_eq!(unsigned.len(), points.len());
+    for hit in &unsigned {
+        assert!(
+            hit.distance.is_finite() && hit.distance >= 0.0,
+            "non-finite unsigned distance: {hit:?}"
+        );
+        assert!(hit.uvw.iter().all(|value| value.is_finite()));
+    }
+    assert_eq!(unsigned[0].face_id, 0);
+    assert!(
+        unsigned[0].distance <= 1.0e4,
+        "interior distance {}",
+        unsigned[0].distance
+    );
+    let diagonal = 1.0e20 / 2.0_f32.sqrt();
+    assert!(
+        (unsigned[1].distance - diagonal).abs() <= 0.01 * diagonal,
+        "hypotenuse distance {} vs {diagonal}",
+        unsigned[1].distance
+    );
+    let closest = bvh.closest_point(points[1]);
+    assert_eq!(closest.tri_id, 0);
+    assert!(closest.unsigned_distance.is_finite());
+    let within = bvh.closest_points_within(&points, 2.0e20);
+    assert!(within.iter().all(Option::is_some));
+    assert_eq!(within[1].expect("inside cutoff").tri_id, 0);
+
+    for mode in [SignedDistanceMode::Watertight, SignedDistanceMode::RayStab] {
+        let signed = bvh
+            .signed_distance(&points, mode)
+            .expect("extreme finite signed query must succeed");
+        for (hit, reference) in signed.iter().zip(unsigned.iter()) {
+            assert!(
+                hit.distance.is_finite(),
+                "{mode:?} produced non-finite distance: {hit:?}"
+            );
+            assert_eq!(hit.face_id, reference.face_id);
+            assert_eq!(hit.uvw, reference.uvw);
+            assert_eq!(hit.distance.abs(), reference.distance);
+        }
+        // The last point lies on the +z side of the planar triangle; the
+        // f32 side dot overflows, so the f64 fallback must preserve positive.
+        assert!(signed[2].distance > 0.0, "{mode:?} sign must be positive");
+    }
+
+    // Far query against a unit triangle used to produce `inf` because the
+    // squared distance overflowed f32.
+    let unit_vertices = [0.0f32, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0];
+    let unit_bvh = MeshBvh::build(&unit_vertices, &[0u32, 1, 2]).expect("build unit triangle");
+    let far = unit_bvh
+        .unsigned_distance(&[[1.0e38, 0.0, 0.0]])
+        .expect("far finite query")
+        .remove(0);
+    assert_eq!(far.face_id, 0);
+    assert!(far.distance.is_finite() && far.distance > 1.0e37);
+    for mode in [SignedDistanceMode::Watertight, SignedDistanceMode::RayStab] {
+        let hit = unit_bvh
+            .signed_distance(&[[1.0e38, 0.0, 0.0]], mode)
+            .expect("far signed query")
+            .remove(0);
+        assert!(
+            hit.distance.is_finite() && hit.distance > 0.0,
+            "{mode:?} far query gave {hit:?}"
+        );
+    }
+}
+
+#[test]
+fn unrepresentable_finite_distances_return_invalid_input_not_inf() {
+    // Repeated vertex at -f32::MAX; query at (+MAX, +MAX, 0) is roughly
+    // 7.6e38 away, beyond f32::MAX, but still finite in f64.
+    let vertices = [
+        -f32::MAX,
+        0.0,
+        0.0, //
+        -f32::MAX,
+        0.0,
+        0.0, //
+        -f32::MAX,
+        0.0,
+        0.0,
+    ];
+    let bvh = MeshBvh::build(&vertices, &[0u32, 1, 2]).expect("build finite point triangle");
+    let query = [f32::MAX, f32::MAX, 0.0];
+
+    let error = bvh
+        .unsigned_distance(&[query])
+        .expect_err("unrepresentable distance must be rejected");
+    assert!(matches!(error, WgMeshError::InvalidInput(_)));
+    for mode in [SignedDistanceMode::Watertight, SignedDistanceMode::RayStab] {
+        let error = bvh
+            .signed_distance(&[query], mode)
+            .expect_err("unrepresentable signed distance must be rejected");
+        assert!(matches!(error, WgMeshError::InvalidInput(_)));
+    }
+
+    // Infallible APIs do not panic; they saturate at f32::MAX.
+    let closest = bvh.closest_point(query);
+    assert_eq!(closest.unsigned_distance, f32::MAX);
+    assert!(closest.position.iter().all(|value| value.is_finite()));
+    assert!(closest.uvw.iter().all(|value| value.is_finite()));
+    assert_eq!(bvh.closest_points(&[query]), vec![closest]);
+
+    // A finite cutoff cannot be satisfied by an unrepresentable distance.
+    assert_eq!(bvh.closest_points_within(&[query], f32::MAX), vec![None]);
 }
 
 #[test]

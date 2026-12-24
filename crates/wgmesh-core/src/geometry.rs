@@ -6,8 +6,9 @@
 //!
 //! Robust extensions relative to the reference: zero or non-finite face crosses
 //! produce zero normals instead of NaN, isolated vertices get zero normals,
-//! and canceling vertex-normal sums fall back to the normalized normal of the
-//! first incident face.
+//! and canceling or overflowed vertex-normal sums fall back to the raw
+//! (unnormalized) first incident face cross exactly like the reference; when that
+//! fallback cross is itself zero or non-finite the vertex normal is zero.
 
 use crate::connectivity::{self, Connectivity};
 use crate::cu_math::rsqrtf;
@@ -148,8 +149,13 @@ pub fn compute_with_connectivity(data: &MeshData, connectivity: &Connectivity) -
 
         let normal = if has_valid_direction(sum) {
             normalize(sum)
-        } else if let Some(first_cross) = first_cross {
-            normalize(first_cross)
+        } else if let Some(first_cross) = first_cross
+            && has_valid_direction(first_cross)
+        {
+            // the reference assigns `first_face_normal` directly when
+            // `normal.normalize()` produces NaN; preserve its raw area-scaled
+            // magnitude rather than renormalizing it.
+            first_cross
         } else {
             [0.0_f32; 3]
         };

@@ -10,7 +10,9 @@ use crate::layout::{GpuFace, GpuVertex};
 /// finite coordinates, in-range indices, and lengths representable in `u32`.
 /// Empty meshes, isolated vertices, duplicate faces, repeated-index or
 /// zero-area faces and non-manifold edges are all accepted; cleanup
-/// operations handle those conditions.
+/// operations handle those conditions. With the `serde` feature enabled,
+/// deserialization validates through [`MeshData::new`] and rejects values that
+/// violate this contract.
 ///
 /// # Examples
 ///
@@ -26,10 +28,27 @@ use crate::layout::{GpuFace, GpuVertex};
 /// # Ok::<(), wgmesh_core::WgMeshError>(())
 /// ```
 #[derive(Debug, Clone, Default, PartialEq)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", derive(serde::Serialize))]
 pub struct MeshData {
     positions: Vec<[f32; 3]>,
     faces: Vec<[u32; 3]>,
+}
+
+#[cfg(feature = "serde")]
+impl<'de> serde::Deserialize<'de> for MeshData {
+    fn deserialize<D>(deserializer: D) -> core::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        #[derive(serde::Deserialize)]
+        struct MeshDataWire {
+            positions: Vec<[f32; 3]>,
+            faces: Vec<[u32; 3]>,
+        }
+
+        let wire = <MeshDataWire as serde::Deserialize>::deserialize(deserializer)?;
+        Self::new(wire.positions, wire.faces).map_err(serde::de::Error::custom)
+    }
 }
 
 impl MeshData {
