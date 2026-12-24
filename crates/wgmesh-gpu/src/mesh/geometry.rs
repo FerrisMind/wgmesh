@@ -10,23 +10,32 @@
 //! The reusable stages `build_face_geometry`, `build_vertex_normals` and
 //! `build_geometry` keep their outputs GPU-resident for Tasks 3-5.
 
+use std::sync::OnceLock;
+
 use bytemuck::{Pod, Zeroable};
 use wgmesh_core::{Geometry, Result, WgMeshError};
 
 use super::connectivity::{GpuCsr, build_vert2face};
+use super::exact_math::exact_math_source;
 use super::storage::PassStats;
-use super::wgsl::MESH_WORKGROUP_SIZE;
+use super::wgsl::{MESH_WORKGROUP_SIZE, concatenate_sources};
 use crate::error::capture_gpu_errors;
 use crate::{BindingSpec, BufferKind, BufferPool, GpuContext, PipelineCache};
 
 const GEOMETRY_WGSL: &str = include_str!("../shaders/mesh_geometry.wgsl");
+
+fn geometry_source() -> &'static str {
+    static SOURCE: OnceLock<String> = OnceLock::new();
+    SOURCE.get_or_init(|| concatenate_sources(&[exact_math_source(), GEOMETRY_WGSL]))
+}
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Pod, Zeroable)]
 struct MeshGeometryParams {
     vertex_count: u32,
     face_count: u32,
-    _pad0: u32,
+    /// Runtime-loaded zero (`+0.0`), read by held exact WGSL helpers as `z`.
+    zero: f32,
     _pad1: u32,
 }
 
@@ -121,7 +130,7 @@ fn encode_kernel(
 ) -> Result<()> {
     let device = ctx.device()?;
     let layout = cache.bind_group_layout(specs)?;
-    let pipeline = cache.compute_pipeline(GEOMETRY_WGSL, entry, specs)?;
+    let pipeline = cache.compute_pipeline(geometry_source(), entry, specs)?;
     let group = create_group(device, &layout, entries)?;
     {
         let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
@@ -176,7 +185,7 @@ fn build_face_geometry_inner(
     let params = MeshGeometryParams {
         vertex_count,
         face_count,
-        _pad0: 0,
+        zero: 0.0,
         _pad1: 0,
     };
     let params_buf = pool.upload_uniform(&params)?;
@@ -286,7 +295,7 @@ pub(crate) fn build_vertex_normals(
     let params = MeshGeometryParams {
         vertex_count,
         face_count,
-        _pad0: 0,
+        zero: 0.0,
         _pad1: 0,
     };
     let params_buf = pool.upload_uniform(&params)?;
