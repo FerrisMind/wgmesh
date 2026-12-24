@@ -5,6 +5,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde_json::Value;
 
+mod common;
+
 static COUNTER: AtomicU64 = AtomicU64::new(0);
 
 struct TempDir {
@@ -443,7 +445,7 @@ fn new_commands_report_null_wgpu_backend_on_cpu_and_string_on_gpu() {
         ]
         .iter()
         .any(|needle| message.contains(needle));
-        if gpu_missing && std::env::var("WGMESH_REQUIRE_GPU").as_deref() != Ok("1") {
+        if gpu_missing && !common::require_flag("WGMESH_REQUIRE_GPU") {
             eprintln!("skipping GPU test: no adapter ({})", message.trim());
             return;
         }

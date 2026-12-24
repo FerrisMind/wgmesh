@@ -1,11 +1,31 @@
 //! Shared reporting helpers: backend names, JSON output and sanitized paths.
 
+use std::fmt;
 use std::io::{self, Write};
 use std::path::Path;
 use std::time::Duration;
 
 use serde::Serialize;
 use wgmesh::{Backend, GpuContext, Mesh, OpStats, WgMeshError};
+
+/// I/O error wrapper keeping the original source while adding a sanitized name.
+#[derive(Debug)]
+struct NamedIoError {
+    name: String,
+    source: io::Error,
+}
+
+impl fmt::Display for NamedIoError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(formatter, "{}: {}", self.name, self.source)
+    }
+}
+
+impl std::error::Error for NamedIoError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.source)
+    }
+}
 
 /// Returns the sanitized display name of `path` without directory components.
 ///
@@ -32,8 +52,18 @@ pub fn elapsed_ms(duration: Duration) -> f64 {
 }
 
 /// Creates an I/O error prefixed with only the sanitized file name.
+///
+/// The original [`io::Error`] remains reachable through
+/// [`std::error::Error::source`].
 pub fn io_error(name: &str, error: io::Error) -> WgMeshError {
-    WgMeshError::IoError(io::Error::new(error.kind(), format!("{name}: {error}")))
+    let kind = error.kind();
+    WgMeshError::IoError(io::Error::new(
+        kind,
+        NamedIoError {
+            name: name.to_owned(),
+            source: error,
+        },
+    ))
 }
 
 /// Serializes `report` as one JSON object on stdout.

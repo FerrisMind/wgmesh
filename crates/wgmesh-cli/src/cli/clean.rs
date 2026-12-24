@@ -20,7 +20,10 @@ pub struct CleanArgs {
     /// Output mesh file; the format is inferred from the extension.
     pub output: std::path::PathBuf,
     /// Remove duplicate faces, keeping the first occurrence.
-    #[arg(long)]
+    ///
+    /// The spec-compatible `--remove-duplicates` spelling is accepted as an
+    /// alias.
+    #[arg(long, alias = "remove-duplicates")]
     pub remove_duplicate_faces: bool,
     /// Remove repeated-index and degenerate faces.
     #[arg(long)]

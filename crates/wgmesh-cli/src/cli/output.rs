@@ -1,12 +1,11 @@
 //! Output format validation and failure-safe mesh writing.
 
-use std::fs;
 use std::path::Path;
 
-use wgmesh::io::{MeshFormat, write_mesh, write_obj_with_uv};
+use wgmesh::io::{MeshFormat, ObjUvs, save_mesh_with_format, save_obj_with_uvs};
 use wgmesh::{MeshData, Result, UvUnwrapResult, WgMeshError};
 
-use super::report::{file_name, io_error};
+use super::report::file_name;
 
 /// Validates that `path` has a supported mesh file extension.
 ///
@@ -28,8 +27,9 @@ pub fn validate_output_format(path: &Path) -> Result<MeshFormat> {
 
 /// Writes `mesh` to `path` only after full serialization succeeds.
 ///
-/// Bytes are serialized in memory first, written to a temporary sibling file
-/// and renamed into place, so failures leave no output file behind.
+/// Bytes are serialized in memory first, written to a unique temporary
+/// sibling file and atomically renamed into place, so failures leave no
+/// output file behind and preserve any existing output file.
 ///
 /// # Errors
 ///
@@ -38,41 +38,7 @@ pub fn validate_output_format(path: &Path) -> Result<MeshFormat> {
 /// cannot represent the mesh, and [`WgMeshError::IoError`] on write failures.
 pub fn write_mesh_output(path: &Path, mesh: &MeshData) -> Result<()> {
     let format = validate_output_format(path)?;
-    let bytes = write_mesh(mesh, format)?;
-    let name = file_name(path);
-    let parent = path
-        .parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    let temp = parent.join(format!(".{name}.tmp-{}", std::process::id()));
-    if let Err(error) = fs::write(&temp, &bytes) {
-        let _ = fs::remove_file(&temp);
-        return Err(io_error(&name, error));
-    }
-    match fs::rename(&temp, path) {
-        Ok(()) => Ok(()),
-        Err(error) => {
-            let result = replace_existing(&temp, path, &name, error);
-            if result.is_err() {
-                let _ = fs::remove_file(&temp);
-            }
-            result
-        }
-    }
-}
-
-/// Replaces an existing output file when the platform refuses to rename over it.
-fn replace_existing(
-    temp: &Path,
-    path: &Path,
-    name: &str,
-    rename_error: std::io::Error,
-) -> Result<()> {
-    if !path.exists() {
-        return Err(io_error(name, rename_error));
-    }
-    fs::remove_file(path).map_err(|error| io_error(name, error))?;
-    fs::rename(temp, path).map_err(|error| io_error(name, error))
+    save_mesh_with_format(path, mesh, format)
 }
 
 /// Validates that `path` has the `.obj` extension required by `unwrap`.
@@ -105,8 +71,9 @@ pub fn validate_unwrap_output_path(path: &Path) -> Result<()> {
 ///
 /// The output mesh uses one UV per output vertex, so each face UV index
 /// equals its vertex index. OBJ bytes are serialized in memory first, written
-/// to a temporary sibling file and renamed into place, so failures leave no
-/// partial output file behind and keep any existing file untouched.
+/// to a unique temporary sibling file and atomically renamed into place, so
+/// failures leave no partial output file behind and keep any existing file
+/// untouched.
 ///
 /// # Errors
 ///
@@ -115,25 +82,9 @@ pub fn validate_unwrap_output_path(path: &Path) -> Result<()> {
 pub fn write_unwrap_output(path: &Path, result: &UvUnwrapResult) -> Result<()> {
     validate_unwrap_output_path(path)?;
     let mesh = MeshData::new(result.vertices().to_vec(), result.faces().to_vec())?;
-    let bytes = write_obj_with_uv(&mesh, result.uvs(), result.faces())?;
-    let name = file_name(path);
-    let parent = path
-        .parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    let temp = parent.join(format!(".{name}.tmp-{}", std::process::id()));
-    if let Err(error) = fs::write(&temp, &bytes) {
-        let _ = fs::remove_file(&temp);
-        return Err(io_error(&name, error));
-    }
-    match fs::rename(&temp, path) {
-        Ok(()) => Ok(()),
-        Err(error) => {
-            let result = replace_existing(&temp, path, &name, error);
-            if result.is_err() {
-                let _ = fs::remove_file(&temp);
-            }
-            result
-        }
-    }
+    let uvs = ObjUvs {
+        texcoords: result.uvs().to_vec(),
+        face_uv_indices: result.faces().to_vec(),
+    };
+    save_obj_with_uvs(path, &mesh, &uvs)
 }

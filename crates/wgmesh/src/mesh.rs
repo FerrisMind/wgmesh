@@ -238,28 +238,71 @@ impl Mesh {
     /// face order, and vertex normals are area-weighted unit vectors in vertex
     /// order. Computing geometry also ensures the connectivity cache is
     /// populated. GPU-backed meshes compute geometry with the GPU pipeline and
-    /// read back the validated CPU value.
+    /// read back the validated CPU value. Under [`Backend::Auto`], an
+    /// unsupported or device-limit preflight failure from either the
+    /// connectivity or geometry pipeline switches the mesh to CPU storage
+    /// permanently, clears all caches and computes both values on the CPU
+    /// (caching both); explicit [`Backend::Gpu`] errors and other failures
+    /// propagate without falling back.
     ///
     /// # Errors
     ///
     /// Propagates errors from [`connectivity::compute`], GPU executor geometry
     /// or connectivity pipelines, and [`geometry::compute_with_connectivity`];
-    /// the geometry cache remains empty on failure.
+    /// the geometry cache remains empty on failure. On a fallback, the
+    /// connectivity and geometry caches are both populated with CPU results.
     pub fn geometry(&mut self) -> Result<&Geometry> {
         if self.geometry.is_none() {
             let _ = self.connectivity()?;
-            let computed = match &mut self.storage {
+            let requested_backend = self.requested_backend;
+            let outcome = match &mut self.storage {
                 MeshStorage::Cpu(data) => {
                     let connectivity = self.connectivity.as_ref().ok_or_else(|| {
                         WgMeshError::InternalError(
                             "connectivity cache missing after compute".into(),
                         )
                     })?;
-                    geometry::compute_with_connectivity(data, connectivity)?
+                    GeometryOutcome::Ready(geometry::compute_with_connectivity(data, connectivity)?)
                 }
-                MeshStorage::Gpu { executor, data, .. } => executor.geometry(data)?,
+                MeshStorage::Gpu { executor, data, .. } => match executor.geometry(data) {
+                    Ok(geometry) => GeometryOutcome::Ready(geometry),
+                    Err(err) if should_fallback_to_cpu(requested_backend, &err) => {
+                        let cpu_data = data.to_mesh_data(executor.context())?;
+                        let connectivity = self
+                            .connectivity
+                            .as_ref()
+                            .ok_or_else(|| {
+                                WgMeshError::InternalError(
+                                    "connectivity cache missing after compute".into(),
+                                )
+                            })?
+                            .clone();
+                        let geometry =
+                            geometry::compute_with_connectivity(&cpu_data, &connectivity)?;
+                        GeometryOutcome::Fallback(Box::new(GeometryFallback {
+                            cpu_data,
+                            connectivity,
+                            geometry,
+                        }))
+                    }
+                    Err(err) => return Err(err),
+                },
             };
-            self.geometry = Some(computed);
+            match outcome {
+                GeometryOutcome::Ready(geometry) => self.geometry = Some(geometry),
+                GeometryOutcome::Fallback(fallback) => {
+                    let GeometryFallback {
+                        cpu_data,
+                        connectivity,
+                        geometry,
+                    } = *fallback;
+                    self.storage = MeshStorage::Cpu(cpu_data);
+                    self.effective_backend = Backend::Cpu;
+                    self.clear_cache();
+                    self.connectivity = Some(connectivity);
+                    self.geometry = Some(geometry);
+                }
+            }
         }
         self.geometry.as_ref().ok_or_else(|| {
             WgMeshError::InternalError("geometry cache missing after compute".into())
@@ -271,7 +314,11 @@ impl Mesh {
     /// Edges are canonically oriented as `[min, max]` and sorted by that key;
     /// CSR rows and adjacency pairs are in ascending id order. GPU-backed
     /// meshes compute connectivity with the GPU pipeline and read back the
-    /// validated CPU value.
+    /// validated CPU value. Under [`Backend::Auto`], an unsupported or
+    /// device-limit preflight failure switches the mesh to CPU storage
+    /// permanently, clears all caches and computes connectivity on the CPU;
+    /// explicit [`Backend::Gpu`] errors and other failures propagate without
+    /// falling back.
     ///
     /// # Errors
     ///
@@ -279,11 +326,36 @@ impl Mesh {
     /// pipeline; the cache remains empty on failure.
     pub fn connectivity(&mut self) -> Result<&Connectivity> {
         if self.connectivity.is_none() {
-            let computed = match &mut self.storage {
-                MeshStorage::Cpu(data) => connectivity::compute(data)?,
-                MeshStorage::Gpu { executor, data, .. } => executor.connectivity(data)?,
+            let requested_backend = self.requested_backend;
+            let outcome = match &mut self.storage {
+                MeshStorage::Cpu(data) => ConnectivityOutcome::Ready(connectivity::compute(data)?),
+                MeshStorage::Gpu { executor, data, .. } => match executor.connectivity(data) {
+                    Ok(connectivity) => ConnectivityOutcome::Ready(connectivity),
+                    Err(err) if should_fallback_to_cpu(requested_backend, &err) => {
+                        let cpu_data = data.to_mesh_data(executor.context())?;
+                        let connectivity = connectivity::compute(&cpu_data)?;
+                        ConnectivityOutcome::Fallback {
+                            cpu_data,
+                            connectivity,
+                        }
+                    }
+                    Err(err) => return Err(err),
+                },
             };
-            self.connectivity = Some(computed);
+            match outcome {
+                ConnectivityOutcome::Ready(connectivity) => {
+                    self.connectivity = Some(connectivity);
+                }
+                ConnectivityOutcome::Fallback {
+                    cpu_data,
+                    connectivity,
+                } => {
+                    self.storage = MeshStorage::Cpu(cpu_data);
+                    self.effective_backend = Backend::Cpu;
+                    self.clear_cache();
+                    self.connectivity = Some(connectivity);
+                }
+            }
         }
         self.connectivity.as_ref().ok_or_else(|| {
             WgMeshError::InternalError("connectivity cache missing after compute".into())
@@ -741,7 +813,10 @@ impl Mesh {
     /// least one triangle. An empty query returns an empty result without
     /// building or dispatching a BVH. Distances are unbounded and exact ties
     /// select the lower original face id. UVW entries are present if and only
-    /// if `options.return_uvw()` is set.
+    /// if `options.return_uvw()` is set. Query coordinates and CPU mesh vertex
+    /// coordinates must stay within the safe distance-query range
+    /// (`|coordinate| <= 1e18`) so `f32` squared-distance arithmetic stays
+    /// finite; outputs are validated to be finite before returning.
     ///
     /// CPU-backed meshes build the CPU reference BVH per call. GPU-backed
     /// meshes lazily build and cache a GPU BVH, with build stages and
@@ -753,9 +828,12 @@ impl Mesh {
     ///
     /// # Errors
     ///
-    /// Returns [`WgMeshError::InvalidInput`] for non-finite points or a mesh
-    /// without triangles, and propagates BVH build, query and readback errors.
-    /// On failure the mesh, its backend and its caches are left unchanged.
+    /// Returns [`WgMeshError::InvalidInput`] for non-finite or out-of-range
+    /// points, CPU mesh vertices outside the distance-query coordinate range,
+    /// or a mesh without triangles; returns [`WgMeshError::InternalError`] if
+    /// a computed distance or UVW value is non-finite; and propagates BVH
+    /// build, query and readback errors. On failure the mesh, its backend and
+    /// its caches are left unchanged.
     pub fn unsigned_distance(
         &mut self,
         points: &[[f32; 3]],
@@ -818,7 +896,10 @@ impl Mesh {
     /// building or dispatching a BVH. `options.mode()` selects Watertight
     /// (averaged nearby unit normals) or RayStab (32 Fibonacci-lattice rays in
     /// both directions) signing, and UVW entries are present if and only if
-    /// `options.return_uvw()` is set.
+    /// `options.return_uvw()` is set. Query coordinates and CPU mesh vertex
+    /// coordinates must stay within the safe distance-query range
+    /// (`|coordinate| <= 1e18`) so `f32` squared-distance arithmetic stays
+    /// finite; outputs are validated to be finite before returning.
     ///
     /// CPU-backed meshes build the CPU reference BVH per call. GPU-backed
     /// meshes lazily build and cache a GPU BVH, with build stages and
@@ -830,9 +911,12 @@ impl Mesh {
     ///
     /// # Errors
     ///
-    /// Returns [`WgMeshError::InvalidInput`] for non-finite points or a mesh
-    /// without triangles, and propagates BVH build, query and readback errors.
-    /// On failure the mesh, its backend and its caches are left unchanged.
+    /// Returns [`WgMeshError::InvalidInput`] for non-finite or out-of-range
+    /// points, CPU mesh vertices outside the distance-query coordinate range,
+    /// or a mesh without triangles; returns [`WgMeshError::InternalError`] if
+    /// a computed distance or UVW value is non-finite; and propagates BVH
+    /// build, query and readback errors. On failure the mesh, its backend and
+    /// its caches are left unchanged.
     pub fn signed_distance(
         &mut self,
         points: &[[f32; 3]],
@@ -964,6 +1048,28 @@ impl Mesh {
 enum QueryOutcome<T> {
     Ready(T),
     Fallback { cpu_data: MeshData, result: T },
+}
+
+/// Outcome of a connectivity computation before it is committed to the mesh.
+enum ConnectivityOutcome {
+    Ready(Connectivity),
+    Fallback {
+        cpu_data: MeshData,
+        connectivity: Connectivity,
+    },
+}
+
+/// Data produced when geometry computation falls back from GPU to CPU.
+struct GeometryFallback {
+    cpu_data: MeshData,
+    connectivity: Connectivity,
+    geometry: Geometry,
+}
+
+/// Outcome of a geometry computation before it is committed to the mesh.
+enum GeometryOutcome {
+    Ready(Geometry),
+    Fallback(Box<GeometryFallback>),
 }
 
 /// Outcome of a chart computation stage before it is committed to the mesh.

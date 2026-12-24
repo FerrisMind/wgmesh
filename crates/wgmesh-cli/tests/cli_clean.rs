@@ -130,6 +130,29 @@ fn clean_remove_duplicate_faces_reports_stage() {
 }
 
 #[test]
+fn clean_remove_duplicates_spec_alias_matches_existing_flag() {
+    let temp = TempDir::new("duplicate-alias");
+    let output_path = temp.file_arg("out.obj");
+    let output = run(&[
+        "clean",
+        &fixture("duplicate.obj"),
+        &output_path,
+        "--backend",
+        "cpu",
+        "--remove-duplicates",
+        "--json",
+    ]);
+    assert!(output.status.success(), "stderr: {}", stderr(&output));
+    let report = parse_json(&output);
+    assert_eq!(report["faces"], 1);
+    let stages = report["stages"].as_array().expect("stages array");
+    assert_eq!(stages.len(), 1);
+    assert_eq!(stages[0]["name"], "remove_duplicate_faces");
+    let mesh = wgmesh::io::load_mesh(temp.file("out.obj")).expect("output loads");
+    assert_eq!(mesh.num_faces(), 1);
+}
+
+#[test]
 fn clean_remove_degenerate_faces_removes_collinear_face() {
     let temp = TempDir::new("degenerate");
     let output_path = temp.file_arg("out.obj");

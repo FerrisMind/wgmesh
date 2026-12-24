@@ -31,8 +31,12 @@ mod obj;
 mod ply;
 mod stl;
 
-use std::fs;
-use std::path::Path;
+use std::ffi::OsString;
+use std::fmt;
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Read, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use wgmesh_core::{MeshData, Result, WgMeshError};
 
@@ -40,6 +44,16 @@ pub use format::MeshFormat;
 pub use obj::ObjUvs;
 pub use ply::PlyEncoding;
 pub use stl::StlEncoding;
+
+/// Maximum file size accepted by [`load_mesh`], [`load_mesh_with_format`] and
+/// [`load_obj_with_uvs`], in bytes (1 GiB).
+///
+/// Reads are bounded before allocating the full file: oversized files fail
+/// with [`WgMeshError::LimitExceeded`] instead of exhausting memory.
+pub const MAX_INPUT_BYTES: u64 = 1024 * 1024 * 1024;
+
+/// Atomic write temporary/backup name disambiguator within this process.
+static UNIQUE_FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 /// Returns a sanitized display name for `path` without directory components.
 fn file_name(path: &Path) -> String {
@@ -49,18 +63,253 @@ fn file_name(path: &Path) -> String {
     )
 }
 
+/// I/O error wrapper that keeps the original error reachable through
+/// [`std::error::Error::source`] while adding the sanitized file name.
+#[derive(Debug)]
+struct NamedIoError {
+    name: String,
+    source: io::Error,
+}
+
+impl fmt::Display for NamedIoError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(formatter, "{}: {}", self.name, self.source)
+    }
+}
+
+impl std::error::Error for NamedIoError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.source)
+    }
+}
+
 /// Adds a sanitized file-name prefix to content and I/O errors.
+///
+/// I/O errors retain their [`std::error::Error::source`] chain. Parse errors
+/// with structured payloads that cannot carry a message
+/// ([`WgMeshError::IndexOutOfBounds`]) are converted to
+/// [`WgMeshError::InvalidInput`] with the sanitized file name in the message.
 fn with_file_name(error: WgMeshError, name: &str) -> WgMeshError {
     match error {
         WgMeshError::InvalidInput(message) => {
             WgMeshError::InvalidInput(format!("{name}: {message}"))
         }
-        WgMeshError::IoError(error) => WgMeshError::IoError(std::io::Error::new(
-            error.kind(),
-            format!("{name}: {error}"),
+        WgMeshError::LimitExceeded(message) => {
+            WgMeshError::LimitExceeded(format!("{name}: {message}"))
+        }
+        WgMeshError::IndexOutOfBounds { index, len } => WgMeshError::InvalidInput(format!(
+            "{name}: index {index} out of bounds for length {len}"
         )),
+        WgMeshError::IoError(source) => {
+            let kind = source.kind();
+            WgMeshError::IoError(io::Error::new(
+                kind,
+                NamedIoError {
+                    name: name.to_owned(),
+                    source,
+                },
+            ))
+        }
         other => other,
     }
+}
+
+/// Reads a file with a hard upper byte bound, returning `LimitExceeded` before
+/// reading oversized content.
+fn read_bounded(path: &Path, name: &str) -> Result<Vec<u8>> {
+    let file =
+        File::open(path).map_err(|error| with_file_name(WgMeshError::IoError(error), name))?;
+    let metadata = file
+        .metadata()
+        .map_err(|error| with_file_name(WgMeshError::IoError(error), name))?;
+    if metadata.is_file() && metadata.len() > MAX_INPUT_BYTES {
+        return Err(with_file_name(
+            WgMeshError::LimitExceeded(format!(
+                "file size {} bytes exceeds maximum supported input size {MAX_INPUT_BYTES} bytes",
+                metadata.len()
+            )),
+            name,
+        ));
+    }
+    let capacity = usize::try_from(metadata.len().min(16 * 1024 * 1024)).unwrap_or(0);
+    let mut bytes = Vec::with_capacity(capacity);
+    let mut reader = file.take(MAX_INPUT_BYTES.saturating_add(1));
+    reader
+        .read_to_end(&mut bytes)
+        .map_err(|error| with_file_name(WgMeshError::IoError(error), name))?;
+    if bytes.len() as u64 > MAX_INPUT_BYTES {
+        return Err(with_file_name(
+            WgMeshError::LimitExceeded(format!(
+                "file content exceeds maximum supported input size {MAX_INPUT_BYTES} bytes"
+            )),
+            name,
+        ));
+    }
+    Ok(bytes)
+}
+
+/// Parent directory used for sibling temporary files.
+fn sibling_parent(path: &Path) -> &Path {
+    path.parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."))
+}
+
+/// Creates a uniquely named temporary sibling file with
+/// `OpenOptions::create_new(true)`.
+fn create_temp_sibling(
+    parent: &Path,
+    target_name: &std::ffi::OsStr,
+) -> io::Result<(PathBuf, File)> {
+    for _ in 0..1024 {
+        let id = UNIQUE_FILE_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let mut name = OsString::from(".");
+        name.push(target_name);
+        name.push(format!(".tmp-{}-{id}", std::process::id()));
+        let candidate = parent.join(name);
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate)
+        {
+            Ok(file) => return Ok((candidate, file)),
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error),
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::AlreadyExists,
+        "could not allocate a unique temporary file name",
+    ))
+}
+
+/// Returns an unused unique backup sibling path for replacement fallback.
+#[cfg(windows)]
+fn unique_backup_sibling(parent: &Path, target_name: &std::ffi::OsStr) -> io::Result<PathBuf> {
+    for _ in 0..1024 {
+        let id = UNIQUE_FILE_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let mut name = OsString::from(".");
+        name.push(target_name);
+        name.push(format!(".bak-{}-{id}", std::process::id()));
+        let candidate = parent.join(name);
+        match fs::symlink_metadata(&candidate) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(candidate),
+            Ok(_) => continue,
+            Err(error) => return Err(error),
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::AlreadyExists,
+        "could not allocate a unique backup file name",
+    ))
+}
+
+/// Writes `bytes` to a unique sibling temporary file, then atomically
+/// replaces `path` with it.
+///
+/// A failed write or rename removes the temporary file and leaves any
+/// existing target untouched. On Windows, where rename cannot replace an
+/// existing file, the existing target is moved to a unique backup sibling
+/// first and restored if installing the new file fails. On Unix the rename is
+/// atomic and replaces the target directly.
+fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
+    let name = file_name(path);
+    let target_name = path
+        .file_name()
+        .ok_or_else(|| WgMeshError::InvalidInput(format!("{name}: path has no file name")))?;
+    if let Ok(metadata) = fs::symlink_metadata(path)
+        && metadata.is_dir()
+    {
+        return Err(with_file_name(
+            WgMeshError::IoError(io::Error::other("output path is a directory")),
+            &name,
+        ));
+    }
+    let parent = sibling_parent(path);
+    let (temp_path, mut file) = create_temp_sibling(parent, target_name)
+        .map_err(|error| with_file_name(WgMeshError::IoError(error), &name))?;
+    let write_result = file.write_all(bytes).and_then(|()| file.sync_all());
+    drop(file);
+    if let Err(error) = write_result {
+        let _ = fs::remove_file(&temp_path);
+        return Err(with_file_name(WgMeshError::IoError(error), &name));
+    }
+
+    match fs::rename(&temp_path, path) {
+        Ok(()) => Ok(()),
+        Err(rename_error) => {
+            let result = replace_after_rename_failure(
+                &temp_path,
+                path,
+                parent,
+                target_name,
+                &name,
+                rename_error,
+            );
+            if result.is_err() {
+                let _ = fs::remove_file(&temp_path);
+            }
+            result
+        }
+    }
+}
+
+#[cfg(windows)]
+fn replace_after_rename_failure(
+    temp_path: &Path,
+    path: &Path,
+    parent: &Path,
+    target_name: &std::ffi::OsStr,
+    name: &str,
+    rename_error: io::Error,
+) -> Result<()> {
+    match fs::symlink_metadata(path) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            return Err(with_file_name(WgMeshError::IoError(rename_error), name));
+        }
+        Err(error) => return Err(with_file_name(WgMeshError::IoError(error), name)),
+        Ok(metadata) if metadata.is_dir() => {
+            return Err(with_file_name(
+                WgMeshError::IoError(io::Error::other("output path is a directory")),
+                name,
+            ));
+        }
+        Ok(_) => {}
+    }
+    let backup = unique_backup_sibling(parent, target_name)
+        .map_err(|error| with_file_name(WgMeshError::IoError(error), name))?;
+    fs::rename(path, &backup).map_err(|error| with_file_name(WgMeshError::IoError(error), name))?;
+    match fs::rename(temp_path, path) {
+        Ok(()) => {
+            fs::remove_file(&backup)
+                .map_err(|error| with_file_name(WgMeshError::IoError(error), name))?;
+            Ok(())
+        }
+        Err(error) => match fs::rename(&backup, path) {
+            Ok(()) => Err(with_file_name(WgMeshError::IoError(error), name)),
+            Err(restore_error) => Err(with_file_name(
+                WgMeshError::IoError(io::Error::new(
+                    error.kind(),
+                    format!(
+                        "output replacement failed ({error}) and restoring the previous output failed ({restore_error})"
+                    ),
+                )),
+                name,
+            )),
+        },
+    }
+}
+
+#[cfg(not(windows))]
+fn replace_after_rename_failure(
+    _temp_path: &Path,
+    _path: &Path,
+    _parent: &Path,
+    _target_name: &std::ffi::OsStr,
+    name: &str,
+    rename_error: io::Error,
+) -> Result<()> {
+    Err(with_file_name(WgMeshError::IoError(rename_error), name))
 }
 
 /// Loads a mesh, inferring the format from the path extension.
@@ -84,16 +333,22 @@ pub fn load_mesh(path: impl AsRef<Path>) -> Result<MeshData> {
 /// Loads a mesh with an explicit format.
 ///
 /// Error messages include only the file name, never directory components.
+/// Files larger than [`MAX_INPUT_BYTES`] are rejected before full allocation
+/// with [`WgMeshError::LimitExceeded`].
 ///
 /// # Errors
 ///
-/// Returns [`WgMeshError::IoError`] if reading the file fails and
-/// propagates the parse errors documented on [`parse_mesh`].
+/// Returns [`WgMeshError::IoError`] if reading the file fails,
+/// [`WgMeshError::LimitExceeded`] if the file exceeds [`MAX_INPUT_BYTES`], and
+/// propagates parse errors documented on [`parse_mesh`], prefixed with the
+/// sanitized file name. Out-of-range face references
+/// ([`WgMeshError::IndexOutOfBounds`]) are reported as
+/// [`WgMeshError::InvalidInput`] with the file name so the error carries file
+/// context; [`parse_mesh`] keeps the structured variant for byte-slice callers.
 pub fn load_mesh_with_format(path: impl AsRef<Path>, format: MeshFormat) -> Result<MeshData> {
     let path = path.as_ref();
     let name = file_name(path);
-    let bytes =
-        fs::read(path).map_err(|error| with_file_name(WgMeshError::IoError(error), &name))?;
+    let bytes = read_bounded(path, &name)?;
     parse_mesh(&bytes, format).map_err(|error| with_file_name(error, &name))
 }
 
@@ -158,10 +413,15 @@ pub fn save_mesh(path: impl AsRef<Path>, mesh: &MeshData) -> Result<()> {
 /// `.stl` output written through [`save_mesh`] or this function uses binary
 /// STL; use [`save_stl_with_encoding`] to request ASCII STL.
 ///
+/// The write is atomic: bytes go to a uniquely named sibling temporary file
+/// created without following pre-existing paths, and are renamed into place
+/// only after the full write succeeds. On failure the temporary file is
+/// removed and any existing target file is preserved.
+///
 /// # Errors
 ///
 /// Propagates the serialization errors documented on [`write_mesh`] and
-/// returns [`WgMeshError::IoError`] if writing the file fails.
+/// returns [`WgMeshError::IoError`] if writing or replacing the file fails.
 pub fn save_mesh_with_format(
     path: impl AsRef<Path>,
     mesh: &MeshData,
@@ -169,9 +429,7 @@ pub fn save_mesh_with_format(
 ) -> Result<()> {
     let path = path.as_ref();
     let bytes = write_mesh(mesh, format)?;
-    fs::write(path, bytes)
-        .map_err(|error| with_file_name(WgMeshError::IoError(error), &file_name(path)))?;
-    Ok(())
+    atomic_write(path, &bytes)
 }
 
 /// Saves a mesh, inferring the format from the path extension.
@@ -220,30 +478,38 @@ pub fn parse_obj_with_uvs(bytes: &[u8]) -> Result<(MeshData, ObjUvs)> {
 
 /// Loads an OBJ file together with per-corner texture coordinates.
 ///
+/// Files larger than [`MAX_INPUT_BYTES`] are rejected before full allocation
+/// with [`WgMeshError::LimitExceeded`].
+///
 /// # Errors
 ///
-/// Returns [`WgMeshError::IoError`] if reading the file fails and propagates
-/// the parse errors documented on [`parse_obj_with_uvs`].
+/// Returns [`WgMeshError::IoError`] if reading the file fails,
+/// [`WgMeshError::LimitExceeded`] if the file exceeds [`MAX_INPUT_BYTES`], and
+/// propagates the parse errors documented on [`parse_obj_with_uvs`], prefixed
+/// with the sanitized file name (out-of-range references are reported as
+/// [`WgMeshError::InvalidInput`] with the file name, matching
+/// [`load_mesh_with_format`]).
 pub fn load_obj_with_uvs(path: impl AsRef<Path>) -> Result<(MeshData, ObjUvs)> {
     let path = path.as_ref();
     let name = file_name(path);
-    let bytes =
-        fs::read(path).map_err(|error| with_file_name(WgMeshError::IoError(error), &name))?;
+    let bytes = read_bounded(path, &name)?;
     parse_obj_with_uvs(&bytes).map_err(|error| with_file_name(error, &name))
 }
 
-/// Writes a mesh and its OBJ UV data to a file.
+/// Writes a mesh and its OBJ UV data to a file atomically.
+///
+/// See [`save_mesh_with_format`] for the temporary-file and replacement
+/// guarantees.
 ///
 /// # Errors
 ///
 /// Propagates the serialization errors documented on [`write_obj_with_uv`]
-/// and returns [`WgMeshError::IoError`] if writing the file fails.
+/// and returns [`WgMeshError::IoError`] if writing or replacing the file
+/// fails.
 pub fn save_obj_with_uvs(path: impl AsRef<Path>, mesh: &MeshData, uvs: &ObjUvs) -> Result<()> {
     let path = path.as_ref();
     let bytes = obj::write_with_uv(mesh, &uvs.texcoords, &uvs.face_uv_indices)?;
-    fs::write(path, bytes)
-        .map_err(|error| with_file_name(WgMeshError::IoError(error), &file_name(path)))?;
-    Ok(())
+    atomic_write(path, &bytes)
 }
 
 /// Parses PLY bytes, requiring the encoding declared in the header to match
@@ -276,12 +542,16 @@ pub fn write_stl_with_encoding(mesh: &MeshData, encoding: StlEncoding) -> Result
     stl::write_with_encoding(mesh, encoding)
 }
 
-/// Saves a mesh as STL using the selected encoding.
+/// Saves a mesh as STL using the selected encoding atomically.
+///
+/// See [`save_mesh_with_format`] for the temporary-file and replacement
+/// guarantees.
 ///
 /// # Errors
 ///
 /// Propagates the serialization errors documented on [`write_stl_with_encoding`]
-/// and returns [`WgMeshError::IoError`] if writing the file fails.
+/// and returns [`WgMeshError::IoError`] if writing or replacing the file
+/// fails.
 pub fn save_stl_with_encoding(
     path: impl AsRef<Path>,
     mesh: &MeshData,
@@ -289,7 +559,5 @@ pub fn save_stl_with_encoding(
 ) -> Result<()> {
     let path = path.as_ref();
     let bytes = stl::write_with_encoding(mesh, encoding)?;
-    fs::write(path, bytes)
-        .map_err(|error| with_file_name(WgMeshError::IoError(error), &file_name(path)))?;
-    Ok(())
+    atomic_write(path, &bytes)
 }

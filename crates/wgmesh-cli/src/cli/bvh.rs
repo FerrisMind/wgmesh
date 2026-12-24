@@ -12,12 +12,13 @@
 //! list. Parse errors report the physical line number and the sanitized query
 //! file name.
 
-use std::fs;
+use std::fs::File;
+use std::io::Read;
 use std::path::Path;
 
 use clap::{Args, ValueEnum};
 use serde::Serialize;
-use wgmesh::io::load_mesh;
+use wgmesh::io::{MAX_INPUT_BYTES, load_mesh};
 use wgmesh::{
     Backend, DistanceOptions, DistanceResult, GpuContext, Mesh, RayTraceResult, Result,
     SignedDistanceMode, SignedDistanceOptions, WgMeshError,
@@ -215,9 +216,32 @@ pub fn run(global: &GlobalArgs, requested: Backend, args: BvhArgs) -> Result<()>
     }
 }
 
+/// Reads a query file with the same hard byte bound as mesh inputs.
+fn read_query_file(path: &Path, name: &str) -> Result<Vec<u8>> {
+    let file = File::open(path).map_err(|error| io_error(name, error))?;
+    let metadata = file.metadata().map_err(|error| io_error(name, error))?;
+    if metadata.is_file() && metadata.len() > MAX_INPUT_BYTES {
+        return Err(WgMeshError::LimitExceeded(format!(
+            "query file {name}: size {} bytes exceeds maximum supported input size {MAX_INPUT_BYTES} bytes",
+            metadata.len()
+        )));
+    }
+    let capacity = usize::try_from(metadata.len().min(16 * 1024 * 1024)).unwrap_or(0);
+    let mut bytes = Vec::with_capacity(capacity);
+    file.take(MAX_INPUT_BYTES.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .map_err(|error| io_error(name, error))?;
+    if bytes.len() as u64 > MAX_INPUT_BYTES {
+        return Err(WgMeshError::LimitExceeded(format!(
+            "query file {name}: content exceeds maximum supported input size {MAX_INPUT_BYTES} bytes"
+        )));
+    }
+    Ok(bytes)
+}
+
 /// Parses the query file for `mode`, reporting sanitized line-numbered errors.
 fn parse_query_file(path: &Path, name: &str, mode: BvhModeArg) -> Result<QuerySet> {
-    let bytes = fs::read(path).map_err(|error| io_error(name, error))?;
+    let bytes = read_query_file(path, name)?;
     let text = String::from_utf8(bytes).map_err(|error| {
         let valid = error.utf8_error().valid_up_to();
         let line = 1 + error.as_bytes()[..valid]

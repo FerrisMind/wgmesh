@@ -347,6 +347,22 @@ fn margin_stable(
     true
 }
 
+fn total_uv_area(result: &UvUnwrapResult) -> f64 {
+    let uvs = result.uvs();
+    let mut area = 0.0_f64;
+    for face in result.faces() {
+        let a = uvs[face[0] as usize];
+        let b = uvs[face[1] as usize];
+        let c = uvs[face[2] as usize];
+        let ab_x = f64::from(b[0]) - f64::from(a[0]);
+        let ab_y = f64::from(b[1]) - f64::from(a[1]);
+        let ac_x = f64::from(c[0]) - f64::from(a[0]);
+        let ac_y = f64::from(c[1]) - f64::from(a[1]);
+        area += 0.5 * (ab_x * ac_y - ab_y * ac_x).abs();
+    }
+    area
+}
+
 fn compare_uv_outputs(
     cpu: &UvUnwrapResult,
     gpu: &UvUnwrapResult,
@@ -389,8 +405,44 @@ fn compare_uv_outputs(
             gpu.faces().len(),
             "{label}: face count must match cleaned topology"
         );
+        // Fallback metrics stay meaningful even when margin-tight chart
+        // boundaries legitimately differ between CPU and GPU: chart counts must
+        // stay in the same order of magnitude, UVs must remain finite and
+        // packed, and total UV surface coverage must be comparable.
+        let cpu_charts = u64::from(cpu.chart_count()).max(1);
+        let gpu_charts = u64::from(gpu.chart_count()).max(1);
+        let chart_delta = cpu_charts.abs_diff(gpu_charts);
+        let chart_tolerance = (cpu_charts / 4).max(1);
+        assert!(
+            chart_delta <= chart_tolerance,
+            "{label}: fallback chart count difference {chart_delta} exceeds {chart_tolerance} \
+             (CPU {cpu_charts} vs GPU {gpu_charts})"
+        );
+        for (index, uv) in gpu.uvs().iter().enumerate() {
+            assert!(
+                uv.iter()
+                    .all(|value| value.is_finite() && (0.0..=1.0).contains(value)),
+                "{label}: GPU UV {index} out of range: {uv:?}"
+            );
+        }
+        let cpu_uv_area = total_uv_area(cpu);
+        let gpu_uv_area = total_uv_area(gpu);
+        assert!(
+            cpu_uv_area.is_finite() && cpu_uv_area > 0.0,
+            "{label}: CPU UV area invalid: {cpu_uv_area}"
+        );
+        assert!(
+            gpu_uv_area.is_finite() && gpu_uv_area > 0.0,
+            "{label}: GPU UV area invalid: {gpu_uv_area}"
+        );
+        let area_ratio = gpu_uv_area / cpu_uv_area;
+        assert!(
+            (0.25..=4.0).contains(&area_ratio),
+            "{label}: fallback UV area ratio {area_ratio:.3} out of bounds \
+             (CPU {cpu_uv_area:.6}, GPU {gpu_uv_area:.6})"
+        );
         eprintln!(
-            "{label}: CPU/GPU output differs (margin_stable={charts_margin_stable}, vertices_equal={}, faces_equal={}, chart_count cpu={} gpu={}, atlas cpu={}x{} gpu={}x{}, raw_uv_diffs={raw_uv_diffs}/{}); outputs validated structurally",
+            "{label}: CPU/GPU output differs (margin_stable={charts_margin_stable}, vertices_equal={}, faces_equal={}, chart_count cpu={} gpu={}, atlas cpu={}x{} gpu={}x{}, raw_uv_diffs={raw_uv_diffs}/{}, uv_area_ratio={area_ratio:.3}); outputs validated structurally and by fallback metrics",
             cpu.vertices() == gpu.vertices(),
             cpu.faces() == gpu.faces(),
             cpu.chart_count(),

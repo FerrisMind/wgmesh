@@ -37,6 +37,11 @@ pub(crate) fn parse(bytes: &[u8]) -> Result<MeshData> {
     ))
 }
 
+/// Strips an optional UTF-8 byte-order mark before text detection/parsing.
+fn strip_utf8_bom(bytes: &[u8]) -> &[u8] {
+    bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes)
+}
+
 fn binary_triangle_count(bytes: &[u8]) -> Option<usize> {
     let header = bytes.get(80..84)?;
     let mut count_bytes = [0u8; 4];
@@ -47,7 +52,7 @@ fn binary_triangle_count(bytes: &[u8]) -> Option<usize> {
 }
 
 fn starts_with_solid(bytes: &[u8]) -> bool {
-    let Ok(text) = std::str::from_utf8(bytes) else {
+    let Ok(text) = std::str::from_utf8(strip_utf8_bom(bytes)) else {
         return false;
     };
     let first_word = text
@@ -170,7 +175,7 @@ fn parse_ascii_f32(token: &str, line_number: usize, what: &str) -> Result<f32> {
 }
 
 fn parse_ascii(bytes: &[u8]) -> Result<MeshData> {
-    let text = std::str::from_utf8(bytes).map_err(|error| {
+    let text = std::str::from_utf8(strip_utf8_bom(bytes)).map_err(|error| {
         WgMeshError::InvalidInput(format!("STL ASCII input is not valid UTF-8: {error}"))
     })?;
     let mut lines = NonEmptyLines {

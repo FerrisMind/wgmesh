@@ -988,16 +988,20 @@ pub fn assert_simplified_valid(data: &MeshData, target: usize, label: &str) {
 // Context and stats helpers
 // ---------------------------------------------------------------------------
 
+/// Returns whether a `WGMESH_REQUIRE_*` environment value enables gating.
+///
+/// Any value except `0` or `false` (case-insensitive) enables the flag.
+pub fn flag_enabled(value: Option<&str>) -> bool {
+    value.is_some_and(|value| !matches!(value.to_ascii_lowercase().as_str(), "0" | "false"))
+}
+
 /// Returns whether an environment flag is set to a truthy value.
 ///
 /// Any value except `0` or `false` (case-insensitive) enables the flag,
 /// matching the `WGMESH_REQUIRE_* = 1` convention used by the verification
 /// commands.
 pub fn require_flag(name: &str) -> bool {
-    std::env::var_os(name).is_some_and(|value| {
-        let value = value.to_string_lossy();
-        !matches!(value.to_ascii_lowercase().as_str(), "0" | "false")
-    })
+    flag_enabled(std::env::var(name).ok().as_deref())
 }
 
 /// Creates a CPU context.
