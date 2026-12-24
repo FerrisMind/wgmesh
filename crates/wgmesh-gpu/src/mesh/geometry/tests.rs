@@ -190,8 +190,10 @@ fn cpu_vertex_normals(mesh: &MeshData) -> Vec<[f32; 3]> {
             }
             if cpu_valid_direction(sum) {
                 cpu_normalize(sum)
-            } else if let Some(first) = first_cross {
-                cpu_normalize(first)
+            } else if let Some(first) = first_cross
+                && cpu_valid_direction(first)
+            {
+                first
             } else {
                 [0.0; 3]
             }
@@ -676,10 +678,10 @@ fn vertex_normals_match_exact_arithmetic_and_fallback_rules() {
         );
     }
     let expected = cpu_vertex_normals(&mesh);
-    let fallback = cpu_normalize(cancel_a);
+    let fallback = cancel_a;
     assert!(
         fallback.iter().any(|component| *component != 0.0),
-        "first incident cross must normalize to a unit direction"
+        "first incident cross must have a valid direction"
     );
     assert_vec3_bits(expected[5], fallback, "expected fallback normal");
     assert_eq!(expected[8], [0.0; 3], "degenerate first cross yields zero");

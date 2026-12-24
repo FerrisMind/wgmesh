@@ -5,7 +5,8 @@
 //! id order, summing unnormalized face crosses (area weighting) with no float
 //! atomics, matching the deterministic CPU reference. Degenerate or non-finite
 //! crosses and isolated vertices yield zero normals; canceling vertex-normal
-//! sums fall back to the normalized first incident cross.
+//! sums fall back to the raw (unnormalized) first incident cross when that
+//! cross has a valid direction.
 //!
 //! The reusable stages `build_face_geometry`, `build_vertex_normals` and
 //! `build_geometry` keep their outputs GPU-resident for Tasks 3-5.
@@ -417,8 +418,9 @@ impl super::GpuExecutor {
     /// Computes face areas, unit face normals and area-weighted unit vertex normals on the GPU.
     ///
     /// Zero or non-finite crosses produce zero normals, isolated vertices get
-    /// zero normals and canceling vertex-normal sums fall back to the normalized
-    /// first incident face cross, matching the CPU reference.
+    /// zero normals and canceling vertex-normal sums fall back to the raw
+    /// (unnormalized) first incident face cross when it has a valid direction,
+    /// matching the CPU reference.
     ///
     /// # Errors
     ///

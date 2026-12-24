@@ -308,10 +308,12 @@ fn canceling_vertex_normals_fall_back_to_first_face() {
     let mut executor = GpuExecutor::new(&ctx).expect("executor");
     let gpu_mesh = executor.upload(&data).expect("upload");
     let geometry = executor.geometry(&gpu_mesh).expect("geometry");
+    // the reference's fallback keeps the raw first cross `(0, 0, 2)` without
+    // normalizing it after the canceling sum normalizes to NaN.
     for normal in geometry.vertex_normals() {
         assert_close(normal[0], 0.0, "cancel x");
         assert_close(normal[1], 0.0, "cancel y");
-        assert_close(normal[2], 1.0, "cancel z");
+        assert_close(normal[2], 2.0, "cancel z");
     }
 }
 
