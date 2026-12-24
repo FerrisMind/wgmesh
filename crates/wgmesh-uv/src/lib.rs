@@ -3,9 +3,9 @@
 //! # Features
 //!
 //! * `xatlas` (default): the `xatlas-rs-v2` backend, providing
-//!   [`uv_unwrap_with_charts`], [`uv_unwrap_robust`], [`UvAtlas`] and the
+//!   `uv_unwrap_with_charts`, `uv_unwrap_robust`, `UvAtlas` and the
 //!   vertex-normal helpers.
-//! * `uvunwrap`: the optional pure-Rust [`uv_unwrap_uvunwrap`] backend. Works
+//! * `uvunwrap`: the optional pure-Rust `uv_unwrap_uvunwrap` backend. Works
 //!   with or without `xatlas`, so the crate can be built without the C++
 //!   xatlas dependency via `default-features = false, features = ["uvunwrap"]`.
 

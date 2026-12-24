@@ -12,8 +12,8 @@
 //!   that support it (currently [`MeshData`]).
 //! - `uvunwrap` is an experimental optional feature that re-exports the
 //!   dependency `uvunwrap` 0.3 integration
-//!   ([`Density`], [`MeshInput`], [`UvunwrapOptions`], [`Packing`] and
-//!   [`uv_unwrap_uvunwrap`]). These types are owned by the pre-1.0 dependency
+//!   (`Density`, `MeshInput`, `UvunwrapOptions`, `Packing` and
+//!   `uv_unwrap_uvunwrap`). These types are owned by the pre-1.0 dependency
 //!   crate and are not covered by facade API stability guarantees; the
 //!   deterministic [`uv_unwrap_robust`] and [`uv_unwrap_with_charts`] paths
 //!   remain available without the feature.
