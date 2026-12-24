@@ -7,6 +7,7 @@
 //! [`GpuOpResult`] pairs a resulting payload with those counts.
 
 pub mod bvh;
+pub mod charts;
 pub mod cleanup_basic;
 pub mod cleanup_structural;
 pub mod connectivity;
@@ -22,6 +23,7 @@ pub mod wgsl;
 #[cfg(test)]
 mod tests;
 
+pub use charts::GpuChartsResult;
 pub use storage::{GpuMeshData, GpuOpResult, PassStats};
 
 use std::fmt;
