@@ -24,12 +24,15 @@
 
 mod backend;
 mod mesh;
+mod queries;
 
 pub use mesh::Mesh;
 pub use wgmesh_core::{
-    AdapterPreference, Backend, BoundaryLoops, ComponentIds, Connectivity, Csr, FillHolesOptions,
-    Geometry, GpuFace, GpuVertex, MeshData, OpStats, RemoveDegenerateOptions,
-    RemoveSmallComponentsOptions, Result, SignedDistanceMode, SimplifyOptions, WgMeshError,
+    AdapterPreference, Backend, BoundaryLoops, ComponentIds, Connectivity, Csr, DistanceOptions,
+    DistanceResult, FillHolesOptions, Geometry, GpuFace, GpuVertex, MeshData, OpStats,
+    RayTraceResult, RemeshGrid, RemeshOptions, RemoveDegenerateOptions,
+    RemoveSmallComponentsOptions, Result, SignedDistanceMode, SignedDistanceOptions,
+    SimplifyOptions, WgMeshError,
 };
 pub use wgmesh_gpu::GpuContext;
 /// Mesh file I/O for OBJ, PLY and STL, re-exported from `wgmesh-io`.
