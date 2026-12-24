@@ -6,7 +6,7 @@ use std::sync::{Mutex, OnceLock};
 
 use parity_common::{
     assert_caches, assert_cpu_stats, assert_gpu_stats, cpu_context, create_selected_gpu_context,
-    cube, grid, populate_caches, require_flag, square, tetra,
+    cube, flag_enabled, grid, populate_caches, require_flag, square, tetra,
 };
 use wgmesh::{
     Backend, ChartData, ChartOptions, ComputeChartsOptions, GpuContext, Mesh, MeshData, OpStats,
@@ -337,6 +337,26 @@ fn huge_degenerate_faces_mesh(face_count: usize) -> MeshData {
     }
 }
 
+fn huge_vertex_triangle_mesh(vertex_count: usize) -> MeshData {
+    assert!(vertex_count >= 3, "huge mesh needs at least three vertices");
+    let mut positions = vec![[0.0f32; 3]; vertex_count];
+    positions[0] = [0.0, 0.0, 0.0];
+    positions[1] = [1.0, 0.0, 0.0];
+    positions[2] = [0.0, 1.0, 0.0];
+    match MeshData::new(positions, vec![[0, 1, 2]]) {
+        Ok(data) => data,
+        Err(err) => panic!("huge vertex mesh failed: {err}"),
+    }
+}
+
+fn limit_plus_one_vertices(ctx: &GpuContext) -> usize {
+    let limits = match ctx.limits() {
+        Ok(limits) => limits.clone(),
+        Err(err) => panic!("limits failed: {err}"),
+    };
+    limits.max_compute_workgroups_per_dimension as usize * 64 + 1
+}
+
 #[test]
 fn charts_types_and_mesh_methods_match_public_surface() {
     fn assert_send_sync<T: Send + Sync>() {}
@@ -376,6 +396,24 @@ fn charts_types_and_mesh_methods_match_public_surface() {
     let uv = UvUnwrapOptions::default();
     uv.validate().expect("default uv options");
     assert!(!uv.return_vmaps());
+}
+
+#[test]
+fn require_flag_parse_semantics_match_contract() {
+    for value in [
+        Some("1"),
+        Some("true"),
+        Some("TRUE"),
+        Some("yes"),
+        Some(""),
+        None,
+    ] {
+        let expected = value.is_some();
+        assert_eq!(flag_enabled(value), expected, "value {value:?}");
+    }
+    for value in [Some("0"), Some("false"), Some("False"), Some("FALSE")] {
+        assert!(!flag_enabled(value), "value {value:?}");
+    }
 }
 
 #[test]
@@ -1191,6 +1229,167 @@ fn gpu_uv_unwrap_explicit_limit_error_propagates() {
     assert_eq!(mesh.requested_backend(), ctx.requested_backend());
     assert_eq!(mesh.num_faces(), face_count);
     assert!(matches!(mesh.charts(), Err(WgMeshError::InvalidInput(_))));
+}
+
+#[test]
+fn auto_gpu_connectivity_falls_back_on_limit() {
+    let _guard = HEAVY_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let Some(auto) = auto_gpu_context() else {
+        return;
+    };
+    assert!(
+        matches!(auto.backend(), Backend::Gpu(_)),
+        "auto context must resolve to GPU for fallback coverage"
+    );
+    let vertex_count = limit_plus_one_vertices(&auto);
+    let data = huge_vertex_triangle_mesh(vertex_count);
+    let mut mesh = match Mesh::from_mesh_data(&auto, data) {
+        Ok(mesh) => mesh,
+        Err(err) => panic!("auto huge vertex mesh failed: {err}"),
+    };
+    assert_eq!(mesh.requested_backend(), Backend::Auto);
+    assert!(matches!(mesh.backend(), Backend::Gpu(_)));
+    assert_caches(&mesh, false, false);
+
+    let connectivity = match mesh.connectivity() {
+        Ok(connectivity) => connectivity.clone(),
+        Err(err) => panic!("auto connectivity fallback must succeed on CPU: {err}"),
+    };
+    assert_eq!(mesh.requested_backend(), Backend::Auto);
+    assert_eq!(mesh.backend(), Backend::Cpu, "sticky CPU fallback");
+    assert_eq!(connectivity.edges(), &[[0, 1], [0, 2], [1, 2]]);
+    assert_eq!(connectivity.boundaries(), &[0, 1, 2]);
+    assert_eq!(connectivity.face2edge().len(), 1);
+    assert_eq!(connectivity.num_edges(), 3);
+    assert_eq!(connectivity.num_boundaries(), 3);
+    assert_eq!(connectivity.num_face_components(), 1);
+    assert_eq!(connectivity.num_boundary_components(), 1);
+    assert_eq!(connectivity.vert_is_boundary().len(), vertex_count);
+    assert!(
+        connectivity.vert_is_boundary()[..3]
+            .iter()
+            .all(|&flag| flag)
+    );
+    assert!(
+        connectivity.vert_is_boundary()[3..]
+            .iter()
+            .all(|&flag| !flag)
+    );
+    assert_caches(&mesh, false, true);
+
+    let geometry = match mesh.geometry() {
+        Ok(geometry) => geometry.clone(),
+        Err(err) => panic!("geometry after connectivity fallback failed: {err}"),
+    };
+    assert_eq!(geometry.face_areas(), &[0.5]);
+    assert_eq!(geometry.face_normals(), &[[0.0, 0.0, 1.0]]);
+    assert_eq!(geometry.vertex_normals().len(), vertex_count);
+    for normal in &geometry.vertex_normals()[..3] {
+        assert_eq!(*normal, [0.0, 0.0, 1.0]);
+    }
+    assert!(
+        geometry.vertex_normals()[3..]
+            .iter()
+            .all(|normal| *normal == [0.0; 3])
+    );
+    assert_caches(&mesh, true, true);
+
+    let empty = mesh
+        .ray_trace(&[], &[])
+        .expect("empty CPU query after fallback");
+    assert_cpu_stats(empty.stats(), "empty query after connectivity fallback");
+    assert_eq!(mesh.backend(), Backend::Cpu);
+    assert_eq!(mesh.requested_backend(), Backend::Auto);
+}
+
+#[test]
+fn auto_gpu_geometry_falls_back_on_limit() {
+    let _guard = HEAVY_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let Some(auto) = auto_gpu_context() else {
+        return;
+    };
+    let vertex_count = limit_plus_one_vertices(&auto);
+    let data = huge_vertex_triangle_mesh(vertex_count);
+    let mut mesh = match Mesh::from_mesh_data(&auto, data) {
+        Ok(mesh) => mesh,
+        Err(err) => panic!("auto huge vertex mesh failed: {err}"),
+    };
+    assert_eq!(mesh.requested_backend(), Backend::Auto);
+    assert!(matches!(mesh.backend(), Backend::Gpu(_)));
+    assert_caches(&mesh, false, false);
+
+    let geometry = match mesh.geometry() {
+        Ok(geometry) => geometry.clone(),
+        Err(err) => panic!("auto geometry fallback must succeed on CPU: {err}"),
+    };
+    assert_eq!(geometry.face_areas(), &[0.5]);
+    assert_eq!(geometry.face_normals(), &[[0.0, 0.0, 1.0]]);
+    assert_eq!(geometry.vertex_normals().len(), vertex_count);
+    assert_eq!(geometry.vertex_normals()[0], [0.0, 0.0, 1.0]);
+    assert_eq!(geometry.vertex_normals()[1], [0.0, 0.0, 1.0]);
+    assert_eq!(geometry.vertex_normals()[2], [0.0, 0.0, 1.0]);
+    assert_eq!(mesh.num_faces(), 1);
+    assert_eq!(mesh.num_vertices(), vertex_count);
+    assert_eq!(mesh.requested_backend(), Backend::Auto);
+    assert_eq!(mesh.backend(), Backend::Cpu, "sticky CPU fallback");
+    assert_caches(&mesh, true, true);
+    assert_eq!(
+        mesh.connectivity()
+            .expect("connectivity cached")
+            .num_edges(),
+        3
+    );
+
+    let empty = mesh
+        .ray_trace(&[], &[])
+        .expect("empty CPU query after geometry fallback");
+    assert_cpu_stats(empty.stats(), "empty query after geometry fallback");
+}
+
+#[test]
+fn gpu_geometry_and_connectivity_explicit_limit_errors_propagate() {
+    let _guard = HEAVY_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let Some(ctx) = shared_gpu_context() else {
+        return;
+    };
+    let vertex_count = limit_plus_one_vertices(&ctx);
+    let data = huge_vertex_triangle_mesh(vertex_count);
+    let mut geometry_mesh = match Mesh::from_mesh_data(&ctx, data.clone()) {
+        Ok(mesh) => mesh,
+        Err(err) => panic!("explicit huge vertex mesh failed: {err}"),
+    };
+    let result = geometry_mesh.geometry();
+    assert!(
+        matches!(result, Err(WgMeshError::LimitExceeded(_))),
+        "explicit geometry expected LimitExceeded, got {result:?}"
+    );
+    assert_eq!(geometry_mesh.backend(), ctx.backend());
+    assert_eq!(geometry_mesh.requested_backend(), ctx.requested_backend());
+    assert_eq!(geometry_mesh.num_vertices(), vertex_count);
+    assert_caches(&geometry_mesh, false, false);
+
+    let mut connectivity_mesh = match Mesh::from_mesh_data(&ctx, data) {
+        Ok(mesh) => mesh,
+        Err(err) => panic!("explicit huge vertex mesh failed: {err}"),
+    };
+    let result = connectivity_mesh.connectivity();
+    assert!(
+        matches!(result, Err(WgMeshError::LimitExceeded(_))),
+        "explicit connectivity expected LimitExceeded, got {result:?}"
+    );
+    assert_eq!(connectivity_mesh.backend(), ctx.backend());
+    assert_eq!(
+        connectivity_mesh.requested_backend(),
+        ctx.requested_backend()
+    );
+    assert_eq!(connectivity_mesh.num_vertices(), vertex_count);
+    assert_caches(&connectivity_mesh, false, false);
 }
 
 #[test]

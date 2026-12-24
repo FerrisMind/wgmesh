@@ -801,6 +801,45 @@ fn bunny_cleanup_metric_gates_cpu_and_gpu() {
     }
 }
 
+fn mesh_surface_area(data: &MeshData) -> f64 {
+    let mut total = 0.0_f64;
+    for face in data.faces() {
+        let a = data.positions()[face[0] as usize];
+        let b = data.positions()[face[1] as usize];
+        let c = data.positions()[face[2] as usize];
+        let ab = [
+            f64::from(b[0]) - f64::from(a[0]),
+            f64::from(b[1]) - f64::from(a[1]),
+            f64::from(b[2]) - f64::from(a[2]),
+        ];
+        let ac = [
+            f64::from(c[0]) - f64::from(a[0]),
+            f64::from(c[1]) - f64::from(a[1]),
+            f64::from(c[2]) - f64::from(a[2]),
+        ];
+        let cross = [
+            ab[1] * ac[2] - ab[2] * ac[1],
+            ab[2] * ac[0] - ab[0] * ac[2],
+            ab[0] * ac[1] - ab[1] * ac[0],
+        ];
+        total += 0.5 * (cross[0] * cross[0] + cross[1] * cross[1] + cross[2] * cross[2]).sqrt();
+    }
+    total
+}
+
+fn mesh_bounds(data: &MeshData) -> ([f64; 3], [f64; 3]) {
+    let mut min = [f64::INFINITY; 3];
+    let mut max = [f64::NEG_INFINITY; 3];
+    for position in data.positions() {
+        for axis in 0..3 {
+            let value = f64::from(position[axis]);
+            min[axis] = min[axis].min(value);
+            max[axis] = max[axis].max(value);
+        }
+    }
+    (min, max)
+}
+
 #[test]
 fn bunny_simplify_face_target_gate_cpu_and_gpu() {
     let Some(bunny) = load_bunny() else {
@@ -850,6 +889,52 @@ fn bunny_simplify_face_target_gate_cpu_and_gpu() {
         cpu_data.num_faces(),
         gpu_data.num_faces()
     );
+
+    // Geometric quality parity: face counts alone cannot detect a simplify
+    // regression that preserves validity and target counts while moving the
+    // surface. Compare total surface area and bounding extents.
+    let cpu_area = mesh_surface_area(&cpu_data);
+    let gpu_area = mesh_surface_area(&gpu_data);
+    assert!(
+        cpu_area.is_finite() && cpu_area > 0.0,
+        "CPU area {cpu_area}"
+    );
+    assert!(
+        gpu_area.is_finite() && gpu_area > 0.0,
+        "GPU area {gpu_area}"
+    );
+    let area_difference = (cpu_area - gpu_area).abs();
+    assert!(
+        area_difference <= cpu_area * 0.02,
+        "bunny simplify CPU/GPU surface area differs by {area_difference:.6} ({:.2}%): \
+         CPU {cpu_area:.6}, GPU {gpu_area:.6}",
+        area_difference / cpu_area * 100.0
+    );
+    let (cpu_min, cpu_max) = mesh_bounds(&cpu_data);
+    let (gpu_min, gpu_max) = mesh_bounds(&gpu_data);
+    let diagonal = (0..3)
+        .map(|axis| cpu_max[axis] - cpu_min[axis])
+        .map(|extent| extent * extent)
+        .sum::<f64>()
+        .sqrt();
+    assert!(
+        diagonal.is_finite() && diagonal > 0.0,
+        "bbox diagonal {diagonal}"
+    );
+    let extent_tolerance = diagonal * 0.05;
+    for axis in 0..3 {
+        let min_difference = (cpu_min[axis] - gpu_min[axis]).abs();
+        let max_difference = (cpu_max[axis] - gpu_max[axis]).abs();
+        assert!(
+            min_difference <= extent_tolerance && max_difference <= extent_tolerance,
+            "bunny simplify axis {axis} bounds differ beyond {extent_tolerance:.6}: \
+             CPU [{:.6}, {:.6}], GPU [{:.6}, {:.6}]",
+            cpu_min[axis],
+            cpu_max[axis],
+            gpu_min[axis],
+            gpu_max[axis]
+        );
+    }
 }
 
 #[test]

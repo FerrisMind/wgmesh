@@ -5,10 +5,10 @@ use common::{
 };
 use wgmesh_core::{MeshData, WgMeshError};
 use wgmesh_io::{
-    MeshFormat, ObjUvs, StlEncoding, load_mesh, load_mesh_with_format, load_obj_with_uvs,
-    parse_mesh, parse_obj_with_uvs, parse_ply_with_encoding, save_mesh, save_mesh_with_format,
-    save_obj_with_uvs, save_stl_with_encoding, write_mesh, write_obj_with_uv,
-    write_ply_with_encoding, write_stl_with_encoding,
+    MAX_INPUT_BYTES, MeshFormat, ObjUvs, StlEncoding, load_mesh, load_mesh_with_format,
+    load_obj_with_uvs, parse_mesh, parse_obj_with_uvs, parse_ply_with_encoding, save_mesh,
+    save_mesh_with_format, save_obj_with_uvs, save_stl_with_encoding, write_mesh,
+    write_obj_with_uv, write_ply_with_encoding, write_stl_with_encoding,
 };
 
 #[test]
@@ -449,5 +449,127 @@ fn stl_save_with_encoding_writes_ascii_and_binary() {
     assert_eq!(binary.len(), 84 + 50 * 2);
     assert_eq!(load_mesh(&ascii_path).expect("ASCII STL loads"), mesh);
     assert_eq!(load_mesh(&binary_path).expect("binary STL loads"), mesh);
+    std::fs::remove_dir_all(directory).expect("cleanup temp directory");
+}
+
+fn entry_names(directory: &std::path::Path) -> Vec<String> {
+    let mut names: Vec<String> = std::fs::read_dir(directory)
+        .expect("directory readable")
+        .map(|entry| {
+            entry
+                .expect("directory entry readable")
+                .file_name()
+                .to_string_lossy()
+                .into_owned()
+        })
+        .collect();
+    names.sort();
+    names
+}
+
+#[test]
+fn stl_ascii_accepts_utf8_bom_without_changing_binary_detection() {
+    let fixture = fixture_path("triangle_ascii.stl");
+    let ascii = std::fs::read(&fixture).expect("ASCII STL fixture reads");
+    let mut with_bom = vec![0xEF, 0xBB, 0xBF];
+    with_bom.extend_from_slice(&ascii);
+    let parsed = parse_mesh(&with_bom, MeshFormat::Stl).expect("BOM-prefixed ASCII STL parses");
+    assert_eq!(
+        parsed,
+        load_mesh(&fixture).expect("ASCII STL fixture loads")
+    );
+
+    // A binary STL whose 80-byte header starts with a BOM and the word
+    // "solid" must still be detected as binary by its exact size/count.
+    let triangles = two_triangles();
+    let header = b"\xEF\xBB\xBFsolid misleading binary header";
+    let binary = binary_stl_bytes(&triangles, header);
+    let binary_mesh = parse_mesh(&binary, MeshFormat::Stl).expect("binary BOM header parses");
+    assert_eq!(binary_mesh.num_faces(), 2);
+    assert_eq!(binary_mesh.num_vertices(), 4);
+}
+
+#[test]
+fn atomic_save_replaces_existing_file_without_leaving_temp_files() {
+    let mesh = sample_mesh();
+    let (directory, path) = temp_path("atomic-replace", "out.obj");
+    std::fs::write(&path, b"sentinel").expect("old output writes");
+    save_mesh(&path, &mesh).expect("atomic save replaces existing file");
+    assert_eq!(load_mesh(&path).expect("saved mesh loads"), mesh);
+    assert_eq!(entry_names(&directory), ["out.obj"]);
+    std::fs::remove_dir_all(directory).expect("cleanup temp directory");
+}
+
+#[test]
+fn atomic_save_preserves_directory_target_and_cleans_temp() {
+    let mesh = sample_mesh();
+    let (directory, path) = temp_path("atomic-directory", "out.obj");
+    std::fs::create_dir(&path).expect("target directory created");
+    std::fs::write(path.join("keep.txt"), b"keep").expect("sentinel inside directory writes");
+    let error = save_mesh(&path, &mesh).expect_err("directory target must fail");
+    assert!(matches!(error, WgMeshError::IoError(_)), "{error:?}");
+    assert!(error.to_string().contains("out.obj"), "{error}");
+    assert!(path.is_dir(), "target directory must remain");
+    assert_eq!(
+        std::fs::read(path.join("keep.txt")).expect("sentinel remains"),
+        b"keep"
+    );
+    assert_eq!(entry_names(&directory), ["out.obj"]);
+    std::fs::remove_dir_all(directory).expect("cleanup temp directory");
+}
+
+#[test]
+fn load_errors_include_sanitized_filename_for_range_and_io_errors() {
+    let (directory, path) = temp_path("error-context", "bad-range.obj");
+    std::fs::write(&path, b"v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 4\n").expect("bad OBJ writes");
+    let error = load_mesh(&path).expect_err("out-of-range OBJ must fail");
+    let message = error.to_string();
+    assert!(message.contains("bad-range.obj"), "{message}");
+    assert!(
+        message.contains("index 4 out of bounds for length 3"),
+        "{message}"
+    );
+    let directory_text = directory.to_string_lossy().into_owned();
+    assert!(!message.contains(&directory_text), "{message}");
+
+    let missing = directory.join("missing.obj");
+    let error = load_mesh(&missing).expect_err("missing file must fail");
+    let message = error.to_string();
+    assert!(message.contains("missing.obj"), "{message}");
+    assert!(!message.contains(&directory_text), "{message}");
+    let mut source = std::error::Error::source(&error);
+    let mut found_not_found = false;
+    while let Some(current) = source {
+        if let Some(io_error) = current.downcast_ref::<std::io::Error>()
+            && io_error.kind() == std::io::ErrorKind::NotFound
+        {
+            found_not_found = true;
+        }
+        source = current.source();
+    }
+    assert!(
+        found_not_found,
+        "original io::Error::NotFound lost from source chain"
+    );
+    std::fs::remove_dir_all(directory).expect("cleanup temp directory");
+}
+
+#[test]
+fn oversized_input_is_rejected_before_allocation_with_filename() {
+    let (directory, path) = temp_path("oversized", "huge.obj");
+    let file = std::fs::File::create(&path).expect("oversized placeholder creates");
+    file.set_len(MAX_INPUT_BYTES + 1)
+        .expect("placeholder reaches limit + 1");
+    drop(file);
+    let error = load_mesh(&path).expect_err("oversized mesh must be rejected");
+    assert!(matches!(error, WgMeshError::LimitExceeded(_)), "{error:?}");
+    let message = error.to_string();
+    assert!(message.contains("huge.obj"), "{message}");
+    assert!(
+        message.contains("maximum supported input size"),
+        "{message}"
+    );
+    let directory_text = directory.to_string_lossy().into_owned();
+    assert!(!message.contains(&directory_text), "{message}");
     std::fs::remove_dir_all(directory).expect("cleanup temp directory");
 }

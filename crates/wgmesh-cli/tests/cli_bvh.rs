@@ -637,6 +637,32 @@ fn bvh_missing_query_file_exits_one_with_sanitized_error() {
 }
 
 #[test]
+fn bvh_oversized_query_file_exits_one_with_limit_error() {
+    let temp = TempDir::new("bvh-oversized-query");
+    let path = temp.file("queries.txt");
+    let file = fs::File::create(&path).expect("oversized query placeholder creates");
+    file.set_len(wgmesh::io::MAX_INPUT_BYTES + 1)
+        .expect("placeholder reaches limit + 1");
+    drop(file);
+    let query = temp.file_arg("queries.txt");
+    let output = run(&[
+        "bvh",
+        &fixture("cube.obj"),
+        "--query",
+        &query,
+        "--mode",
+        "unsigned",
+        "--backend",
+        "cpu",
+    ]);
+    assert_sanitized_error(
+        &output,
+        &temp,
+        &["queries.txt", "maximum supported input size"],
+    );
+}
+
+#[test]
 fn bvh_uvw_with_ray_exits_two() {
     let temp = TempDir::new("bvh-uvw-ray");
     let query = temp.write_query("queries.txt", "0 0 0 0 0 1\n");

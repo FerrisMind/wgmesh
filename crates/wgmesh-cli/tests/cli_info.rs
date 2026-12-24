@@ -3,6 +3,8 @@ use std::process::{Command, Output};
 
 use serde_json::Value;
 
+mod common;
+
 fn fixture(name: &str) -> String {
     Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("tests")
@@ -36,6 +38,24 @@ fn parse_json(output: &Output) -> Value {
         "stdout must be exactly one JSON line: {text:?}"
     );
     serde_json::from_str(&text).expect("stdout is valid JSON")
+}
+
+#[test]
+fn require_flag_parse_semantics_match_contract() {
+    for value in [
+        Some("1"),
+        Some("true"),
+        Some("TRUE"),
+        Some("yes"),
+        Some(""),
+        None,
+    ] {
+        let expected = value.is_some();
+        assert_eq!(common::flag_enabled(value), expected, "value {value:?}");
+    }
+    for value in [Some("0"), Some("false"), Some("False"), Some("FALSE")] {
+        assert!(!common::flag_enabled(value), "value {value:?}");
+    }
 }
 
 #[test]
@@ -172,7 +192,7 @@ fn info_gpu_backend_smoke() {
         ]
         .iter()
         .any(|needle| message.contains(needle));
-        if gpu_missing && std::env::var("WGMESH_REQUIRE_GPU").as_deref() != Ok("1") {
+        if gpu_missing && !common::require_flag("WGMESH_REQUIRE_GPU") {
             eprintln!("skipping GPU test: no adapter ({})", message.trim());
             return;
         }

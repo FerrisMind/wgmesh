@@ -3,7 +3,8 @@
 //! Loads a mesh from `<input>`, runs the reference-compatible default UV unwrap
 //! flow (degenerate-face cleanup, chart computation, xatlas packing and UV
 //! assembly), writes the parameterized mesh to `<output.obj>` with OBJ `vt`
-//! and `f v/vt` records, and prints a short summary.
+//! and `f v/vt` records, and prints a short summary. The output path must use
+//! the `.obj` extension and is written atomically.
 //!
 //! Usage: `uv_unwrap <input> <output.obj>`
 //!
@@ -13,12 +14,28 @@
 
 #![forbid(unsafe_code)]
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use wgmesh::{Backend, GpuContext, Mesh, MeshData, UvUnwrapOptions};
 
+fn validate_output_path(output: &Path) -> Result<(), Box<dyn std::error::Error>> {
+    let is_obj = output
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("obj"));
+    if !is_obj {
+        let name = output
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "output".to_owned());
+        return Err(format!("uv_unwrap requires an .obj output file; got {name}").into());
+    }
+    Ok(())
+}
+
 fn run(input: &PathBuf, output: &PathBuf) -> Result<(), Box<dyn std::error::Error>> {
+    validate_output_path(output)?;
     let data = wgmesh::io::load_mesh(input)?;
     let input_vertices = data.num_vertices();
     let input_faces = data.num_faces();
@@ -29,20 +46,17 @@ fn run(input: &PathBuf, output: &PathBuf) -> Result<(), Box<dyn std::error::Erro
     let positions = result.vertices().to_vec();
     let faces = result.faces().to_vec();
     let output_data = MeshData::new(positions, faces)?;
-    let obj = wgmesh::io::write_obj_with_uv(&output_data, result.uvs(), result.faces())?;
-    std::fs::write(output, obj).map_err(|err| {
-        let name = output
-            .file_name()
-            .map(|name| name.to_string_lossy().into_owned())
-            .unwrap_or_else(|| "output".to_owned());
-        format!("failed to write {name}: {err}")
-    })?;
+    let uvs = wgmesh::io::ObjUvs {
+        texcoords: result.uvs().to_vec(),
+        face_uv_indices: result.faces().to_vec(),
+    };
+    wgmesh::io::save_obj_with_uvs(output, &output_data, &uvs)?;
 
     let stats = result.stats();
     let adapter = stats.adapter_name().unwrap_or("none");
     println!("Original mesh: {input_vertices} vertices, {input_faces} faces");
     println!(
-        "Parameterized mesh: {} vertices, {} faces, {} charts",
+        "Parameterized mesh: {} vertices, {} faces, {} chart-partition charts (CuMesh chart partition count, not xatlas)",
         result.vertices().len(),
         result.faces().len(),
         result.chart_count()

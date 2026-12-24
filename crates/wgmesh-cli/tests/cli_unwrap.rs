@@ -5,6 +5,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde_json::Value;
 
+mod common;
+
 static COUNTER: AtomicU64 = AtomicU64::new(0);
 
 struct TempDir {
@@ -711,6 +713,32 @@ fn failed_run_leaves_existing_output_untouched() {
 }
 
 #[test]
+fn directory_output_target_is_preserved_on_failure() {
+    let temp = TempDir::new("dir-output");
+    let path = temp.file("out.obj");
+    fs::create_dir(&path).expect("output directory created");
+    fs::write(path.join("keep.txt"), "keep").expect("sentinel inside directory written");
+    let output_path = temp.file_arg("out.obj");
+    let output = run(&[
+        "unwrap",
+        &fixture("triangle.obj"),
+        &output_path,
+        "--backend",
+        "cpu",
+    ]);
+    assert_eq!(output.status.code(), Some(1), "stderr: {}", stderr(&output));
+    let message = stderr(&output);
+    assert!(message.contains("out.obj"), "{message}");
+    assert_no_local_path(&message, &temp, "error");
+    assert!(path.is_dir(), "output directory must remain");
+    assert_eq!(
+        fs::read_to_string(path.join("keep.txt")).expect("directory sentinel readable"),
+        "keep"
+    );
+    assert_eq!(temp.entry_names(), ["out.obj"]);
+}
+
+#[test]
 fn bench_remains_stub() {
     let temp = TempDir::new("bench");
     let output = run(&[
@@ -805,7 +833,7 @@ fn gpu_smoke_reports_gpu_backend_and_valid_output() {
         ]
         .iter()
         .any(|needle| message.contains(needle));
-        if gpu_missing && std::env::var("WGMESH_REQUIRE_GPU").as_deref() != Ok("1") {
+        if gpu_missing && !common::require_flag("WGMESH_REQUIRE_GPU") {
             eprintln!("skipping GPU test: no adapter ({})", message.trim());
             return;
         }

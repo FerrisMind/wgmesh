@@ -1055,8 +1055,53 @@ fn check_hostile_queries(mesh: &mut Mesh, before: &MeshData, label: &str) {
             "{label}: hostile signed points"
         );
     }
+    for point in [
+        [1e20, 0.0, 0.0],
+        [-f32::MAX, 0.0, 0.0],
+        [0.0, 0.0, f32::MAX],
+        [1e18, 1.000_001e18, 0.0],
+    ] {
+        let unsigned = mesh.unsigned_distance(&[point], DistanceOptions::default());
+        assert!(
+            matches!(unsigned, Err(WgMeshError::InvalidInput(_))),
+            "{label}: extreme finite unsigned point {point:?} must be rejected"
+        );
+        let signed = mesh.signed_distance(&[point], SignedDistanceOptions::default());
+        assert!(
+            matches!(signed, Err(WgMeshError::InvalidInput(_))),
+            "{label}: extreme finite signed point {point:?} must be rejected"
+        );
+    }
     assert_eq!(mesh.num_vertices(), before.num_vertices());
     assert_eq!(mesh.num_faces(), before.num_faces());
+}
+
+#[test]
+fn cpu_distance_extreme_mesh_coordinates_are_rejected_without_panic() {
+    let data = match MeshData::new(
+        vec![[1e38, 0.0, 0.0], [1e38, 1.0, 0.0], [1e38, 0.0, 1.0]],
+        vec![[0, 1, 2]],
+    ) {
+        Ok(data) => data,
+        Err(err) => panic!("extreme coordinate mesh failed: {err}"),
+    };
+    let ctx = cpu_ctx();
+    let mut mesh = match Mesh::from_mesh_data(&ctx, data) {
+        Ok(mesh) => mesh,
+        Err(err) => panic!("extreme coordinate mesh creation failed: {err}"),
+    };
+    let unsigned = mesh.unsigned_distance(&[[0.0, 0.0, 0.0]], DistanceOptions::default());
+    assert!(
+        matches!(unsigned, Err(WgMeshError::InvalidInput(_))),
+        "extreme mesh unsigned distance expected InvalidInput, got {unsigned:?}"
+    );
+    let signed = mesh.signed_distance(&[[0.0, 0.0, 0.0]], SignedDistanceOptions::default());
+    assert!(
+        matches!(signed, Err(WgMeshError::InvalidInput(_))),
+        "extreme mesh signed distance expected InvalidInput, got {signed:?}"
+    );
+    assert_eq!(mesh.num_vertices(), 3);
+    assert_eq!(mesh.num_faces(), 1);
 }
 
 #[test]

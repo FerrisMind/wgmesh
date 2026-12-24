@@ -2,8 +2,9 @@
 //!
 //! The facade validates every query input before dispatching to either the
 //! CPU reference ([`wgmesh_bvh::MeshBvh`]) or a lazily built
-//! [`wgmesh_gpu::mesh::bvh::GpuBvh`]. The finite-output ray bound and the
-//! lower-face-id tie policy match the CPU and GPU BVH layers exactly.
+//! [`wgmesh_gpu::mesh::bvh::GpuBvh`]. The finite-output ray bound, the
+//! distance-query coordinate range and the lower-face-id tie policy match the
+//! CPU and GPU BVH layers exactly.
 
 use std::time::Instant;
 
@@ -82,12 +83,23 @@ pub(crate) fn validate_ray_inputs(origins: &[[f32; 3]], directions: &[[f32; 3]])
     Ok(())
 }
 
-/// Validates that every distance-query point has finite coordinates.
+/// Maximum absolute coordinate accepted for distance-query points.
+///
+/// Distances are computed through `f32` squared-distance arithmetic in the
+/// CPU and GPU BVH paths. Keeping query coordinates within this bound (with
+/// mesh coordinates in the same range) guarantees that coordinate
+/// differences, squared distances and the final `sqrt` stay finite in `f32`
+/// (`12 * 1e18^2` is well below `f32::MAX`). Extreme finite coordinates that
+/// would overflow the distance arithmetic are rejected at the facade boundary
+/// instead of panicking or returning non-finite distances.
+const MAX_QUERY_COORDINATE: f32 = 1e18;
+
+/// Validates distance-query points before any BVH is built or dispatched.
 ///
 /// # Errors
 ///
-/// Returns [`WgMeshError::InvalidInput`] when any point coordinate is NaN or
-/// infinite.
+/// Returns [`WgMeshError::InvalidInput`] when any point coordinate is NaN,
+/// infinite or exceeds the safe `f32` squared-distance coordinate range.
 pub(crate) fn validate_query_points(points: &[[f32; 3]]) -> Result<()> {
     for (index, point) in points.iter().enumerate() {
         if !point.iter().all(|value| value.is_finite()) {
@@ -95,6 +107,61 @@ pub(crate) fn validate_query_points(points: &[[f32; 3]]) -> Result<()> {
                 "query point {index} must be finite"
             )));
         }
+        if point.iter().any(|value| value.abs() > MAX_QUERY_COORDINATE) {
+            return Err(WgMeshError::invalid_input(format!(
+                "query point {index} exceeds the supported distance-query coordinate range (|coordinate| <= {MAX_QUERY_COORDINATE:e})"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Validates mesh vertex coordinates for CPU distance queries.
+///
+/// CPU BVH distance arithmetic is `f32`; meshes with extreme finite vertex
+/// coordinates outside [`MAX_QUERY_COORDINATE`] can overflow squared
+/// distances to `inf`/`NaN`. Rejecting them at the facade boundary keeps
+/// distance queries panic-free and finite. This check runs only on the CPU
+/// reference path (including CPU fallback), after the empty-query shortcut.
+fn validate_mesh_distance_coordinates(data: &MeshData) -> Result<()> {
+    for (index, position) in data.positions().iter().enumerate() {
+        if !position.iter().all(|value| value.is_finite()) {
+            return Err(WgMeshError::invalid_input(format!(
+                "mesh vertex {index} must be finite for distance queries"
+            )));
+        }
+        if position
+            .iter()
+            .any(|value| value.abs() > MAX_QUERY_COORDINATE)
+        {
+            return Err(WgMeshError::invalid_input(format!(
+                "mesh vertex {index} exceeds the supported distance-query coordinate range (|coordinate| <= {MAX_QUERY_COORDINATE:e})"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Validates finite distance-query outputs before they become a facade result.
+fn validate_distance_output(
+    distances: &[f32],
+    uvw: Option<&[[f32; 3]]>,
+    label: &str,
+) -> Result<()> {
+    if let Some((index, _)) = distances.iter().enumerate().find(|(_, d)| !d.is_finite()) {
+        return Err(WgMeshError::InternalError(format!(
+            "{label}: distance result {index} is not finite"
+        )));
+    }
+    if let Some(uvw) = uvw
+        && let Some((index, _)) = uvw
+            .iter()
+            .enumerate()
+            .find(|(_, value)| !value.iter().all(|component| component.is_finite()))
+    {
+        return Err(WgMeshError::InternalError(format!(
+            "{label}: distance result {index} has a non-finite UVW coordinate"
+        )));
     }
     Ok(())
 }
@@ -189,9 +256,10 @@ fn distance_result_from_hits(
     return_uvw: bool,
     stats: OpStats,
 ) -> Result<DistanceResult> {
-    let distances = hits.iter().map(|hit| hit.distance).collect();
+    let distances: Vec<f32> = hits.iter().map(|hit| hit.distance).collect();
     let face_ids = hits.iter().map(|hit| hit.face_id).collect();
-    let uvw = return_uvw.then(|| hits.iter().map(|hit| hit.uvw).collect());
+    let uvw = return_uvw.then(|| hits.iter().map(|hit| hit.uvw).collect::<Vec<_>>());
+    validate_distance_output(&distances, uvw.as_deref(), "CPU distance query")?;
     DistanceResult::new(distances, face_ids, uvw, stats)
 }
 
@@ -207,6 +275,7 @@ fn ray_result_with_stats(result: &RayTraceResult, stats: OpStats) -> Result<RayT
 
 /// Rebuilds a core [`DistanceResult`] with replacement statistics.
 fn distance_result_with_stats(result: &DistanceResult, stats: OpStats) -> Result<DistanceResult> {
+    validate_distance_output(result.distances(), result.uvw(), "GPU distance query")?;
     DistanceResult::new(
         result.distances().to_vec(),
         result.face_ids().to_vec(),
@@ -240,6 +309,7 @@ pub(crate) fn cpu_unsigned_distance(
     if points.is_empty() {
         return empty_cpu_distance_result(return_uvw, started);
     }
+    validate_mesh_distance_coordinates(data)?;
     let bvh = MeshBvh::build(data.as_flat_vertices(), data.as_flat_faces())?;
     let hits = bvh.unsigned_distance(points)?;
     distance_result_from_hits(&hits, return_uvw, cpu_query_stats(started))
@@ -255,6 +325,7 @@ pub(crate) fn cpu_signed_distance(
     if points.is_empty() {
         return empty_cpu_distance_result(options.return_uvw(), started);
     }
+    validate_mesh_distance_coordinates(data)?;
     let bvh = MeshBvh::build(data.as_flat_vertices(), data.as_flat_faces())?;
     let hits = bvh.signed_distance(points, options.mode())?;
     distance_result_from_hits(&hits, options.return_uvw(), cpu_query_stats(started))
