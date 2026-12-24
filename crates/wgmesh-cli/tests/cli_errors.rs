@@ -3,6 +3,8 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use serde_json::Value;
+
 static COUNTER: AtomicU64 = AtomicU64::new(0);
 
 struct TempDir {
@@ -60,6 +62,27 @@ fn stdout(output: &Output) -> String {
 
 fn stderr(output: &Output) -> String {
     String::from_utf8_lossy(&output.stderr).into_owned()
+}
+
+fn parse_json(output: &Output) -> Value {
+    let text = stdout(output);
+    assert_eq!(
+        text.lines().count(),
+        1,
+        "stdout must be exactly one JSON line: {text:?}"
+    );
+    serde_json::from_str(&text).expect("stdout is valid JSON")
+}
+
+fn sorted_keys(value: &Value) -> Vec<&str> {
+    let mut keys: Vec<&str> = value
+        .as_object()
+        .expect("JSON object")
+        .keys()
+        .map(String::as_str)
+        .collect();
+    keys.sort_unstable();
+    keys
 }
 
 #[test]
@@ -239,8 +262,7 @@ fn unsupported_stubs_exit_one_without_output() {
     let temp = TempDir::new("stubs");
     let input = fixture("triangle.obj");
     let output_path = temp.file_arg("out.obj");
-    let cases: [(&str, Vec<String>); 4] = [
-        ("remesh", vec![input.clone(), output_path.clone()]),
+    let cases: [(&str, Vec<String>); 2] = [
         (
             "unwrap",
             vec![
@@ -248,16 +270,6 @@ fn unsupported_stubs_exit_one_without_output() {
                 output_path.clone(),
                 "--page-size".to_owned(),
                 "1024".to_owned(),
-            ],
-        ),
-        (
-            "bvh",
-            vec![
-                input.clone(),
-                "--query".to_owned(),
-                "points.txt".to_owned(),
-                "--mode".to_owned(),
-                "unsigned".to_owned(),
             ],
         ),
         (
@@ -293,4 +305,168 @@ fn unsupported_stubs_exit_one_without_output() {
         );
     }
     assert!(!temp.file("out.obj").exists());
+}
+
+#[test]
+fn existing_clean_and_simplify_json_keep_their_fields() {
+    let temp = TempDir::new("m2-json");
+    let output_path = temp.file_arg("out.obj");
+
+    let clean = run(&[
+        "clean",
+        &fixture("tetra.obj"),
+        &output_path,
+        "--backend",
+        "cpu",
+        "--json",
+    ]);
+    assert!(clean.status.success(), "stderr: {}", stderr(&clean));
+    let clean_report = parse_json(&clean);
+    assert_eq!(
+        sorted_keys(&clean_report),
+        [
+            "adapter",
+            "backend",
+            "faces",
+            "requested_backend",
+            "stages",
+            "vertices",
+        ]
+    );
+    assert!(clean_report.get("wgpu_backend").is_none());
+
+    let staged = run(&[
+        "clean",
+        &fixture("duplicate.obj"),
+        &output_path,
+        "--backend",
+        "cpu",
+        "--remove-duplicate-faces",
+        "--json",
+    ]);
+    assert!(staged.status.success(), "stderr: {}", stderr(&staged));
+    let staged_report = parse_json(&staged);
+    let stage = &staged_report["stages"][0];
+    assert_eq!(
+        sorted_keys(stage),
+        [
+            "adapter",
+            "backend",
+            "dispatches",
+            "elapsed_ms",
+            "faces_after",
+            "faces_before",
+            "name",
+            "requested_backend",
+            "stages",
+            "vertices_after",
+            "vertices_before",
+        ]
+    );
+    assert!(stage.get("wgpu_backend").is_none());
+
+    let simplify = run(&[
+        "simplify",
+        &fixture("cube.obj"),
+        &output_path,
+        "--target-faces",
+        "6",
+        "--backend",
+        "cpu",
+        "--json",
+    ]);
+    assert!(simplify.status.success(), "stderr: {}", stderr(&simplify));
+    let simplify_report = parse_json(&simplify);
+    assert_eq!(
+        sorted_keys(&simplify_report),
+        [
+            "adapter",
+            "backend",
+            "dispatches",
+            "elapsed_ms",
+            "faces",
+            "faces_before",
+            "requested_backend",
+            "stages",
+            "target_faces",
+            "vertices",
+            "vertices_before",
+        ]
+    );
+    assert!(simplify_report.get("wgpu_backend").is_none());
+}
+
+#[test]
+fn new_commands_report_null_wgpu_backend_on_cpu_and_string_on_gpu() {
+    let temp = TempDir::new("wgpu-backend");
+    let output_path = temp.file_arg("out.obj");
+
+    let remesh = run(&[
+        "remesh",
+        &fixture("cube.obj"),
+        &output_path,
+        "--resolution",
+        "8",
+        "--backend",
+        "cpu",
+        "--json",
+    ]);
+    assert!(remesh.status.success(), "stderr: {}", stderr(&remesh));
+    let remesh_report = parse_json(&remesh);
+    assert!(remesh_report["adapter"].is_null());
+    assert!(remesh_report["wgpu_backend"].is_null());
+
+    let query_path = temp.file("queries.txt");
+    fs::write(&query_path, "0 0 0\n").expect("query file written");
+    let query = temp.file_arg("queries.txt");
+    let cpu = run(&[
+        "bvh",
+        &fixture("cube.obj"),
+        "--query",
+        &query,
+        "--mode",
+        "unsigned",
+        "--backend",
+        "cpu",
+        "--json",
+    ]);
+    assert!(cpu.status.success(), "stderr: {}", stderr(&cpu));
+    let cpu_report = parse_json(&cpu);
+    assert!(cpu_report["adapter"].is_null());
+    assert!(cpu_report["wgpu_backend"].is_null());
+
+    let gpu = run(&[
+        "bvh",
+        &fixture("cube.obj"),
+        "--query",
+        &query,
+        "--mode",
+        "unsigned",
+        "--backend",
+        "gpu",
+        "--json",
+    ]);
+    if !gpu.status.success() {
+        let message = stderr(&gpu);
+        let gpu_missing = [
+            "no suitable GPU adapter",
+            "backend unsupported",
+            "GPU device lost",
+        ]
+        .iter()
+        .any(|needle| message.contains(needle));
+        if gpu_missing && std::env::var("WGMESH_REQUIRE_GPU").as_deref() != Ok("1") {
+            eprintln!("skipping GPU test: no adapter ({})", message.trim());
+            return;
+        }
+        panic!(
+            "GPU bvh failed: exit {:?}, stderr: {message}",
+            gpu.status.code()
+        );
+    }
+    let gpu_report = parse_json(&gpu);
+    assert_eq!(gpu_report["backend"], "gpu");
+    assert_eq!(gpu_report["requested_backend"], "gpu");
+    assert!(gpu_report["adapter"].is_string(), "{gpu_report}");
+    assert!(gpu_report["wgpu_backend"].is_string(), "{gpu_report}");
 }

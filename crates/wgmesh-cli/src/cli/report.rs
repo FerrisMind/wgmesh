@@ -5,7 +5,7 @@ use std::path::Path;
 use std::time::Duration;
 
 use serde::Serialize;
-use wgmesh::{Backend, Mesh, OpStats, WgMeshError};
+use wgmesh::{Backend, GpuContext, Mesh, OpStats, WgMeshError};
 
 /// Returns the sanitized display name of `path` without directory components.
 ///
@@ -90,6 +90,57 @@ impl OpStatsReport {
             backend: backend_name(stats.backend()).to_owned(),
             requested_backend: backend_name(mesh.requested_backend()).to_owned(),
             adapter: stats.adapter_name().map(str::to_owned),
+            stages: stats.stages(),
+            dispatches: stats.dispatches(),
+            elapsed_ms: elapsed_ms(stats.elapsed()),
+        }
+    }
+}
+
+/// Returns the context's wgpu backend name when `backend` executed on the GPU.
+///
+/// CPU execution returns `None` so JSON reports emit `null`; GPU execution
+/// reads the backend from the CLI context, matching the `info` command.
+pub fn wgpu_backend_name(ctx: &GpuContext, backend: Backend) -> Option<String> {
+    if matches!(backend, Backend::Gpu(_)) {
+        ctx.wgpu_backend().map(|backend| backend.to_string())
+    } else {
+        None
+    }
+}
+
+/// Operation statistics for the M3 commands that also report `wgpu_backend`.
+///
+/// [`OpStatsReport`] is left unchanged so existing `clean` and `simplify`
+/// JSON output keeps its exact fields. Adapter, backend and stage counts come
+/// from the operation's [`OpStats`]; `wgpu_backend` comes from the CLI
+/// [`GpuContext`] and is `null` for CPU execution.
+#[derive(Debug, Serialize)]
+pub struct ContextOpStatsReport {
+    /// Effective backend that executed the operation.
+    pub backend: String,
+    /// Backend originally requested on the command line.
+    pub requested_backend: String,
+    /// Adapter name, or `null` for CPU execution.
+    pub adapter: Option<String>,
+    /// CLI context wgpu backend name, or `null` for CPU execution.
+    pub wgpu_backend: Option<String>,
+    /// Processing stages executed by the operation.
+    pub stages: u32,
+    /// GPU compute dispatches issued by the operation.
+    pub dispatches: u32,
+    /// Wall-clock duration in milliseconds.
+    pub elapsed_ms: f64,
+}
+
+impl ContextOpStatsReport {
+    /// Builds a report from `mesh`, operation statistics and the CLI context.
+    pub fn new(mesh: &Mesh, stats: &OpStats, ctx: &GpuContext) -> Self {
+        Self {
+            backend: backend_name(stats.backend()).to_owned(),
+            requested_backend: backend_name(mesh.requested_backend()).to_owned(),
+            adapter: stats.adapter_name().map(str::to_owned),
+            wgpu_backend: wgpu_backend_name(ctx, stats.backend()),
             stages: stats.stages(),
             dispatches: stats.dispatches(),
             elapsed_ms: elapsed_ms(stats.elapsed()),

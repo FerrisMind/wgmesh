@@ -1,8 +1,10 @@
 //! Command line definitions, global option mapping and dispatch.
 
+mod bvh;
 mod clean;
 mod info;
 mod output;
+mod remesh;
 mod report;
 mod simplify;
 mod stubs;
@@ -46,10 +48,32 @@ impl Cli {
     /// with status 2.
     pub fn parse_and_validate() -> Self {
         let cli = Self::parse();
-        if let Err(error) = cli.global.validate() {
+        if let Err(error) = cli.global.validate().and_then(|()| cli.validate_command()) {
             error.exit();
         }
         cli
+    }
+
+    /// Validates subcommand flag combinations that clap attributes cannot express.
+    fn validate_command(&self) -> core::result::Result<(), clap::Error> {
+        match &self.command {
+            Command::Bvh(args) => {
+                if args.mode != bvh::BvhModeArg::Signed && args.signed_mode.is_some() {
+                    return Err(Cli::command().error(
+                        ErrorKind::ArgumentConflict,
+                        "--signed-mode requires --mode signed",
+                    ));
+                }
+                if args.mode == bvh::BvhModeArg::Ray && args.uvw {
+                    return Err(Cli::command().error(
+                        ErrorKind::ArgumentConflict,
+                        "--uvw requires --mode unsigned or --mode signed",
+                    ));
+                }
+                Ok(())
+            }
+            _ => Ok(()),
+        }
     }
 }
 
@@ -117,12 +141,12 @@ pub enum Command {
     Clean(clean::CleanArgs),
     /// Simplify a mesh toward a target face count with QEM.
     Simplify(simplify::SimplifyArgs),
-    /// Reserved for a future release.
-    Remesh(stubs::StubArgs),
+    /// Remesh a mesh with narrow-band dual contouring.
+    Remesh(remesh::RemeshArgs),
     /// Reserved for a future release.
     Unwrap(stubs::StubArgs),
-    /// Reserved for a future release.
-    Bvh(stubs::StubArgs),
+    /// Query distances or ray hits through the mesh BVH.
+    Bvh(bvh::BvhArgs),
     /// Reserved for a future release.
     Bench(stubs::StubArgs),
 }
@@ -145,9 +169,9 @@ pub fn run(cli: Cli) -> Result<()> {
         Command::Info(args) => info::run(&cli.global, requested, args),
         Command::Clean(args) => clean::run(&cli.global, requested, args),
         Command::Simplify(args) => simplify::run(&cli.global, requested, args),
-        Command::Remesh(_) => stubs::unsupported("remesh"),
+        Command::Remesh(args) => remesh::run(&cli.global, requested, args),
         Command::Unwrap(_) => stubs::unsupported("unwrap"),
-        Command::Bvh(_) => stubs::unsupported("bvh"),
+        Command::Bvh(args) => bvh::run(&cli.global, requested, args),
         Command::Bench(_) => stubs::unsupported("bench"),
     }
 }
