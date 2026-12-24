@@ -18,8 +18,9 @@
 // in ascending incident face order (the row is canonically sorted ascending)
 // with exact sequential componentwise f32 additions, then normalize with the
 // same exact `rsqrtf` model and norm2 order. When the sum has no valid
-// direction the normalized first incident face cross is used; isolated
-// vertices and invalid first crosses yield zero.
+// direction the raw (unnormalized) first incident face cross is used if it
+// has a valid direction; isolated vertices and invalid first crosses yield
+// zero.
 
 struct MeshGeometryParams {
     vertex_count: u32,
@@ -152,8 +153,8 @@ fn vertex_normals(@builtin(global_invocation_id) global_id: vec3<u32>) {
     var normal = vec3<f32>(0.0, 0.0, 0.0);
     if (mesh_has_valid_direction(sum, z)) {
         normal = mesh_normalize_vec3(sum, z);
-    } else if (has_first) {
-        normal = mesh_normalize_vec3(first_cross, z);
+    } else if (has_first && mesh_has_valid_direction(first_cross, z)) {
+        normal = first_cross;
     }
     vertex_normals_out[vertex] = vec4<f32>(normal.x, normal.y, normal.z, 0.0);
 }
