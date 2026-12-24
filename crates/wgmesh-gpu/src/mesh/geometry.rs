@@ -59,7 +59,11 @@ pub(crate) struct GpuFaceGeometry {
 pub(crate) struct GpuGeometry {
     pub(crate) face: GpuFaceGeometry,
     pub(crate) vertex_count: u32,
-    /// `[f32; 4]` unit vertex normals (`xyz`, fourth component zero).
+    /// `[f32; 4]` vertex normals (`xyz`, fourth component zero): normalized
+    /// unit vectors when the area-weighted sum has a valid direction, zero for
+    /// isolated vertices or when both the sum and the first incident cross
+    /// lack a valid direction, and raw (unnormalized) first incident face
+    /// crosses otherwise.
     pub(crate) vertex_normals: wgpu::Buffer,
     pub(crate) passes: PassStats,
 }
@@ -253,10 +257,14 @@ pub(crate) fn build_face_geometry(
     Ok(geometry)
 }
 
-/// Build GPU-resident area-weighted unit vertex normals from a `vert2face` CSR.
+/// Build GPU-resident area-weighted vertex normals from a `vert2face` CSR.
 ///
-/// Returns the `[f32; 4]` vertex-normal buffer and stage accounting. Isolated
-/// vertices receive zero normals. No host readback is performed.
+/// Returns the `[f32; 4]` vertex-normal buffer and stage accounting. Normals
+/// are normalized unit vectors when the area-weighted sum has a valid
+/// direction, zero for isolated vertices or when both the sum and the first
+/// incident cross lack a valid direction, and raw (unnormalized) first
+/// incident face crosses otherwise, matching the CPU reference. No host
+/// readback is performed.
 pub(crate) fn build_vertex_normals(
     ctx: &GpuContext,
     pool: &mut BufferPool,
@@ -415,7 +423,7 @@ pub(crate) fn read_geometry(
 }
 
 impl super::GpuExecutor {
-    /// Computes face areas, unit face normals and area-weighted unit vertex normals on the GPU.
+    /// Computes face areas, unit face normals and area-weighted vertex normals on the GPU.
     ///
     /// Zero or non-finite crosses produce zero normals, isolated vertices get
     /// zero normals and canceling vertex-normal sums fall back to the raw

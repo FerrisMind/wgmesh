@@ -346,7 +346,7 @@ pub fn assert_valid_mesh(mesh: &mut Mesh) -> MeshData {
         assert_unit_or_zero(*normal, &format!("face {face_id} normal"));
     }
     for (vertex, normal) in geometry.vertex_normals().iter().enumerate() {
-        assert_unit_or_zero(*normal, &format!("vertex {vertex} normal"));
+        assert_vertex_normal(*normal, &format!("vertex {vertex} normal"));
     }
 
     let connectivity = match mesh.connectivity() {
@@ -706,6 +706,20 @@ fn assert_unit_or_zero(normal: [f32; 3], label: &str) {
         length < 1e-4 || (length - 1.0).abs() < 5e-2,
         "{label} is neither unit nor zero: {normal:?} (length {length})"
     );
+}
+
+fn assert_vertex_normal(normal: [f32; 3], label: &str) {
+    assert!(
+        normal.iter().all(|coordinate| coordinate.is_finite()),
+        "{label} has a non-finite component: {normal:?}"
+    );
+    // The CPU geometry contract yields a normalized unit normal when the
+    // area-weighted face cross sum has a valid direction, and zero for an
+    // isolated vertex or when both the sum and the first incident cross lack a
+    // valid direction. When the sum has no valid direction but the first
+    // incident cross does, the raw (unnormalized) first cross is preserved, so
+    // a finite non-unit vertex normal is valid and only finiteness is
+    // universally required; parity tests compare exact component values.
 }
 
 fn assert_csr(csr: &Csr, row_count: usize, value_limit: usize, label: &str) {
