@@ -1401,7 +1401,7 @@ fn cli_unsupported_stubs_exit_1_without_output() {
     };
     let temp = TempDir::new("cli-stubs");
     let input = fixture_path("cube.obj");
-    for command in ["remesh", "unwrap", "bvh", "bench"] {
+    for command in ["unwrap", "bench"] {
         let output_path = temp.path().join(format!("{command}-out.obj"));
         let candidates: Vec<Vec<OsString>> = vec![
             vec![arg(command)],

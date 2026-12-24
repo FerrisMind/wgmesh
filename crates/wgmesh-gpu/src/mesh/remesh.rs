@@ -1,6 +1,7 @@
 //! GPU narrow-band dual-contouring remesh.
 //!
-//! [`GpuExecutor::remesh`] mirrors the reference CPU `wgmesh_cpu::remesh_dc`
+//! [`GpuExecutor::remesh`](crate::mesh::GpuExecutor::remesh) mirrors the
+//! reference CPU `wgmesh_cpu::remesh_dc`
 //! pipeline with GPU-resident buffers: sparse-grid filtering/expansion,
 //! corner key dedup and unsigned-distance values, dual-contour vertex/sign
 //! generation, quad topology, used-vertex compaction, adaptive triangulation
@@ -11,7 +12,7 @@
 //! `clear_used` pass before every `mark_used` so pooled buffer reuse cannot
 //! leak stale bits across remeshes. Two-word `(hi, lo)` keys keep all key
 //! ordering GPU-resident without `u64`; every dispatch is preflighted with
-//! [`checked_blocks`] and typed buffer limits.
+//! `checked_blocks` and typed buffer limits.
 
 use std::sync::OnceLock;
 
