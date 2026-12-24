@@ -7,6 +7,7 @@
 
 pub mod backend;
 pub mod connectivity;
+pub mod cu_math;
 pub mod error;
 pub mod geometry;
 pub mod layout;
