@@ -8,7 +8,7 @@ use bytemuck::{Pod, Zeroable};
 use wgmesh_core::{Result, WgMeshError};
 
 use super::{validate_len, workgroup_count};
-use crate::error::capture_gpu_errors;
+use crate::error::{capture_gpu_errors, submit_encoder};
 use crate::{BindingSpec, BufferKind, BufferPool, GpuContext, PipelineCache};
 
 const SCAN_WGSL: &str = include_str!("../../shaders/scan.wgsl");
@@ -66,6 +66,12 @@ impl ScanScratch {
         pool.release(BufferKind::Storage, self.block_sums);
         pool.release(BufferKind::Storage, self.block_offsets);
     }
+
+    /// Append cloned handles for both scratch buffers to an external tracking list.
+    pub(crate) fn track(&self, tracked: &mut Vec<(BufferKind, wgpu::Buffer)>) {
+        tracked.push((BufferKind::Storage, self.block_sums.clone()));
+        tracked.push((BufferKind::Storage, self.block_offsets.clone()));
+    }
 }
 
 /// Exclusive prefix sum of `input` (u32). Empty input returns an empty vector without GPU work.
@@ -113,39 +119,39 @@ fn scan_u32(
     validate_blocks(ctx, n)?;
     let params = ScanParams::new(n, inclusive);
 
-    let device = ctx.device()?;
-    let queue = ctx.queue()?;
-    let input_buf = pool.upload(input)?;
-    let output_buf = pool.acquire(BufferKind::Storage, u64::from(n) * 4)?;
-    let params_buf = pool.upload_uniform(&params)?;
-    let scratch = ScanScratch::new(pool, n)?;
+    let mut tracked: Vec<(BufferKind, wgpu::Buffer)> = Vec::new();
+    let result = (|| -> Result<Vec<u32>> {
+        let device = ctx.device()?;
+        let queue = ctx.queue()?;
+        let input_buf = pool.upload(input)?;
+        tracked.push((BufferKind::Storage, input_buf.clone()));
+        let output_buf = pool.acquire(BufferKind::Storage, u64::from(n) * 4)?;
+        tracked.push((BufferKind::Storage, output_buf.clone()));
+        let params_buf = pool.upload_uniform(&params)?;
+        tracked.push((BufferKind::Uniform, params_buf.clone()));
+        let scratch = ScanScratch::new(pool, n)?;
+        scratch.track(&mut tracked);
 
-    let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-        label: Some("wgmesh-scan"),
-    });
-    let result = encode_scan(
-        ctx,
-        cache,
-        &mut encoder,
-        &input_buf,
-        &output_buf,
-        n,
-        &params_buf,
-        &scratch,
-    )
-    .and_then(|()| {
-        let _ = queue.submit([encoder.finish()]);
-        device
-            .poll(wgpu::PollType::wait_indefinitely())
-            .map(|_| ())
-            .map_err(|err| WgMeshError::BufferMapFailed(format!("device poll failed: {err}")))
-    })
-    .and_then(|()| pool.readback::<u32>(&output_buf, input.len()));
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("wgmesh-scan"),
+        });
+        encode_scan(
+            ctx,
+            cache,
+            &mut encoder,
+            &input_buf,
+            &output_buf,
+            n,
+            &params_buf,
+            &scratch,
+        )?;
+        submit_encoder(device, queue, encoder)?;
+        pool.readback::<u32>(&output_buf, input.len())
+    })();
 
-    pool.release(BufferKind::Storage, input_buf);
-    pool.release(BufferKind::Storage, output_buf);
-    pool.release(BufferKind::Uniform, params_buf);
-    scratch.release(pool);
+    for (kind, buffer) in tracked {
+        pool.release(kind, buffer);
+    }
     result
 }
 

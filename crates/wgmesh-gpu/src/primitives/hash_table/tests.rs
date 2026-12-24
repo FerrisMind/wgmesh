@@ -1,5 +1,15 @@
 use super::*;
 
+/// Mix a `u32` key with the Murmur3 finalizer; must match `hash_u32` in `hash_table.wgsl`.
+fn hash_u32(mut x: u32) -> u32 {
+    x ^= x >> 16;
+    x = x.wrapping_mul(0x85eb_ca6b);
+    x ^= x >> 13;
+    x = x.wrapping_mul(0xc2b2_ae35);
+    x ^= x >> 16;
+    x
+}
+
 #[test]
 fn hash_mix_matches_reference() {
     let cases = [

@@ -185,3 +185,58 @@ fn face_without_vertices_is_rejected() {
     };
     assert!(matches!(err, WgMeshError::InvalidInput(_)), "{err}");
 }
+
+#[test]
+fn temps_release_except_with_empty_keep_releases_all() {
+    let Some(ctx) = gpu_context() else {
+        return;
+    };
+    let mut pool = BufferPool::from_context(&ctx).expect("pool");
+    let mut temps = Temps::new();
+    let first = temps.acquire(&mut pool, 4).expect("first");
+    let second = temps.acquire(&mut pool, 8).expect("second");
+    let third = temps.acquire(&mut pool, 12).expect("third");
+    assert_eq!(pool.free_buffer_count(), 0);
+
+    temps.release_except(&mut pool, &[]);
+    assert_eq!(pool.free_buffer_count(), 3);
+    assert_eq!(pool.free_buffer_bytes(), 24);
+    drop((first, second, third));
+}
+
+#[test]
+fn temps_release_except_keeps_output_buffer() {
+    let Some(ctx) = gpu_context() else {
+        return;
+    };
+    let mut pool = BufferPool::from_context(&ctx).expect("pool");
+    let mut temps = Temps::new();
+    let scratch = temps.acquire(&mut pool, 4).expect("scratch");
+    let output = temps.acquire(&mut pool, 8).expect("output");
+    let scratch2 = temps.acquire(&mut pool, 12).expect("scratch2");
+
+    temps.release_except(&mut pool, &[&output]);
+    assert_eq!(pool.free_buffer_count(), 2);
+    assert_eq!(pool.free_buffer_bytes(), 16);
+
+    pool.release(BufferKind::Storage, output);
+    assert_eq!(pool.free_buffer_count(), 3);
+    assert_eq!(pool.free_buffer_bytes(), 24);
+    drop((scratch, scratch2));
+}
+
+#[test]
+fn release_gpu_connectivity_deduplicates_shared_empty_buffers() {
+    let Some(ctx) = gpu_context() else {
+        return;
+    };
+    let mut pool = BufferPool::from_context(&ctx).expect("pool");
+    let gpu = empty_gpu_connectivity(&mut pool).expect("empty connectivity");
+    assert_eq!(pool.free_buffer_count(), 0);
+    release_gpu_connectivity(&mut pool, &gpu);
+    assert_eq!(
+        pool.free_buffer_count(),
+        3,
+        "only counts, offsets, and zero buffers are distinct"
+    );
+}

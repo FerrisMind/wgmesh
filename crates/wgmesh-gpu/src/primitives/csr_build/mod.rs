@@ -10,7 +10,7 @@ use wgmesh_core::{Result, WgMeshError};
 use super::radix_sort_pairs::{RadixScratch, encode_radix_sort_pairs};
 use super::scan::{ScanParams, ScanScratch, encode_scan};
 use super::{validate_len, workgroup_count};
-use crate::error::capture_gpu_errors;
+use crate::error::{capture_gpu_errors, submit_encoder};
 use crate::{BindingSpec, BufferKind, BufferPool, GpuContext, PipelineCache};
 
 const CSR_COUNT_WGSL: &str = include_str!("../../shaders/csr_count.wgsl");
@@ -186,141 +186,119 @@ pub fn csr_build_u32(
         let gather_params_buf = uniform_tracked(pool, &gather_params, &mut tracked)?;
 
         let scan_scratch = ScanScratch::new(pool, n_rows)?;
-        let mut radix_scratch = match RadixScratch::new(pool, m) {
-            Ok(scratch) => scratch,
-            Err(err) => {
-                scan_scratch.release(pool);
-                return Err(err);
-            }
-        };
+        scan_scratch.track(&mut tracked);
+        let mut radix_scratch = RadixScratch::new(pool, m)?;
+        radix_scratch.track(&mut tracked);
         let indices: Vec<u32> = (0..m).collect();
-        let idx_buf = match upload_tracked(pool, &indices, &mut tracked) {
-            Ok(buffer) => buffer,
-            Err(err) => {
-                scan_scratch.release(pool);
-                radix_scratch.release(pool);
-                return Err(err);
-            }
-        };
+        let idx_buf = upload_tracked(pool, &indices, &mut tracked)?;
 
-        let run = (|| -> Result<CsrResult> {
-            let count_specs = [
-                BindingSpec::uniform(0),
-                BindingSpec::storage_read_only(1),
-                BindingSpec::storage(2),
-            ];
-            let count_layout = cache.bind_group_layout(&count_specs)?;
-            let count_pipeline = cache.compute_pipeline(CSR_COUNT_WGSL, "main", &count_specs)?;
-            let count_group = capture_gpu_errors(device, || {
-                device.create_bind_group(&wgpu::BindGroupDescriptor {
-                    label: Some("wgmesh-csr-count"),
-                    layout: &count_layout,
-                    entries: &[
-                        wgpu::BindGroupEntry {
-                            binding: 0,
-                            resource: count_params_buf.as_entire_binding(),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 1,
-                            resource: rows_buf.as_entire_binding(),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 2,
-                            resource: counts_buf.as_entire_binding(),
-                        },
-                    ],
-                })
-            })?;
+        let count_specs = [
+            BindingSpec::uniform(0),
+            BindingSpec::storage_read_only(1),
+            BindingSpec::storage(2),
+        ];
+        let count_layout = cache.bind_group_layout(&count_specs)?;
+        let count_pipeline = cache.compute_pipeline(CSR_COUNT_WGSL, "main", &count_specs)?;
+        let count_group = capture_gpu_errors(device, || {
+            device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("wgmesh-csr-count"),
+                layout: &count_layout,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: count_params_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: rows_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: counts_buf.as_entire_binding(),
+                    },
+                ],
+            })
+        })?;
 
-            let gather_specs = [
-                BindingSpec::uniform(0),
-                BindingSpec::storage_read_only(1),
-                BindingSpec::storage_read_only(2),
-                BindingSpec::storage(3),
-            ];
-            let gather_layout = cache.bind_group_layout(&gather_specs)?;
-            let gather_pipeline = cache.compute_pipeline(CSR_GATHER_WGSL, "main", &gather_specs)?;
-            let gather_group = capture_gpu_errors(device, || {
-                device.create_bind_group(&wgpu::BindGroupDescriptor {
-                    label: Some("wgmesh-csr-gather"),
-                    layout: &gather_layout,
-                    entries: &[
-                        wgpu::BindGroupEntry {
-                            binding: 0,
-                            resource: gather_params_buf.as_entire_binding(),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 1,
-                            resource: radix_scratch.values_a.as_entire_binding(),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 2,
-                            resource: values_buf.as_entire_binding(),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 3,
-                            resource: data_buf.as_entire_binding(),
-                        },
-                    ],
-                })
-            })?;
+        let gather_specs = [
+            BindingSpec::uniform(0),
+            BindingSpec::storage_read_only(1),
+            BindingSpec::storage_read_only(2),
+            BindingSpec::storage(3),
+        ];
+        let gather_layout = cache.bind_group_layout(&gather_specs)?;
+        let gather_pipeline = cache.compute_pipeline(CSR_GATHER_WGSL, "main", &gather_specs)?;
+        let gather_group = capture_gpu_errors(device, || {
+            device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("wgmesh-csr-gather"),
+                layout: &gather_layout,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: gather_params_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: radix_scratch.values_a.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: values_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 3,
+                        resource: data_buf.as_entire_binding(),
+                    },
+                ],
+            })
+        })?;
 
-            let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("wgmesh-csr-build"),
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("wgmesh-csr-build"),
+        });
+        {
+            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("wgmesh-csr-count-pass"),
+                timestamp_writes: None,
             });
-            {
-                let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                    label: Some("wgmesh-csr-count-pass"),
-                    timestamp_writes: None,
-                });
-                pass.set_pipeline(&count_pipeline);
-                pass.set_bind_group(0, &count_group, &[]);
-                pass.dispatch_workgroups(workgroup_count(m), 1, 1);
-            }
-            encode_scan(
-                ctx,
-                cache,
-                &mut encoder,
-                &counts_buf,
-                &offsets_buf,
-                n_rows,
-                &scan_params_buf,
-                &scan_scratch,
-            )?;
-            encode_radix_sort_pairs(
-                ctx,
-                cache,
-                &mut encoder,
-                &rows_buf,
-                &idx_buf,
-                &mut radix_scratch,
-            )?;
-            {
-                let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                    label: Some("wgmesh-csr-gather-pass"),
-                    timestamp_writes: None,
-                });
-                pass.set_pipeline(&gather_pipeline);
-                pass.set_bind_group(0, &gather_group, &[]);
-                pass.dispatch_workgroups(workgroup_count(m), 1, 1);
-            }
-            // Offsets[0..n_rows] are written by the scan; the sentinel offsets[n_rows] = m is
-            // queued before the compute submit so it completes ahead of the scan writes.
-            queue.write_buffer(&offsets_buf, u64::from(n_rows) * 4, bytemuck::bytes_of(&m));
-            let _ = queue.submit([encoder.finish()]);
-            device
-                .poll(wgpu::PollType::wait_indefinitely())
-                .map_err(|err| {
-                    WgMeshError::BufferMapFailed(format!("device poll failed: {err}"))
-                })?;
-            let offsets = pool.readback::<u32>(&offsets_buf, n_rows as usize + 1)?;
-            let data = pool.readback::<u32>(&data_buf, m as usize)?;
-            Ok(CsrResult { offsets, data })
-        })();
-
-        scan_scratch.release(pool);
-        radix_scratch.release(pool);
-        run
+            pass.set_pipeline(&count_pipeline);
+            pass.set_bind_group(0, &count_group, &[]);
+            pass.dispatch_workgroups(workgroup_count(m), 1, 1);
+        }
+        encode_scan(
+            ctx,
+            cache,
+            &mut encoder,
+            &counts_buf,
+            &offsets_buf,
+            n_rows,
+            &scan_params_buf,
+            &scan_scratch,
+        )?;
+        encode_radix_sort_pairs(
+            ctx,
+            cache,
+            &mut encoder,
+            &rows_buf,
+            &idx_buf,
+            &mut radix_scratch,
+        )?;
+        {
+            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("wgmesh-csr-gather-pass"),
+                timestamp_writes: None,
+            });
+            pass.set_pipeline(&gather_pipeline);
+            pass.set_bind_group(0, &gather_group, &[]);
+            pass.dispatch_workgroups(workgroup_count(m), 1, 1);
+        }
+        // Offsets[0..n_rows] are written by the scan; the sentinel offsets[n_rows] = m is
+        // queued before the compute submit so it completes ahead of the scan writes.
+        queue.write_buffer(&offsets_buf, u64::from(n_rows) * 4, bytemuck::bytes_of(&m));
+        submit_encoder(device, queue, encoder)?;
+        let (offsets, data) =
+            pool.readback_pair::<u32>(&offsets_buf, n_rows as usize + 1, &data_buf, m as usize)?;
+        Ok(CsrResult { offsets, data })
     })();
 
     for (kind, buffer) in tracked {

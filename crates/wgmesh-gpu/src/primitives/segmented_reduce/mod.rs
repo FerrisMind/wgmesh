@@ -9,7 +9,7 @@ use bytemuck::{Pod, Zeroable};
 use wgmesh_core::{Result, WgMeshError};
 
 use super::validate_len;
-use crate::error::capture_gpu_errors;
+use crate::error::{capture_gpu_errors, submit_encoder};
 use crate::{BindingSpec, BufferKind, BufferPool, GpuContext, PipelineCache};
 
 const SEGMENTED_REDUCE_U32_WGSL: &str = include_str!("../../shaders/segmented_reduce_u32.wgsl");
@@ -131,31 +131,37 @@ fn run<T: Pod>(
         _pad1: 0,
     };
 
-    let offsets_buf = pool.upload(offsets)?;
-    let values_buf = if values.is_empty() {
-        pool.acquire(BufferKind::Storage, 4)?
-    } else {
-        pool.upload(values)?
-    };
-    let output_buf = pool.acquire(BufferKind::Storage, u64::from(num_segments) * 4)?;
-    let params_buf = pool.upload_uniform(&params)?;
+    let mut owned: Vec<(BufferKind, wgpu::Buffer)> = Vec::with_capacity(4);
+    let result = (|| -> Result<Vec<T>> {
+        let offsets_buf = pool.upload(offsets)?;
+        owned.push((BufferKind::Storage, offsets_buf.clone()));
+        let values_buf = if values.is_empty() {
+            pool.acquire(BufferKind::Storage, 4)?
+        } else {
+            pool.upload(values)?
+        };
+        owned.push((BufferKind::Storage, values_buf.clone()));
+        let output_buf = pool.acquire(BufferKind::Storage, u64::from(num_segments) * 4)?;
+        owned.push((BufferKind::Storage, output_buf.clone()));
+        let params_buf = pool.upload_uniform(&params)?;
+        owned.push((BufferKind::Uniform, params_buf.clone()));
 
-    let result = dispatch::<T>(
-        ctx,
-        pool,
-        cache,
-        shader,
-        &offsets_buf,
-        &values_buf,
-        &output_buf,
-        &params_buf,
-        num_segments,
-    );
+        dispatch::<T>(
+            ctx,
+            pool,
+            cache,
+            shader,
+            &offsets_buf,
+            &values_buf,
+            &output_buf,
+            &params_buf,
+            num_segments,
+        )
+    })();
 
-    pool.release(BufferKind::Storage, offsets_buf);
-    pool.release(BufferKind::Storage, values_buf);
-    pool.release(BufferKind::Storage, output_buf);
-    pool.release(BufferKind::Uniform, params_buf);
+    for (kind, buffer) in owned {
+        pool.release(kind, buffer);
+    }
     result
 }
 
@@ -212,10 +218,7 @@ fn dispatch<T: Pod>(
         pass.set_bind_group(0, &bind_group, &[]);
         pass.dispatch_workgroups(num_segments, 1, 1);
     }
-    let _ = queue.submit([encoder.finish()]);
-    device
-        .poll(wgpu::PollType::wait_indefinitely())
-        .map_err(|err| WgMeshError::BufferMapFailed(format!("device poll failed: {err}")))?;
+    submit_encoder(device, queue, encoder)?;
     pool.readback::<T>(output_buf, num_segments as usize)
 }
 

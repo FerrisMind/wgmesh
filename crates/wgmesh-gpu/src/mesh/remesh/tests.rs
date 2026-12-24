@@ -268,3 +268,25 @@ fn shader_source_concatenates_common_and_remesh_entries() {
     }
     assert!(source.contains("bvh_closest_hit"));
 }
+
+#[test]
+fn temps_release_many_releases_only_selected_stage_buffers() {
+    let Some(ctx) = crate::test_gpu::shared_gpu_context() else {
+        return;
+    };
+    let mut pool = BufferPool::from_context(&ctx).expect("pool");
+    let mut temps = Temps::new();
+    let first = temps.acquire(&mut pool, 8).expect("first");
+    let second = temps.acquire(&mut pool, 16).expect("second");
+    let third = temps.acquire(&mut pool, 24).expect("third");
+    assert_eq!(pool.free_buffer_count(), 0);
+
+    temps.release_many(&mut pool, &[&first, &third]);
+    assert_eq!(pool.free_buffer_count(), 2);
+    assert_eq!(pool.free_buffer_bytes(), 32);
+
+    temps.release(&mut pool);
+    assert_eq!(pool.free_buffer_count(), 3);
+    assert_eq!(pool.free_buffer_bytes(), 48);
+    drop(second);
+}

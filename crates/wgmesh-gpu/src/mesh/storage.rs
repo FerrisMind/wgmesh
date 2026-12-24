@@ -6,14 +6,11 @@
 //! three components are meaningful; the fourth component is zero padding that
 //! is stripped when reading the mesh back to [`MeshData`].
 
-use std::sync::mpsc;
-use std::time::Duration;
-
 use wgmesh_core::{MeshData, Result, WgMeshError};
 
 use super::wgsl::{FACE_COMPONENTS, VERTEX_COMPONENTS};
 use crate::GpuContext;
-use crate::error::capture_gpu_errors;
+use crate::error::{capture_gpu_errors, submit_encoder, with_mapped_read};
 
 /// Bytes per canonical GPU vertex (`[f32; 4]`).
 const VERTEX_BYTES_USIZE: usize = VERTEX_COMPONENTS as usize * 4;
@@ -238,6 +235,15 @@ impl GpuMeshData {
     /// created on the same device that later uploads or reads them (see
     /// [`GpuMeshData::to_mesh_data`]). Only buffer lengths are validated here.
     ///
+    /// # Contract
+    ///
+    /// This constructor performs no GPU-to-host readback, so it cannot inspect the face buffer.
+    /// Callers must guarantee that every face index stored in `faces[..face_count]` is less than
+    /// `vertex_count` (for example by obtaining the buffers from a validated upload or a GPU
+    /// pass whose face indices are known to be in range). Constructing a mesh from faces that
+    /// reference out-of-range vertices violates the contract and lets downstream shaders read
+    /// beyond the valid vertex prefix.
+    ///
     /// # Errors
     ///
     /// Returns [`WgMeshError::InvalidInput`] when either buffer is smaller than
@@ -272,7 +278,7 @@ impl GpuMeshData {
     /// # Errors
     ///
     /// - `BackendUnsupported` when `ctx` is a CPU context.
-    /// - `BufferMapFailed` when device polling or buffer mapping fails.
+    /// - `BufferMapFailed` when device polling times out/fails or buffer mapping fails.
     /// - `LimitExceeded` when staging allocation runs out of memory.
     /// - `InternalError` when wgpu rejects the copy (including buffers created
     ///   on another device) or mapped bytes cannot be read.
@@ -292,7 +298,7 @@ impl GpuMeshData {
         let total_bytes = vertex_bytes + face_bytes;
         validate_staging_buffer_len(total_bytes, ctx.limits()?)?;
 
-        let staging = capture_gpu_errors(device, || {
+        let (staging, encoder) = capture_gpu_errors(device, || {
             let staging = device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("wgmesh-mesh-readback"),
                 size: total_bytes,
@@ -308,40 +314,18 @@ impl GpuMeshData {
             if face_bytes > 0 {
                 encoder.copy_buffer_to_buffer(&self.faces, 0, &staging, vertex_bytes, face_bytes);
             }
-            let _ = queue.submit([encoder.finish()]);
-            staging
+            (staging, encoder)
         })?;
+        submit_encoder(device, queue, encoder)?;
 
-        let (tx, rx) = mpsc::sync_channel::<std::result::Result<(), wgpu::BufferAsyncError>>(1);
-        staging
-            .slice(0..total_bytes)
-            .map_async(wgpu::MapMode::Read, move |res| {
-                let _ = tx.send(res);
-            });
-        device
-            .poll(wgpu::PollType::wait_indefinitely())
-            .map_err(|err| WgMeshError::BufferMapFailed(format!("device poll failed: {err}")))?;
-        match rx.recv_timeout(Duration::from_secs(30)) {
-            Ok(Ok(())) => {}
-            Ok(Err(err)) => return Err(WgMeshError::BufferMapFailed(err.to_string())),
-            Err(err) => {
-                return Err(WgMeshError::BufferMapFailed(format!(
-                    "map callback wait failed: {err}"
-                )));
-            }
-        }
-
-        let view = staging
-            .slice(0..total_bytes)
-            .get_mapped_range()
-            .map_err(|err| WgMeshError::InternalError(format!("mapped range failed: {err}")))?;
-        let bytes = view[..total_bytes as usize].to_vec();
-        drop(view);
-        staging.unmap();
-
-        let positions = decode_positions(&bytes[..vertex_bytes as usize]);
-        let faces = decode_faces(&bytes[vertex_bytes as usize..]);
-        MeshData::new(positions, faces)
+        with_mapped_read(device, &staging, total_bytes, |bytes| {
+            let vertex_len = usize::try_from(vertex_bytes).map_err(|_| {
+                WgMeshError::LimitExceeded("vertex readback byte length overflows usize".into())
+            })?;
+            let positions = decode_positions(&bytes[..vertex_len]);
+            let faces = decode_faces(&bytes[vertex_len..]);
+            MeshData::new(positions, faces)
+        })
     }
 
     /// Number of canonical vertices stored.
