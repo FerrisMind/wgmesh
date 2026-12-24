@@ -3,8 +3,8 @@ mod common;
 use std::time::Duration;
 
 use common::{
-    assert_caches, assert_valid_mesh, cpu_ctx, cube, grid, mesh_from, populate_caches, square,
-    tetra, torus,
+    assert_caches, assert_valid_mesh, auto_gpu_context, cpu_ctx, cube, gpu_context, grid,
+    mesh_from, populate_caches, square, tetra, torus,
 };
 use wgmesh::{
     AdapterPreference, Backend, FillHolesOptions, Geometry, GpuContext, Mesh, MeshData, OpStats,
@@ -12,24 +12,6 @@ use wgmesh::{
 };
 
 type MeshOp = fn(&mut Mesh) -> wgmesh::Result<OpStats>;
-
-fn gpu_context() -> Option<GpuContext> {
-    match GpuContext::new(Backend::Gpu(AdapterPreference::Auto)) {
-        Ok(ctx) => Some(ctx),
-        Err(err) if std::env::var_os("WGMESH_REQUIRE_GPU").is_some() => {
-            panic!("GPU required but context creation failed: {err}");
-        }
-        Err(
-            err @ (WgMeshError::NoAdapter(_)
-            | WgMeshError::BackendUnsupported(_)
-            | WgMeshError::DeviceLost(_)),
-        ) => {
-            eprintln!("skipping GPU test: no adapter ({err})");
-            None
-        }
-        Err(err) => panic!("unexpected GPU context error: {err}"),
-    }
-}
 
 fn adapter_name(ctx: &GpuContext) -> String {
     match ctx.adapter_info() {
@@ -622,12 +604,8 @@ fn gpu_repeated_operations_are_deterministic() {
 
 #[test]
 fn auto_context_with_gpu_resolves_gpu_and_executes() {
-    let Some(_probe) = gpu_context() else {
+    let Some(auto_ctx) = auto_gpu_context() else {
         return;
-    };
-    let auto_ctx = match GpuContext::new(Backend::Auto) {
-        Ok(ctx) => ctx,
-        Err(err) => panic!("auto context creation failed: {err}"),
     };
     assert_eq!(auto_ctx.requested_backend(), Backend::Auto);
     assert!(
@@ -737,9 +715,8 @@ fn auto_upload_limit_falls_back_while_explicit_gpu_errors() {
     let Some(ctx) = gpu_context() else {
         return;
     };
-    let auto_ctx = match GpuContext::new(Backend::Auto) {
-        Ok(ctx) => ctx,
-        Err(err) => panic!("auto context creation failed: {err}"),
+    let Some(auto_ctx) = auto_gpu_context() else {
+        return;
     };
     assert!(matches!(auto_ctx.backend(), Backend::Gpu(_)));
     let limits = match ctx.limits() {

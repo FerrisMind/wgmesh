@@ -1,29 +1,11 @@
 //! Regression tests for large-mesh GPU connectivity and geometry pipelines.
 
+mod common;
+
 use std::path::{Path, PathBuf};
 
-use wgmesh::{
-    AdapterPreference, Backend, Geometry, GpuContext, Mesh, MeshData, RemoveDegenerateOptions,
-    WgMeshError,
-};
-
-fn gpu_context() -> Option<GpuContext> {
-    match GpuContext::new(Backend::Gpu(AdapterPreference::Auto)) {
-        Ok(ctx) => Some(ctx),
-        Err(err) if std::env::var_os("WGMESH_REQUIRE_GPU").is_some() => {
-            panic!("GPU required but context creation failed: {err}");
-        }
-        Err(
-            err @ (WgMeshError::NoAdapter(_)
-            | WgMeshError::BackendUnsupported(_)
-            | WgMeshError::DeviceLost(_)),
-        ) => {
-            eprintln!("skipping GPU test: no adapter ({err})");
-            None
-        }
-        Err(err) => panic!("unexpected GPU context error: {err}"),
-    }
-}
+use common::gpu_context;
+use wgmesh::{Backend, Geometry, GpuContext, Mesh, MeshData, RemoveDegenerateOptions};
 
 fn bunny_path() -> Option<PathBuf> {
     let path = if let Some(path) = std::env::var_os("WGMESH_BUNNY_PATH") {
@@ -45,7 +27,7 @@ fn bunny_path() -> Option<PathBuf> {
     if path.is_file() {
         return Some(path);
     }
-    if std::env::var_os("WGMESH_REQUIRE_BUNNY").is_some() {
+    if common::require_flag("WGMESH_REQUIRE_BUNNY") {
         panic!("bunny required but file is absent: {}", path.display());
     }
     eprintln!("skipping bunny test: fixture is absent");

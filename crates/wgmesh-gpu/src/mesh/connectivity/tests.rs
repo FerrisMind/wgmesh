@@ -1,19 +1,10 @@
 use super::*;
 use crate::mesh::GpuMeshData;
-use wgmesh_core::{Backend, MeshData, WgMeshError};
+use crate::test_gpu::shared_gpu_context;
+use wgmesh_core::{MeshData, WgMeshError};
 
 fn gpu_context() -> Option<GpuContext> {
-    match wgmesh_gpu_testkit::TestGpu::new(wgpu::Backends::PRIMARY) {
-        Ok(probe) => {
-            drop(probe);
-            Some(GpuContext::new(Backend::Auto).expect("context init"))
-        }
-        Err(err) if std::env::var_os("WGMESH_REQUIRE_GPU").is_some() => {
-            panic!("GPU required but testkit initialization failed: {err}");
-        }
-        Err(WgMeshError::NoAdapter(_)) => None,
-        Err(other) => panic!("unexpected testkit error: {other}"),
-    }
+    shared_gpu_context()
 }
 
 #[test]

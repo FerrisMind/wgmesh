@@ -10,6 +10,7 @@ use std::ffi::OsStr;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::OnceLock;
 
 use wgmesh::{
     AdapterPreference, Backend, Connectivity, FillHolesOptions, Geometry, GpuContext, Mesh,
@@ -988,10 +989,14 @@ pub fn assert_simplified_valid(data: &MeshData, target: usize, label: &str) {
 
 /// Returns whether an environment flag is set to a truthy value.
 ///
-/// Any value except `0` enables the flag, matching the `WGMESH_REQUIRE_* = 1`
-/// convention used by the verification commands.
+/// Any value except `0` or `false` (case-insensitive) enables the flag,
+/// matching the `WGMESH_REQUIRE_* = 1` convention used by the verification
+/// commands.
 pub fn require_flag(name: &str) -> bool {
-    std::env::var_os(name).is_some_and(|value| value.to_string_lossy() != "0")
+    std::env::var_os(name).is_some_and(|value| {
+        let value = value.to_string_lossy();
+        !matches!(value.to_ascii_lowercase().as_str(), "0" | "false")
+    })
 }
 
 /// Creates a CPU context.
@@ -999,16 +1004,28 @@ pub fn cpu_context() -> GpuContext {
     cpu_ctx()
 }
 
-/// Creates a GPU context or skips the GPU portion of a test.
+/// Process-wide GPU context shared by every test in this test binary.
+///
+/// Creating and dropping independent wgpu instances/devices concurrently from
+/// parallel test threads can crash the Vulkan driver with a native access
+/// violation. Sharing one context keeps a single device alive for the test
+/// binary while still allowing test threads to run in parallel.
+static SHARED_GPU_CONTEXT: OnceLock<Option<GpuContext>> = OnceLock::new();
+
+/// Creates a shared GPU context or skips the GPU portion of a test.
 ///
 /// Returns `None` and prints an explicit skip message when no adapter is
 /// available and `WGMESH_REQUIRE_GPU` is unset. Panics when
 /// `WGMESH_REQUIRE_GPU` is set.
 pub fn gpu_context() -> Option<GpuContext> {
+    SHARED_GPU_CONTEXT.get_or_init(create_gpu_context).clone()
+}
+
+fn create_gpu_context() -> Option<GpuContext> {
     match GpuContext::new(Backend::Gpu(AdapterPreference::Auto)) {
         Ok(ctx) => Some(ctx),
         Err(err) if require_flag("WGMESH_REQUIRE_GPU") => {
-            panic!("GPU required but context creation failed: {err}")
+            panic!("GPU required but context creation failed: {err}");
         }
         Err(
             err @ (WgMeshError::NoAdapter(_)
