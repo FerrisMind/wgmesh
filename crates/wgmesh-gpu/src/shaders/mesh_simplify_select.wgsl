@@ -17,11 +17,11 @@ struct SimplifyParams {
     n: u32,
     vertex_count: u32,
     face_count: u32,
-    edge_count: u32,
+    target_faces: u32,
     lambda_edge_length: f32,
     lambda_skinny: f32,
     threshold: f32,
-    _pad: u32,
+    exact_zero: u32,
 };
 
 @group(0) @binding(0) var<uniform> params: SimplifyParams;
@@ -42,9 +42,12 @@ struct SimplifyParams {
 @group(0) @binding(14) var<storage, read_write> moved_vertices: array<u32>;
 @group(0) @binding(15) var<storage, read_write> redirect_vertices: array<u32>;
 
-fn simpl_finite(value: f32) -> bool {
-    return (bitcast<u32>(value) & 0x7f800000u) != 0x7f800000u;
-}
+// Positive-target fallback state: slot 0 is the sum of shared faces deleted
+// by all selected edges in the current pass. `edge_fallback` rewrites
+// `selected_edges` to the deterministic ascending-id prefix when applying the
+// full selection would delete every remaining face.
+@group(0) @binding(16) var<storage, read_write> fallback_state: array<atomic<u32>>;
+@group(0) @binding(17) var<storage, read> edge_face_counts_read: array<u32>;
 
 struct PackedEdge {
     cost_bits: u32,
@@ -133,7 +136,7 @@ fn edge_select(@builtin(global_invocation_id) global_id: vec3<u32>) {
         return;
     }
     let cost = edge_costs[edge_id];
-    if (!(cost <= params.threshold)) {
+    if (!simpl_le(cost, params.threshold)) {
         selected_edges[edge_id] = 0u;
         return;
     }
@@ -176,8 +179,62 @@ fn edge_select(@builtin(global_invocation_id) global_id: vec3<u32>) {
     }
     if (ok) {
         selected_edges[edge_id] = 1u;
+        atomicAdd(&fallback_state[0], edge_face_counts_read[edge_id]);
     } else {
         selected_edges[edge_id] = 0u;
+    }
+}
+
+// Matches the CPU positive-target extension (`simplify_pass_with_target`):
+// selected edges are vertex-disjoint, so each selected edge deletes exactly
+// `edge_face_counts[edge_id]` faces. If deleting all selected edges would
+// remove every remaining face, keep the deterministic ascending-edge-id
+// subset that leaves `1..=target` faces; otherwise leave selection unchanged.
+@compute @workgroup_size(64)
+fn edge_fallback(@builtin(global_invocation_id) global_id: vec3<u32>) {
+    if (global_id.x != 0u) {
+        return;
+    }
+    let total = atomicLoad(&fallback_state[0]);
+    if (total < params.face_count) {
+        return;
+    }
+    let target_count = params.target_faces;
+    var remaining = params.face_count;
+    var i = 0u;
+    loop {
+        if (i >= params.n || remaining <= target_count) {
+            break;
+        }
+        if (selected_edges[i] != 0u) {
+            let shared_faces = edge_face_counts_read[i];
+            if (shared_faces < remaining) {
+                remaining = remaining - shared_faces;
+            }
+        }
+        i = i + 1u;
+    }
+    if (remaining < 1u || remaining > target_count) {
+        return;
+    }
+    var remaining2 = params.face_count;
+    var j = 0u;
+    loop {
+        if (j >= params.n) {
+            break;
+        }
+        if (selected_edges[j] != 0u) {
+            var keep = 0u;
+            if (remaining2 > target_count) {
+                let shared_faces = edge_face_counts_read[j];
+                if (shared_faces < remaining2) {
+                    keep = 1u;
+                    remaining2 = remaining2 - shared_faces;
+                }
+            }
+            selected_edges[j] = keep;
+        }
+        j = j + 1u;
     }
 }
 
@@ -195,22 +252,13 @@ fn apply_collapse(@builtin(global_invocation_id) global_id: vec3<u32>) {
     if (e0 == e1) {
         return;
     }
+    let zero = params.exact_zero;
     let p0 = positions[e0].xyz;
     let p1 = positions[e1].xyz;
     let b0 = boundary_vertex[e0] != 0u;
     let b1 = boundary_vertex[e1] != 0u;
-    var w0 = 0.5;
-    if (b0 && !b1) {
-        w0 = 1.0;
-    } else if (!b0 && b1) {
-        w0 = 0.0;
-    }
-    let v_new = vec3<f32>(
-        p0.x * w0 + p1.x * (1.0 - w0),
-        p0.y * w0 + p1.y * (1.0 - w0),
-        p0.z * w0 + p1.z * (1.0 - w0)
-    );
-    if (!(simpl_finite(v_new.x) && simpl_finite(v_new.y) && simpl_finite(v_new.z))) {
+    let v_new = simpl_collapse_placement(p0, p1, b0, b1, zero);
+    if (!(xm_is_finite(v_new.x) && xm_is_finite(v_new.y) && xm_is_finite(v_new.z))) {
         return;
     }
     removed_vertices[e1] = 1u;
