@@ -428,6 +428,99 @@ fn face_cross_fma_matches_cpu_mul_add_on_probe_values() {
 }
 
 #[test]
+fn subnormal_cross_components_and_normals_match_cpu_bits() {
+    let Some(ctx) = gpu_context() else {
+        return;
+    };
+    let a = f32::from_bits(0x007f_ffff);
+    let b = f32::from_bits(0x3f80_0001);
+    let tiny = f32::from_bits(53 << 23); // 2^-74: squared norm is subnormal
+    let mesh = MeshData::new(
+        vec![
+            // Shared base vertex.
+            [0.0, 0.0, 0.0],
+            // x component: fma(a, b, -a) cancels to subnormal 0x00000001.
+            [0.0, a, 1.0],
+            [0.0, a, b],
+            // y component uses the same subnormal cancellation.
+            [1.0, 0.0, a],
+            [b, 0.0, a],
+            // z component uses the same subnormal cancellation.
+            [a, 1.0, 0.0],
+            [a, b, 0.0],
+            // Subnormal cross whose squared norm is subnormal.
+            [1.0, 0.0, 0.0],
+            [0.0, tiny, 0.0],
+        ],
+        vec![[0, 1, 2], [0, 3, 4], [0, 5, 6], [0, 7, 8]],
+    )
+    .expect("subnormal probe mesh");
+    let expected_faces = cpu_face_geometry(&mesh);
+    let expected_vertices = cpu_vertex_normals(&mesh);
+    let gpu_mesh = GpuMeshData::upload(&ctx, &mesh).expect("upload");
+    let mut pool = BufferPool::from_context(&ctx).expect("pool");
+    let mut cache = PipelineCache::new(ctx.device().expect("device"));
+    let face = build_face_geometry(&ctx, &mut pool, &mut cache, &gpu_mesh).expect("face geometry");
+    let crosses = pool
+        .readback::<[f32; 4]>(&face.crosses, mesh.num_faces())
+        .expect("crosses readback");
+    let areas = pool
+        .readback::<f32>(&face.areas, mesh.num_faces())
+        .expect("areas readback");
+    let normals = pool
+        .readback::<[f32; 4]>(&face.normals, mesh.num_faces())
+        .expect("normals readback");
+    for face_index in 0..mesh.num_faces() {
+        let (cross, area, normal) = expected_faces[face_index];
+        assert_vec3_bits(
+            [
+                crosses[face_index][0],
+                crosses[face_index][1],
+                crosses[face_index][2],
+            ],
+            cross,
+            &format!("subnormal face {face_index} cross"),
+        );
+        assert_eq!(
+            areas[face_index].to_bits(),
+            area.to_bits(),
+            "subnormal face {face_index} area: got {:?} (0x{:08x}), expected {:?} (0x{:08x})",
+            areas[face_index],
+            areas[face_index].to_bits(),
+            area,
+            area.to_bits()
+        );
+        assert_vec3_bits(
+            [
+                normals[face_index][0],
+                normals[face_index][1],
+                normals[face_index][2],
+            ],
+            normal,
+            &format!("subnormal face {face_index} normal"),
+        );
+    }
+    let vert2face = build_vert2face(&ctx, &mut pool, &mut cache, &gpu_mesh).expect("vert2face");
+    let (vertex_normals, _) =
+        build_vertex_normals(&ctx, &mut pool, &mut cache, &gpu_mesh, &vert2face.csr)
+            .expect("vertex normals");
+    let actual_vertices = pool
+        .readback::<[f32; 4]>(&vertex_normals, mesh.num_vertices())
+        .expect("vertex normals readback");
+    for vertex in 0..mesh.num_vertices() {
+        assert_vec3_bits(
+            [
+                actual_vertices[vertex][0],
+                actual_vertices[vertex][1],
+                actual_vertices[vertex][2],
+            ],
+            expected_vertices[vertex],
+            &format!("subnormal vertex {vertex} normal"),
+        );
+    }
+}
+
+#[test]
 fn face_geometry_raw_rsqrt_and_sqrt_match_reference_across_segments() {
     let Some(ctx) = gpu_context() else {
         return;
