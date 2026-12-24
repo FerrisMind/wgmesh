@@ -1,5 +1,5 @@
 use super::*;
-use crate::cpu::{MeshBvh, vertex};
+use crate::bvh::{MeshBvh, vertex};
 
 /// Append one triangle with its own three vertices; returns its face id.
 fn push_triangle(vertices: &mut Vec<f32>, faces: &mut Vec<u32>, triangle: [[f32; 3]; 3]) -> u32 {

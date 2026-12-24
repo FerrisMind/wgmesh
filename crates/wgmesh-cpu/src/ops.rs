@@ -9,13 +9,13 @@
 //! None of these functions panic on malformed or empty input; failures surface
 //! as [`wgmesh_core::WgMeshError`].
 
-use wgmesh_bvh::MeshBvh;
 use wgmesh_core::{
     FillHolesOptions, MeshData, RemeshOptions, RemoveDegenerateOptions,
     RemoveSmallComponentsOptions, Result, SimplifyOptions, WgMeshError,
 };
 
 use super::mesh_ops;
+use crate::bvh::MeshBvh;
 use crate::remesh_dc::{RemeshDcOptions, remesh_narrow_band_dc};
 
 /// Rebuilds validated [`MeshData`] from flat CPU buffers.

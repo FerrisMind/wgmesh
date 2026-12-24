@@ -106,7 +106,7 @@ use rustc_hash::FxHashMap;
 use wgmesh_core::{Result, WgMeshError};
 
 const MAX_GRID_SIZE_PER_AXIS: u32 = 4096;
-use wgmesh_bvh::MeshBvh;
+use crate::bvh::MeshBvh;
 
 /// Reference narrow-band refinement factor: a cell is
 /// kept when `|UDF - eps| < 0.87 * cell_size`. `0.87` is the reference

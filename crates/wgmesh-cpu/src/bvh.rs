@@ -85,6 +85,7 @@ mod signed;
 
 pub use ray::RayHit;
 pub use signed::DistanceHit;
+pub use wgmesh_core::SignedDistanceMode;
 
 /// Triangles per BVH leaf: median splits stop once a node holds this many
 /// (or fewer) triangles.

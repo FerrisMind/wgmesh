@@ -1492,20 +1492,12 @@ dependencies = [
  "ndarray",
  "ndarray-npy",
  "serde_json",
- "wgmesh-bvh",
  "wgmesh-core",
  "wgmesh-cpu",
  "wgmesh-gpu",
  "wgmesh-io",
  "wgmesh-uv",
  "wgpu",
-]
-
-[[package]]
-name = "wgmesh-bvh"
-version = "0.1.0"
-dependencies = [
- "wgmesh-core",
 ]
 
 [[package]]
@@ -1538,7 +1530,6 @@ dependencies = [
  "rayon",
  "rustc-hash 2.1.5",
  "serde_json",
- "wgmesh-bvh",
  "wgmesh-core",
 ]
 
@@ -1550,7 +1541,6 @@ dependencies = [
  "pollster",
  "rustc-hash 2.1.5",
  "tracing",
- "wgmesh-bvh",
  "wgmesh-core",
  "wgmesh-cpu",
  "wgmesh-gpu-testkit",

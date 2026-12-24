@@ -1,8 +1,8 @@
 //! Public API tests for CPU BVH ray, unsigned-distance, and signed-distance
 //! queries.
 
-use wgmesh_bvh::{DistanceHit, MeshBvh, RayHit, SignedDistanceMode};
 use wgmesh_core::WgMeshError;
+use wgmesh_cpu::bvh::{DistanceHit, MeshBvh, RayHit, SignedDistanceMode};
 
 /// Deterministic LCG for fuzz points and rays (no external RNG dependency).
 struct Lcg(u64);
