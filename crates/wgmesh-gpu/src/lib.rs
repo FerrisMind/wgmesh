@@ -27,6 +27,9 @@ pub mod mesh;
 pub mod pipeline_cache;
 pub mod primitives;
 
+#[cfg(test)]
+mod test_gpu;
+
 pub use buffer_pool::{BufferKind, BufferPool};
 pub use context::GpuContext;
 pub use pipeline_cache::{BindingKind, BindingSpec, PipelineCache};

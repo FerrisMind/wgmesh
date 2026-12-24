@@ -10,25 +10,20 @@ use super::wgsl::{
 use super::*;
 use crate::GpuContext;
 use wgmesh_core::{Backend, MeshData, WgMeshError};
-use wgmesh_gpu_testkit::TestGpu;
 
 fn assert_send_sync<T: Send + Sync>() {}
 
 fn assert_send_sync_debug<T: Send + Sync + std::fmt::Debug>() {}
 
-/// Returns a GPU device or prints an explicit skip when no adapter is available.
+/// Returns a device from the shared GPU context, skipping when no adapter is
+/// available. Panics when `WGMESH_REQUIRE_GPU` is enabled and no GPU exists.
 fn gpu_device() -> Option<wgpu::Device> {
-    match TestGpu::new(wgpu::Backends::PRIMARY) {
-        Ok(probe) => Some(probe.device),
-        Err(err) if std::env::var_os("WGMESH_REQUIRE_GPU").is_some() => {
-            panic!("GPU required but testkit initialization failed: {err}");
-        }
-        Err(WgMeshError::NoAdapter(reason)) => {
-            eprintln!("skipping GPU test: no adapter ({reason})");
-            None
-        }
-        Err(other) => panic!("unexpected testkit error: {other}"),
-    }
+    let ctx = crate::test_gpu::shared_gpu_context()?;
+    Some(
+        ctx.device()
+            .expect("shared GPU context has a device")
+            .clone(),
+    )
 }
 
 fn test_buffer(device: &wgpu::Device, label: &str, size: u64) -> wgpu::Buffer {

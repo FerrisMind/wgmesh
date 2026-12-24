@@ -3,7 +3,13 @@
 //! Builders return flat vertex/face buffers that tests pass to
 //! [`wgmesh::Mesh::from_cpu`]. Validators consume only the public facade.
 
-use wgmesh::{Backend, Connectivity, Csr, GpuContext, Mesh, MeshData};
+#![allow(dead_code)]
+
+use std::sync::{Mutex, OnceLock};
+
+use wgmesh::{
+    AdapterPreference, Backend, Connectivity, Csr, GpuContext, Mesh, MeshData, WgMeshError,
+};
 
 /// Creates a CPU [`GpuContext`].
 pub fn cpu_ctx() -> GpuContext {
@@ -11,6 +17,72 @@ pub fn cpu_ctx() -> GpuContext {
         Ok(ctx) => ctx,
         Err(err) => panic!("CPU context creation failed: {err}"),
     }
+}
+
+/// Returns whether an environment flag is enabled.
+///
+/// Any value except `0` or `false` (case-insensitive) enables the flag.
+pub fn require_flag(name: &str) -> bool {
+    std::env::var_os(name).is_some_and(|value| {
+        let value = value.to_string_lossy();
+        !matches!(value.to_ascii_lowercase().as_str(), "0" | "false")
+    })
+}
+
+/// Serializes lazy creation of the shared GPU contexts for this test binary.
+static GPU_INIT_LOCK: Mutex<()> = Mutex::new(());
+static SHARED_AUTO_GPU_CONTEXT: OnceLock<Option<GpuContext>> = OnceLock::new();
+static SHARED_GPU_CONTEXT: OnceLock<Option<GpuContext>> = OnceLock::new();
+
+fn shared_gpu_context(
+    slot: &'static OnceLock<Option<GpuContext>>,
+    backend: Backend,
+) -> Option<GpuContext> {
+    let _guard = GPU_INIT_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    slot.get_or_init(|| create_gpu_context(backend)).clone()
+}
+
+fn create_gpu_context(backend: Backend) -> Option<GpuContext> {
+    match GpuContext::new(backend) {
+        Ok(ctx) if ctx.supports_compute() => Some(ctx),
+        Ok(_) if require_flag("WGMESH_REQUIRE_GPU") => {
+            panic!("GPU required but no adapter is available (Auto fell back to CPU)");
+        }
+        Ok(_) => {
+            eprintln!("skipping GPU test: no adapter (Auto fell back to CPU)");
+            None
+        }
+        Err(err) if require_flag("WGMESH_REQUIRE_GPU") => {
+            panic!("GPU required but context creation failed: {err}");
+        }
+        Err(
+            err @ (WgMeshError::NoAdapter(_)
+            | WgMeshError::BackendUnsupported(_)
+            | WgMeshError::DeviceLost(_)),
+        ) => {
+            eprintln!("skipping GPU test: no adapter ({err})");
+            None
+        }
+        Err(err) => panic!("unexpected GPU context error: {err}"),
+    }
+}
+
+/// Returns the shared explicitly-requested GPU context, or `None` with an
+/// explicit skip when no adapter is available.
+///
+/// Creating and dropping independent wgpu instances/devices concurrently from
+/// parallel test threads can crash the Vulkan driver with a native access
+/// violation, so every GPU test in a binary reuses one process-wide context.
+pub fn gpu_context() -> Option<GpuContext> {
+    shared_gpu_context(&SHARED_GPU_CONTEXT, Backend::Gpu(AdapterPreference::Auto))
+}
+
+/// Returns the shared `Backend::Auto` GPU context, or `None` with an explicit
+/// skip when no GPU adapter is available.
+pub fn auto_gpu_context() -> Option<GpuContext> {
+    shared_gpu_context(&SHARED_AUTO_GPU_CONTEXT, Backend::Auto)
 }
 
 /// Builds a CPU-backed [`Mesh`] from flat buffers, panicking on error.

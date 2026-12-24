@@ -1,3 +1,5 @@
+use std::sync::{Mutex, OnceLock};
+
 use wgmesh::{
     AdapterPreference, Backend, FillHolesOptions, GpuContext, Mesh, MeshData,
     RemoveDegenerateOptions, RemoveSmallComponentsOptions, SimplifyOptions, WgMeshError,
@@ -8,6 +10,53 @@ fn cpu_context() -> GpuContext {
         Ok(ctx) => ctx,
         Err(err) => panic!("CPU context creation failed: {err}"),
     }
+}
+
+/// Serializes lazy creation of the shared GPU contexts for this test binary.
+static GPU_INIT_LOCK: Mutex<()> = Mutex::new(());
+
+/// Shared `Backend::Auto` context for the tests in this binary.
+///
+/// Creating and dropping independent wgpu instances/devices concurrently from
+/// parallel test threads can crash the Vulkan driver with a native access
+/// violation, so GPU contexts are created once and kept alive for the process.
+fn shared_auto_context() -> &'static GpuContext {
+    static AUTO_CONTEXT: OnceLock<GpuContext> = OnceLock::new();
+    let _guard = GPU_INIT_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    AUTO_CONTEXT.get_or_init(|| match GpuContext::new(Backend::Auto) {
+        Ok(ctx) => ctx,
+        Err(err) => panic!("auto context creation failed: {err}"),
+    })
+}
+
+/// Cached result of creating the shared explicit-GPU context.
+#[derive(Clone)]
+enum ExplicitGpuOutcome {
+    Ready(GpuContext),
+    NoAdapter,
+    BackendUnsupported,
+    DeviceLost(String),
+    Unexpected(String),
+}
+
+fn shared_explicit_gpu_context() -> ExplicitGpuOutcome {
+    static GPU_CONTEXT: OnceLock<ExplicitGpuOutcome> = OnceLock::new();
+    let _guard = GPU_INIT_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    GPU_CONTEXT
+        .get_or_init(
+            || match GpuContext::new(Backend::Gpu(AdapterPreference::Auto)) {
+                Ok(ctx) => ExplicitGpuOutcome::Ready(ctx),
+                Err(WgMeshError::NoAdapter(_)) => ExplicitGpuOutcome::NoAdapter,
+                Err(WgMeshError::BackendUnsupported(_)) => ExplicitGpuOutcome::BackendUnsupported,
+                Err(WgMeshError::DeviceLost(message)) => ExplicitGpuOutcome::DeviceLost(message),
+                Err(err) => ExplicitGpuOutcome::Unexpected(err.to_string()),
+            },
+        )
+        .clone()
 }
 
 fn triangle_mesh(ctx: &GpuContext) -> Mesh {
@@ -550,12 +599,9 @@ fn auto_and_gpu_backend_behavior() {
 
     // Auto always succeeds: CPU storage on a CPU context, GPU storage when the
     // context selected a GPU adapter and uploaded the mesh.
-    let auto_ctx = match GpuContext::new(Backend::Auto) {
-        Ok(ctx) => ctx,
-        Err(err) => panic!("auto context creation failed: {err}"),
-    };
+    let auto_ctx = shared_auto_context();
     assert_eq!(auto_ctx.requested_backend(), Backend::Auto);
-    let auto_mesh = match Mesh::from_cpu(&auto_ctx, &vertices, &faces) {
+    let auto_mesh = match Mesh::from_cpu(auto_ctx, &vertices, &faces) {
         Ok(mesh) => mesh,
         Err(err) => panic!("auto mesh creation failed: {err}"),
     };
@@ -565,8 +611,8 @@ fn auto_and_gpu_backend_behavior() {
     // Explicit GPU requests construct and execute on a GPU adapter. When no
     // adapter is available, context creation itself fails with NoAdapter or
     // BackendUnsupported.
-    match GpuContext::new(Backend::Gpu(AdapterPreference::Auto)) {
-        Ok(gpu_ctx) => {
+    match shared_explicit_gpu_context() {
+        ExplicitGpuOutcome::Ready(gpu_ctx) => {
             assert!(matches!(gpu_ctx.backend(), Backend::Gpu(_)));
             let mut gpu_mesh = match Mesh::from_cpu(&gpu_ctx, &vertices, &faces) {
                 Ok(mesh) => mesh,
@@ -594,14 +640,9 @@ fn auto_and_gpu_backend_behavior() {
             };
             assert_eq!(owned.backend(), gpu_ctx.backend());
         }
-        Err(err) => {
-            assert!(
-                matches!(
-                    err,
-                    WgMeshError::NoAdapter(_) | WgMeshError::BackendUnsupported(_)
-                ),
-                "unexpected GPU context error: {err}"
-            );
+        ExplicitGpuOutcome::NoAdapter | ExplicitGpuOutcome::BackendUnsupported => {}
+        ExplicitGpuOutcome::DeviceLost(message) | ExplicitGpuOutcome::Unexpected(message) => {
+            panic!("unexpected GPU context error: {message}");
         }
     }
 }
@@ -619,11 +660,8 @@ fn op_stats_reports_effective_backend_and_counts() {
 
     // An Auto-requested context reports the backend actually selected: CPU on
     // a CPU context and GPU when a GPU adapter was uploaded and used.
-    let auto_ctx = match GpuContext::new(Backend::Auto) {
-        Ok(ctx) => ctx,
-        Err(err) => panic!("auto context creation failed: {err}"),
-    };
-    let mut auto_mesh = quad_mesh(&auto_ctx);
+    let auto_ctx = shared_auto_context();
+    let mut auto_mesh = quad_mesh(auto_ctx);
     let stats = match auto_mesh.simplify(SimplifyOptions::default()) {
         Ok(stats) => stats,
         Err(err) => panic!("simplify failed: {err}"),
