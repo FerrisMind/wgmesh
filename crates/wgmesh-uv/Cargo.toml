@@ -9,8 +9,12 @@ description = "Charts and UV unwrap for WgMesh"
 [lints]
 workspace = true
 
+[features]
+uvunwrap = ["dep:uvunwrap"]
+
 [dependencies]
 wgmesh-core.workspace = true
 wgmesh-cpu.workspace = true
 rustc-hash.workspace = true
 xatlas-rs-v2.workspace = true
+uvunwrap = { version = "0.3.0", optional = true, default-features = false, features = ["parallel"] }
