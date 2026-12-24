@@ -24,17 +24,37 @@
 //!
 //! Scope and locked design notes:
 //!
-//! * The distance is UNSIGNED, exactly like the reference
-//!   `unsigned_distance` call. No inside/outside sign is computed here: the
-//!   narrow-band remesher defines its sign as the side of the thickened
-//!   isosurface `unsigned_distance - eps`,
-//!   with no ray parity and no normal-side classification.
+//! * The closest-point distance is UNSIGNED, like the reference
+//!   `unsigned_distance` call. The narrow-band remesher defines its
+//!   isosurface sign as `unsigned_distance - eps`; the explicit queries
+//!   live in the `signed` submodule and follow the reference instead.
 //! * Build is a median split on the largest centroid extent (leaf size 8).
 //!   SAH is not needed: the reference tree is opaque and only the
 //!   nearest-triangle semantics are observable, so this is the smallest
 //!   faithful BVH.
 //! * Queries are deterministic: split ties order by triangle id and equal
 //!   distances return the lowest triangle id.
+//!
+//! Ray, unsigned-distance, and signed-distance queries:
+//!
+//! * [`MeshBvh::ray_trace`], [`MeshBvh::unsigned_distance`], and
+//!   [`MeshBvh::signed_distance`] reproduce the observable semantics of the
+//!   reference BVH kernels with deterministic
+//!   WgMesh extensions documented in the `ray` and `signed` modules.
+//! * WgMesh extensions (locked): equal-distance/equal-depth ties select the
+//!   lower original face id (the reference uses traversal order); distance
+//!   queries are unbounded (the reference caps at 1000 and returns a
+//!   zero sentinel);
+//!   RayStab uses an order-independent hash of the query point's `f32` bits
+//!   for its Fibonacci-lattice offset instead of default-constructed PCG32;
+//!   Watertight signed distance falls back to the closest triangle's unit
+//!   normal, then to a positive sign, when no valid nearby normal exists
+//!   (the reference divides by a zero weight and returns NaN).
+//! * Ray queries validate their finite `origin + 1000 * direction` output
+//!   range before traversal so a missed ray always has a finite position.
+//! * UVW output uses the existing region-based `triangle_uvw` algorithm,
+//!   so it matches [`MeshBvh::closest_point`] exactly, including degenerate
+//!   triangle edge fallbacks.
 //!
 //! Conventions:
 //!
@@ -55,6 +75,12 @@ use std::cmp::Ordering;
 
 use wgmesh_core::Result;
 use wgmesh_core::WgMeshError;
+
+mod ray;
+mod signed;
+
+pub use ray::RayHit;
+pub use signed::DistanceHit;
 
 /// Triangles per BVH leaf: median splits stop once a node holds this many
 /// (or fewer) triangles.
@@ -603,6 +629,14 @@ fn scale(vector: [f32; 3], factor: f32) -> [f32; 3] {
 
 fn dot(a: [f32; 3], b: [f32; 3]) -> f32 {
     a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+fn cross(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    ]
 }
 
 fn dist_sq(a: [f32; 3], b: [f32; 3]) -> f32 {
