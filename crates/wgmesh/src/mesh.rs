@@ -4,14 +4,21 @@ use std::fmt;
 use std::time::Instant;
 
 use wgmesh_core::{
-    Backend, Connectivity, FillHolesOptions, Geometry, MeshData, OpStats, RemoveDegenerateOptions,
-    RemoveSmallComponentsOptions, Result, SimplifyOptions, WgMeshError, connectivity, geometry,
+    Backend, Connectivity, DistanceOptions, DistanceResult, FillHolesOptions, Geometry, MeshData,
+    OpStats, RayTraceResult, RemeshOptions, RemoveDegenerateOptions, RemoveSmallComponentsOptions,
+    Result, SignedDistanceOptions, SimplifyOptions, WgMeshError, connectivity, geometry,
 };
 use wgmesh_cpu::ops;
 use wgmesh_gpu::GpuContext;
+use wgmesh_gpu::mesh::bvh::GpuBvh;
 use wgmesh_gpu::mesh::{GpuExecutor, GpuMeshData, GpuOpResult, PassStats};
 
 use crate::backend::{resolve_mesh_backend, should_fallback_to_cpu};
+use crate::queries::{
+    cpu_ray_trace, cpu_signed_distance, cpu_unsigned_distance, empty_gpu_distance_result,
+    empty_gpu_ray_result, gpu_ray_trace, gpu_signed_distance, gpu_unsigned_distance,
+    require_query_mesh, validate_query_points, validate_ray_inputs,
+};
 
 /// Backing storage for a [`Mesh`].
 ///
@@ -27,6 +34,7 @@ enum MeshStorage {
     Gpu {
         executor: GpuExecutor,
         data: GpuMeshData,
+        bvh: Option<GpuBvh>,
     },
 }
 
@@ -125,6 +133,7 @@ impl Mesh {
                 Ok(MeshStorage::Gpu {
                     executor,
                     data: gpu_data,
+                    bvh: None,
                 })
             });
             match gpu_storage {
@@ -161,7 +170,7 @@ impl Mesh {
     pub fn to_cpu(&self) -> Result<MeshData> {
         match &self.storage {
             MeshStorage::Cpu(data) => Ok(data.clone()),
-            MeshStorage::Gpu { executor, data } => data.to_mesh_data(executor.context()),
+            MeshStorage::Gpu { executor, data, .. } => data.to_mesh_data(executor.context()),
         }
     }
 
@@ -205,13 +214,18 @@ impl Mesh {
         self.requested_backend
     }
 
-    /// Drops cached connectivity and geometry so they are recomputed on demand.
+    /// Drops cached connectivity, geometry and GPU BVH so they are recomputed
+    /// on demand.
     ///
     /// Mesh data is untouched. Caches are also cleared automatically after
-    /// every successful mutation. Works for both CPU and GPU storage.
+    /// every successful mutation and after an [`Backend::Auto`] GPU-to-CPU
+    /// fallback. Works for both CPU and GPU storage.
     pub fn clear_cache(&mut self) {
         self.geometry = None;
         self.connectivity = None;
+        if let MeshStorage::Gpu { bvh, .. } = &mut self.storage {
+            *bvh = None;
+        }
     }
 
     /// Returns cached face/vertex geometry, computing it if necessary.
@@ -239,7 +253,7 @@ impl Mesh {
                     })?;
                     geometry::compute_with_connectivity(data, connectivity)?
                 }
-                MeshStorage::Gpu { executor, data } => executor.geometry(data)?,
+                MeshStorage::Gpu { executor, data, .. } => executor.geometry(data)?,
             };
             self.geometry = Some(computed);
         }
@@ -263,7 +277,7 @@ impl Mesh {
         if self.connectivity.is_none() {
             let computed = match &mut self.storage {
                 MeshStorage::Cpu(data) => connectivity::compute(data)?,
-                MeshStorage::Gpu { executor, data } => executor.connectivity(data)?,
+                MeshStorage::Gpu { executor, data, .. } => executor.connectivity(data)?,
             };
             self.connectivity = Some(computed);
         }
@@ -440,6 +454,255 @@ impl Mesh {
         })
     }
 
+    /// Remeshes the surface with narrow-band dual contouring.
+    ///
+    /// `options` are validated and the mesh must contain at least one vertex
+    /// and one face before any work is dispatched; invalid options or an empty
+    /// mesh return [`WgMeshError::InvalidInput`] and leave the mesh unchanged.
+    /// CPU-backed meshes run the CPU reference pipeline. GPU-backed meshes run
+    /// the GPU pipeline; under [`Backend::Auto`], an unsupported or
+    /// device-limit preflight failure converts the mesh to CPU storage
+    /// permanently and reports CPU statistics. An explicit [`Backend::Gpu`]
+    /// request returns the GPU error instead of falling back.
+    ///
+    /// On success the mesh payload is replaced, vertex and face counts are
+    /// updated, every cache (geometry, connectivity and GPU BVH) is cleared,
+    /// and subsequent queries observe the remeshed surface.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`WgMeshError::InvalidInput`] for invalid options or an empty
+    /// mesh, validates the remeshed output, and propagates CPU or GPU remesh
+    /// errors. On failure the mesh, its backend and its caches are left
+    /// unchanged.
+    pub fn remesh(&mut self, options: RemeshOptions) -> Result<OpStats> {
+        options.validate()?;
+        if self.num_vertices() == 0 || self.num_faces() == 0 {
+            return Err(WgMeshError::invalid_input(
+                "remesh requires a non-empty mesh",
+            ));
+        }
+        self.run_op(
+            |data| ops::remesh(data, &options),
+            |executor, data| executor.remesh(data, &options),
+        )
+    }
+
+    /// Traces rays through the mesh and returns one hit or miss record per ray.
+    ///
+    /// Inputs are validated before any BVH is built or dispatched: origins and
+    /// directions must have equal lengths, every value must be finite, each
+    /// direction must be non-zero, and the miss position
+    /// `origin + 1000 * direction` must stay finite on every axis. An empty
+    /// query returns an empty result without building or dispatching a BVH.
+    /// Hits follow the locked lower-face-id tie policy; misses report
+    /// `face_id = None`, depth `1000.0` and the sentinel miss position.
+    ///
+    /// CPU-backed meshes build the CPU reference BVH per call. GPU-backed
+    /// meshes lazily build and cache a GPU BVH; the first query includes the
+    /// build stages and dispatches in its statistics. Under [`Backend::Auto`],
+    /// an unsupported or device-limit preflight failure switches the mesh to
+    /// CPU storage permanently, clears all caches and returns CPU statistics.
+    /// An explicit [`Backend::Gpu`] request returns the GPU error instead.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`WgMeshError::InvalidInput`] for invalid ray inputs or a mesh
+    /// without triangles, and propagates BVH build, query and readback errors.
+    /// On failure the mesh, its backend and its caches are left unchanged.
+    pub fn ray_trace(
+        &mut self,
+        origins: &[[f32; 3]],
+        directions: &[[f32; 3]],
+    ) -> Result<RayTraceResult> {
+        let started = Instant::now();
+        validate_ray_inputs(origins, directions)?;
+        let requested = self.requested_backend;
+        let effective = self.effective_backend;
+        let outcome = match &mut self.storage {
+            MeshStorage::Cpu(data) => {
+                require_query_mesh(data.num_vertices(), data.num_faces())?;
+                QueryOutcome::Ready(cpu_ray_trace(data, origins, directions, started)?)
+            }
+            MeshStorage::Gpu {
+                executor,
+                data,
+                bvh,
+            } => {
+                require_query_mesh(data.vertex_count() as usize, data.face_count() as usize)?;
+                if origins.is_empty() {
+                    return empty_gpu_ray_result(executor, effective, started);
+                }
+                match gpu_ray_trace(executor, data, bvh, origins, directions, effective, started) {
+                    Ok(result) => QueryOutcome::Ready(result),
+                    Err(err) if should_fallback_to_cpu(requested, &err) => {
+                        let cpu_data = data.to_mesh_data(executor.context())?;
+                        let result = cpu_ray_trace(&cpu_data, origins, directions, started)?;
+                        QueryOutcome::Fallback { cpu_data, result }
+                    }
+                    Err(err) => return Err(err),
+                }
+            }
+        };
+        Ok(self.finish_query(outcome))
+    }
+
+    /// Returns unsigned distances, closest face ids and optional UVW
+    /// coordinates for every query point.
+    ///
+    /// Every point must have finite coordinates; the mesh must contain at
+    /// least one triangle. An empty query returns an empty result without
+    /// building or dispatching a BVH. Distances are unbounded and exact ties
+    /// select the lower original face id. UVW entries are present if and only
+    /// if `options.return_uvw()` is set.
+    ///
+    /// CPU-backed meshes build the CPU reference BVH per call. GPU-backed
+    /// meshes lazily build and cache a GPU BVH, with build stages and
+    /// dispatches included in the first query's statistics. Under
+    /// [`Backend::Auto`], an unsupported or device-limit preflight failure
+    /// switches the mesh to CPU storage permanently, clears all caches and
+    /// returns CPU statistics; an explicit [`Backend::Gpu`] request returns the
+    /// error instead.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`WgMeshError::InvalidInput`] for non-finite points or a mesh
+    /// without triangles, and propagates BVH build, query and readback errors.
+    /// On failure the mesh, its backend and its caches are left unchanged.
+    pub fn unsigned_distance(
+        &mut self,
+        points: &[[f32; 3]],
+        options: DistanceOptions,
+    ) -> Result<DistanceResult> {
+        let started = Instant::now();
+        validate_query_points(points)?;
+        let requested = self.requested_backend;
+        let effective = self.effective_backend;
+        let outcome = match &mut self.storage {
+            MeshStorage::Cpu(data) => {
+                require_query_mesh(data.num_vertices(), data.num_faces())?;
+                QueryOutcome::Ready(cpu_unsigned_distance(
+                    data,
+                    points,
+                    options.return_uvw(),
+                    started,
+                )?)
+            }
+            MeshStorage::Gpu {
+                executor,
+                data,
+                bvh,
+            } => {
+                require_query_mesh(data.vertex_count() as usize, data.face_count() as usize)?;
+                if points.is_empty() {
+                    return empty_gpu_distance_result(
+                        executor,
+                        effective,
+                        options.return_uvw(),
+                        started,
+                    );
+                }
+                match gpu_unsigned_distance(
+                    executor, data, bvh, points, options, effective, started,
+                ) {
+                    Ok(result) => QueryOutcome::Ready(result),
+                    Err(err) if should_fallback_to_cpu(requested, &err) => {
+                        let cpu_data = data.to_mesh_data(executor.context())?;
+                        let result = cpu_unsigned_distance(
+                            &cpu_data,
+                            points,
+                            options.return_uvw(),
+                            started,
+                        )?;
+                        QueryOutcome::Fallback { cpu_data, result }
+                    }
+                    Err(err) => return Err(err),
+                }
+            }
+        };
+        Ok(self.finish_query(outcome))
+    }
+
+    /// Returns signed distances, closest face ids and optional UVW coordinates
+    /// for every query point.
+    ///
+    /// Every point must have finite coordinates; the mesh must contain at
+    /// least one triangle. An empty query returns an empty result without
+    /// building or dispatching a BVH. `options.mode()` selects Watertight
+    /// (averaged nearby unit normals) or RayStab (32 Fibonacci-lattice rays in
+    /// both directions) signing, and UVW entries are present if and only if
+    /// `options.return_uvw()` is set.
+    ///
+    /// CPU-backed meshes build the CPU reference BVH per call. GPU-backed
+    /// meshes lazily build and cache a GPU BVH, with build stages and
+    /// dispatches included in the first query's statistics. Under
+    /// [`Backend::Auto`], an unsupported or device-limit preflight failure
+    /// switches the mesh to CPU storage permanently, clears all caches and
+    /// returns CPU statistics; an explicit [`Backend::Gpu`] request returns the
+    /// error instead.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`WgMeshError::InvalidInput`] for non-finite points or a mesh
+    /// without triangles, and propagates BVH build, query and readback errors.
+    /// On failure the mesh, its backend and its caches are left unchanged.
+    pub fn signed_distance(
+        &mut self,
+        points: &[[f32; 3]],
+        options: SignedDistanceOptions,
+    ) -> Result<DistanceResult> {
+        let started = Instant::now();
+        validate_query_points(points)?;
+        let requested = self.requested_backend;
+        let effective = self.effective_backend;
+        let outcome = match &mut self.storage {
+            MeshStorage::Cpu(data) => {
+                require_query_mesh(data.num_vertices(), data.num_faces())?;
+                QueryOutcome::Ready(cpu_signed_distance(data, points, options, started)?)
+            }
+            MeshStorage::Gpu {
+                executor,
+                data,
+                bvh,
+            } => {
+                require_query_mesh(data.vertex_count() as usize, data.face_count() as usize)?;
+                if points.is_empty() {
+                    return empty_gpu_distance_result(
+                        executor,
+                        effective,
+                        options.return_uvw(),
+                        started,
+                    );
+                }
+                match gpu_signed_distance(executor, data, bvh, points, options, effective, started)
+                {
+                    Ok(result) => QueryOutcome::Ready(result),
+                    Err(err) if should_fallback_to_cpu(requested, &err) => {
+                        let cpu_data = data.to_mesh_data(executor.context())?;
+                        let result = cpu_signed_distance(&cpu_data, points, options, started)?;
+                        QueryOutcome::Fallback { cpu_data, result }
+                    }
+                    Err(err) => return Err(err),
+                }
+            }
+        };
+        Ok(self.finish_query(outcome))
+    }
+
+    /// Applies a query outcome, committing a sticky GPU-to-CPU fallback when
+    /// needed.
+    fn finish_query<T>(&mut self, outcome: QueryOutcome<T>) -> T {
+        match outcome {
+            QueryOutcome::Ready(result) => result,
+            QueryOutcome::Fallback { cpu_data, result } => {
+                self.storage = MeshStorage::Cpu(cpu_data);
+                self.effective_backend = Backend::Cpu;
+                self.clear_cache();
+                result
+            }
+        }
+    }
+
     fn run_op<C, G>(&mut self, cpu_op: C, gpu_op: G) -> Result<OpStats>
     where
         C: FnOnce(&MeshData) -> Result<MeshData>,
@@ -453,7 +716,11 @@ impl Mesh {
                 next.validate()?;
                 NextState::Cpu(next)
             }
-            MeshStorage::Gpu { executor, data } => match gpu_op(executor, data) {
+            MeshStorage::Gpu {
+                executor,
+                data,
+                bvh: _,
+            } => match gpu_op(executor, data) {
                 Ok(result) => {
                     let (next, passes) = result.into_parts();
                     let adapter = gpu_adapter_name(executor);
@@ -506,6 +773,12 @@ impl Mesh {
     }
 }
 
+/// Query outcome that may commit a sticky GPU-to-CPU fallback.
+enum QueryOutcome<T> {
+    Ready(T),
+    Fallback { cpu_data: MeshData, result: T },
+}
+
 /// Next mesh state produced by [`Mesh::run_op`].
 enum NextState {
     Cpu(MeshData),
@@ -516,7 +789,7 @@ enum NextState {
     },
 }
 
-fn gpu_adapter_name(executor: &GpuExecutor) -> Option<String> {
+pub(crate) fn gpu_adapter_name(executor: &GpuExecutor) -> Option<String> {
     executor
         .context()
         .adapter_info()

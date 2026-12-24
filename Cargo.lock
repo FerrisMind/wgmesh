@@ -1479,6 +1479,7 @@ dependencies = [
 name = "wgmesh"
 version = "0.1.0"
 dependencies = [
+ "wgmesh-bvh",
  "wgmesh-core",
  "wgmesh-cpu",
  "wgmesh-gpu",

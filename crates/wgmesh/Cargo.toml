@@ -12,6 +12,7 @@ workspace = true
 [dependencies]
 wgmesh-core.workspace = true
 wgmesh-cpu.workspace = true
+wgmesh-bvh.workspace = true
 wgmesh-gpu.workspace = true
 wgmesh-io.workspace = true
 
