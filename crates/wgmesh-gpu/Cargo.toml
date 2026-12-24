@@ -19,5 +19,6 @@ tracing.workspace = true
 
 [dev-dependencies]
 wgmesh-bvh.workspace = true
+wgmesh-cpu.workspace = true
 wgmesh-gpu-testkit.workspace = true
 rustc-hash.workspace = true
