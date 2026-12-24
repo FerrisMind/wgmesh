@@ -12,6 +12,7 @@ pub mod geometry;
 pub mod layout;
 pub mod mesh_data;
 pub mod options;
+pub mod query;
 pub mod stats;
 
 pub use backend::{AdapterPreference, Backend};
@@ -21,9 +22,10 @@ pub use geometry::Geometry;
 pub use layout::{GpuFace, GpuVertex};
 pub use mesh_data::MeshData;
 pub use options::{
-    FillHolesOptions, RemoveDegenerateOptions, RemoveSmallComponentsOptions, SignedDistanceMode,
-    SimplifyOptions,
+    DistanceOptions, FillHolesOptions, RemeshGrid, RemeshOptions, RemoveDegenerateOptions,
+    RemoveSmallComponentsOptions, SignedDistanceMode, SignedDistanceOptions, SimplifyOptions,
 };
+pub use query::{DistanceResult, RayTraceResult};
 pub use stats::OpStats;
 
 #[cfg(test)]
