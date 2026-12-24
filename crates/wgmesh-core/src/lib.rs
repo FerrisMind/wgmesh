@@ -14,6 +14,7 @@ pub mod mesh_data;
 pub mod options;
 pub mod query;
 pub mod stats;
+pub mod uv;
 
 pub use backend::{AdapterPreference, Backend};
 pub use connectivity::{BoundaryLoops, ComponentIds, Connectivity, Csr};
@@ -27,6 +28,10 @@ pub use options::{
 };
 pub use query::{DistanceResult, RayTraceResult};
 pub use stats::OpStats;
+pub use uv::{
+    ChartData, ChartOptions, ComputeChartsOptions, PackOptions, UvUnwrapData, UvUnwrapOptions,
+    UvUnwrapResult,
+};
 
 #[cfg(test)]
 mod tests;
