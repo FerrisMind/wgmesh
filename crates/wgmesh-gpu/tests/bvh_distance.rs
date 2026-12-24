@@ -1,8 +1,8 @@
 mod common;
 
 use common::gpu_context;
-use wgmesh_bvh::MeshBvh;
 use wgmesh_core::{Backend, DistanceOptions, MeshData, WgMeshError};
+use wgmesh_cpu::bvh::MeshBvh;
 use wgmesh_gpu::mesh::GpuMeshData;
 use wgmesh_gpu::mesh::bvh::{BvhTriangle, GpuBvh};
 use wgmesh_gpu::{BufferPool, GpuContext};

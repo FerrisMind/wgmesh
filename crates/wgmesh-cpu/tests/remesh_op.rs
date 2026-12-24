@@ -1,5 +1,5 @@
-use wgmesh_bvh::MeshBvh;
 use wgmesh_core::{MeshData, RemeshOptions, WgMeshError};
+use wgmesh_cpu::bvh::MeshBvh;
 use wgmesh_cpu::ops::remesh;
 use wgmesh_cpu::remesh_dc::{RemeshDcOptions, narrow_band_grid_scale, remesh_narrow_band_dc};
 

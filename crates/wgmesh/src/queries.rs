@@ -1,7 +1,7 @@
 //! BVH query validation, CPU result conversion and shared GPU query helpers.
 //!
 //! The facade validates every query input before dispatching to either the
-//! CPU reference ([`wgmesh_bvh::MeshBvh`]) or a lazily built
+//! CPU reference ([`wgmesh_cpu::bvh::MeshBvh`]) or a lazily built
 //! [`wgmesh_gpu::mesh::bvh::GpuBvh`]. The finite-output ray bound, the
 //! distance-query coordinate range and the lower-face-id tie policy match the
 //! CPU and GPU BVH layers exactly.
@@ -9,11 +9,11 @@
 use std::time::Instant;
 use wgmesh_core::ErrorDetail;
 
-use wgmesh_bvh::{DistanceHit, MeshBvh, RayHit};
 use wgmesh_core::{
     Backend, DistanceOptions, DistanceResult, MeshData, OpStats, RayTraceResult, Result,
     SignedDistanceOptions, WgMeshError,
 };
+use wgmesh_cpu::bvh::{DistanceHit, MeshBvh, RayHit};
 use wgmesh_gpu::mesh::bvh::GpuBvh;
 use wgmesh_gpu::mesh::{GpuExecutor, GpuMeshData, PassStats};
 

@@ -4,7 +4,6 @@ members = [
     "crates/wgmesh-core",
     "crates/wgmesh-gpu",
     "crates/wgmesh-cpu",
-    "crates/wgmesh-bvh",
     "crates/wgmesh-uv",
     "crates/wgmesh-io",
     "crates/wgmesh-gpu-testkit",
@@ -24,7 +23,6 @@ repository = "https://github.com/FerrisMind/wgmesh"
 wgmesh-core = { path = "crates/wgmesh-core" }
 wgmesh-gpu = { path = "crates/wgmesh-gpu" }
 wgmesh-cpu = { path = "crates/wgmesh-cpu" }
-wgmesh-bvh = { path = "crates/wgmesh-bvh" }
 wgmesh-uv = { path = "crates/wgmesh-uv" }
 wgmesh-io = { path = "crates/wgmesh-io" }
 wgmesh-gpu-testkit = { path = "crates/wgmesh-gpu-testkit" }
