@@ -10,6 +10,7 @@ use crate::error::{
     UncapturedErrorSink, install_uncaptured_error_handler, map_request_adapter_error,
     map_request_device_error,
 };
+use crate::pipeline_cache::PipelineCache;
 
 /// Handle to a GPU device or a CPU-only execution context.
 ///
@@ -30,6 +31,7 @@ struct GpuContextInner {
 #[derive(Debug)]
 struct GpuResources {
     _instance: wgpu::Instance,
+    pipeline_cache: PipelineCache,
     device: wgpu::Device,
     queue: wgpu::Queue,
     adapter_info: wgpu::AdapterInfo,
@@ -187,6 +189,17 @@ impl GpuContext {
         Ok(&self.gpu_resources()?.queue)
     }
 
+    /// Returns a handle to the pipeline cache shared by every executor created from this context.
+    ///
+    /// The handle shares modules, layouts and pipelines with all other handles from the same
+    /// context, so executors created for fresh meshes reuse previously compiled pipelines.
+    ///
+    /// # Errors
+    /// Returns `BackendUnsupported` when this is a CPU context.
+    pub fn pipeline_cache(&self) -> Result<PipelineCache> {
+        Ok(self.gpu_resources()?.pipeline_cache.share())
+    }
+
     /// Selected adapter information.
     ///
     /// # Errors
@@ -264,6 +277,7 @@ fn create_gpu_resources(
 
     Ok(GpuResources {
         _instance: instance,
+        pipeline_cache: PipelineCache::new(&device),
         device,
         queue,
         adapter_info,
@@ -321,6 +335,7 @@ fn create_filtered_gpu_resources(backends: wgpu::Backends, filter: &str) -> Resu
 
     Ok(GpuResources {
         _instance: instance,
+        pipeline_cache: PipelineCache::new(&device),
         device,
         queue,
         adapter_info,

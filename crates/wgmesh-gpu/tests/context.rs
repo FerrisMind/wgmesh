@@ -98,6 +98,27 @@ fn auto_context_meets_compute_requirements() {
 }
 
 #[test]
+fn context_pipeline_cache_is_shared_and_absent_on_cpu() {
+    let Some(ctx) = gpu_context() else {
+        return;
+    };
+    let mut first = ctx.pipeline_cache().expect("first cache handle");
+    let second = ctx.pipeline_cache().expect("second cache handle");
+    let before = second.cached_pipeline_count();
+    let source = "@compute @workgroup_size(1)\nfn main() {}\n";
+    first
+        .compute_pipeline(source, "main", &[])
+        .expect("pipeline through first handle");
+    assert_eq!(second.cached_pipeline_count(), before + 1);
+
+    let cpu = GpuContext::new(Backend::Cpu).expect("CPU context");
+    assert!(matches!(
+        cpu.pipeline_cache(),
+        Err(WgMeshError::BackendUnsupported(_))
+    ));
+}
+
+#[test]
 fn context_clones_share_device() {
     let Some(ctx) = gpu_context() else {
         return;

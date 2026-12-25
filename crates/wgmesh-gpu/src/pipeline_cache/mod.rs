@@ -4,8 +4,16 @@
 //! layouts by the canonical (sorted) list of bindings, and compute pipelines by the full
 //! `(source, entry_point, bindings)` tuple. Objects returned by the cache are cheap wgpu handle
 //! clones that all share the same underlying GPU resource.
+//!
+//! A [`PipelineCache`] is a cheap handle to reference-counted, mutex-protected state: handles
+//! returned by [`PipelineCache::share`] see the same modules, layouts and pipelines. Lookups by
+//! `&str` borrow the source text instead of cloning it; the text is copied into an `Arc<str>`
+//! only when a new module is created and stored. A poisoned lock is recovered with
+//! [`std::sync::PoisonError::into_inner`], never panicked on.
 
-use std::collections::hash_map::Entry;
+use std::fmt;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+
 use wgmesh_core::ErrorDetail;
 
 use rustc_hash::FxHashMap;
@@ -59,35 +67,49 @@ impl BindingSpec {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-struct PipelineKey {
-    source: String,
-    entry_point: String,
-    bindings: Vec<BindingSpec>,
+/// Inner pipeline key inside one source bucket: entry point and canonical bindings.
+type PipelineKey = (Arc<str>, Vec<BindingSpec>);
+
+#[derive(Debug)]
+struct Shared {
+    device: wgpu::Device,
+    modules: FxHashMap<Arc<str>, wgpu::ShaderModule>,
+    layouts: FxHashMap<Vec<BindingSpec>, wgpu::BindGroupLayout>,
+    pipeline_layouts: FxHashMap<Vec<BindingSpec>, wgpu::PipelineLayout>,
+    pipelines: FxHashMap<Arc<str>, FxHashMap<PipelineKey, wgpu::ComputePipeline>>,
 }
 
 /// Cache of shader modules, bind group layouts and compute pipelines bound to one device.
 ///
-/// The cache is intentionally not internally synchronized: callers hold `&mut PipelineCache` while
-/// creating pipelines and clone the returned wgpu handles for later use.
+/// Handles created with [`PipelineCache::share`] share one mutex-protected state, so every
+/// executor created from one context reuses the pipelines compiled by earlier executors. All
+/// methods lock the state for their duration and recover a poisoned lock, never panicking.
+#[derive(Clone)]
 pub struct PipelineCache {
-    device: wgpu::Device,
-    modules: FxHashMap<String, wgpu::ShaderModule>,
-    layouts: FxHashMap<Vec<BindingSpec>, wgpu::BindGroupLayout>,
-    pipeline_layouts: FxHashMap<Vec<BindingSpec>, wgpu::PipelineLayout>,
-    pipelines: FxHashMap<PipelineKey, wgpu::ComputePipeline>,
+    shared: Arc<Mutex<Shared>>,
 }
 
 impl PipelineCache {
     /// Create an empty cache bound to `device`.
     pub fn new(device: &wgpu::Device) -> Self {
         Self {
-            device: device.clone(),
-            modules: FxHashMap::default(),
-            layouts: FxHashMap::default(),
-            pipeline_layouts: FxHashMap::default(),
-            pipelines: FxHashMap::default(),
+            shared: Arc::new(Mutex::new(Shared {
+                device: device.clone(),
+                modules: FxHashMap::default(),
+                layouts: FxHashMap::default(),
+                pipeline_layouts: FxHashMap::default(),
+                pipelines: FxHashMap::default(),
+            })),
         }
+    }
+
+    /// Return another handle to the same shared cache state.
+    pub fn share(&self) -> PipelineCache {
+        self.clone()
+    }
+
+    fn lock(&self) -> MutexGuard<'_, Shared> {
+        self.shared.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Return a cached shader module for `source`, creating it on first use.
@@ -97,20 +119,7 @@ impl PipelineCache {
     /// # Errors
     /// `LimitExceeded` if wgpu runs out of memory; `InternalError` if wgpu rejects the WGSL module.
     pub fn shader_module(&mut self, source: &str) -> Result<wgpu::ShaderModule> {
-        let device = &self.device;
-        match self.modules.entry(source.to_owned()) {
-            Entry::Occupied(entry) => Ok(entry.get().clone()),
-            Entry::Vacant(entry) => {
-                let module = capture_gpu_errors(device, || {
-                    device.create_shader_module(wgpu::ShaderModuleDescriptor {
-                        label: Some("wgmesh-shader"),
-                        source: wgpu::ShaderSource::Wgsl(source.into()),
-                    })
-                })?;
-                entry.insert(module.clone());
-                Ok(module)
-            }
-        }
+        self.lock().shader_module(source)
     }
 
     /// Return a cached compute bind group layout for `bindings`.
@@ -122,7 +131,7 @@ impl PipelineCache {
     /// `InternalError` for wgpu validation failures.
     pub fn bind_group_layout(&mut self, bindings: &[BindingSpec]) -> Result<wgpu::BindGroupLayout> {
         let canonical = canonical_bindings(bindings)?;
-        let (layout, _) = self.ensure_layouts(&canonical)?;
+        let (layout, _) = self.lock().ensure_layouts(&canonical)?;
         Ok(layout)
     }
 
@@ -138,17 +147,90 @@ impl PipelineCache {
         bindings: &[BindingSpec],
     ) -> Result<wgpu::ComputePipeline> {
         let canonical = canonical_bindings(bindings)?;
-        let key = PipelineKey {
-            source: source.to_owned(),
-            entry_point: entry_point.to_owned(),
-            bindings: canonical,
-        };
-        if let Some(pipeline) = self.pipelines.get(&key) {
+        self.lock().compute_pipeline(source, entry_point, canonical)
+    }
+
+    /// Number of compute pipelines currently cached (diagnostics/tests).
+    pub fn cached_pipeline_count(&self) -> usize {
+        self.lock().cached_pipeline_count()
+    }
+
+    /// Drop all cached modules/layouts/pipelines.
+    ///
+    /// Drops the shared state for every handle of the same cache. Mesh operations never call this:
+    /// `Mesh::clear_cache` clears only geometry/connectivity/chart/BVH caches.
+    pub fn clear(&mut self) {
+        self.lock().clear();
+    }
+}
+
+impl fmt::Debug for PipelineCache {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let shared = self.lock();
+        f.debug_struct("PipelineCache")
+            .field("modules", &shared.modules.len())
+            .field("layouts", &shared.layouts.len())
+            .field("pipeline_layouts", &shared.pipeline_layouts.len())
+            .field("pipelines", &shared.cached_pipeline_count())
+            .finish()
+    }
+}
+
+impl Shared {
+    fn cached_pipeline_count(&self) -> usize {
+        self.pipelines.values().map(|bucket| bucket.len()).sum()
+    }
+
+    fn clear(&mut self) {
+        self.modules.clear();
+        self.layouts.clear();
+        self.pipeline_layouts.clear();
+        self.pipelines.clear();
+    }
+
+    fn create_module(&self, source: &str) -> Result<wgpu::ShaderModule> {
+        let device = &self.device;
+        capture_gpu_errors(device, || {
+            device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some("wgmesh-shader"),
+                source: wgpu::ShaderSource::Wgsl(source.into()),
+            })
+        })
+    }
+
+    fn shader_module(&mut self, source: &str) -> Result<wgpu::ShaderModule> {
+        if let Some(module) = self.modules.get(source) {
+            return Ok(module.clone());
+        }
+        let key: Arc<str> = Arc::from(source);
+        let module = self.create_module(&key)?;
+        self.modules.insert(Arc::clone(&key), module.clone());
+        Ok(module)
+    }
+
+    fn compute_pipeline(
+        &mut self,
+        source: &str,
+        entry_point: &str,
+        canonical: Vec<BindingSpec>,
+    ) -> Result<wgpu::ComputePipeline> {
+        let lookup_key: PipelineKey = (Arc::from(entry_point), canonical.clone());
+        if let Some(bucket) = self.pipelines.get(source)
+            && let Some(pipeline) = bucket.get(&lookup_key)
+        {
             return Ok(pipeline.clone());
         }
 
-        let module = self.shader_module(source)?;
-        let (_, layout) = self.ensure_layouts(&key.bindings)?;
+        let (module, source_key) = match self.modules.get_key_value(source) {
+            Some((key, module)) => (module.clone(), Arc::clone(key)),
+            None => {
+                let key: Arc<str> = Arc::from(source);
+                let module = self.create_module(&key)?;
+                self.modules.insert(Arc::clone(&key), module.clone());
+                (module, key)
+            }
+        };
+        let (_, layout) = self.ensure_layouts(&canonical)?;
         let device = &self.device;
         let pipeline = capture_gpu_errors(device, || {
             device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
@@ -160,21 +242,11 @@ impl PipelineCache {
                 cache: None,
             })
         })?;
-        self.pipelines.insert(key, pipeline.clone());
+        self.pipelines
+            .entry(source_key)
+            .or_default()
+            .insert((lookup_key.0, canonical), pipeline.clone());
         Ok(pipeline)
-    }
-
-    /// Number of compute pipelines currently cached (diagnostics/tests).
-    pub fn cached_pipeline_count(&self) -> usize {
-        self.pipelines.len()
-    }
-
-    /// Drop all cached modules/layouts/pipelines.
-    pub fn clear(&mut self) {
-        self.modules.clear();
-        self.layouts.clear();
-        self.pipeline_layouts.clear();
-        self.pipelines.clear();
     }
 
     /// Return clones of the bind group layout and pipeline layout for canonical `bindings`,

@@ -41,7 +41,8 @@ pub struct GpuExecutor {
 }
 
 impl GpuExecutor {
-    /// Creates an executor bound to `ctx` with an empty buffer pool and pipeline cache.
+    /// Creates an executor bound to `ctx` with an empty buffer pool and a handle to the
+    /// context's shared pipeline cache.
     ///
     /// # Errors
     ///
@@ -49,7 +50,7 @@ impl GpuExecutor {
     /// context.
     pub fn new(ctx: &GpuContext) -> Result<Self> {
         let pool = BufferPool::from_context(ctx)?;
-        let cache = PipelineCache::new(ctx.device()?);
+        let cache = ctx.pipeline_cache()?;
         Ok(Self {
             context: ctx.clone(),
             pool,
