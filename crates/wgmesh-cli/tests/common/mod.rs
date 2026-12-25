@@ -21,6 +21,21 @@ pub fn require_flag(name: &str) -> bool {
 /// CPU-only matrix (`WGMESH_TEST_BACKEND=none`) or a Windows software-adapter
 /// selector would otherwise launch the CLI against a fallback adapter that
 /// cannot satisfy the GPU smoke assertions (and WARP can crash the process).
+#[cfg(windows)]
+fn windows_software_adapter_selected() -> bool {
+    std::env::var("WGMESH_TEST_ADAPTER").is_ok_and(|adapter| {
+        let adapter = adapter.to_ascii_lowercase();
+        ["llvmpipe", "swiftshader", "basic render driver", "software"]
+            .iter()
+            .any(|needle| adapter.contains(needle))
+    })
+}
+
+#[cfg(not(windows))]
+fn windows_software_adapter_selected() -> bool {
+    false
+}
+
 pub fn cli_gpu_tests_disabled() -> bool {
     let backend_none = std::env::var("WGMESH_TEST_BACKEND")
         .ok()
@@ -29,20 +44,5 @@ pub fn cli_gpu_tests_disabled() -> bool {
                 .split(',')
                 .any(|token| token.trim().eq_ignore_ascii_case("none"))
         });
-    if backend_none {
-        return true;
-    }
-    #[cfg(windows)]
-    {
-        if let Ok(adapter) = std::env::var("WGMESH_TEST_ADAPTER") {
-            let adapter = adapter.to_ascii_lowercase();
-            if ["llvmpipe", "swiftshader", "basic render driver", "software"]
-                .iter()
-                .any(|needle| adapter.contains(needle))
-            {
-                return true;
-            }
-        }
-    }
-    false
+    backend_none || windows_software_adapter_selected()
 }
