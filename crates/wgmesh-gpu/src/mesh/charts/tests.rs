@@ -272,20 +272,35 @@ fn default_chart_stage_count_is_bounded() {
     let result = run_gpu(&mut executor, &data, &options);
     let passes = result.passes();
     let outer = options.global_iterations() as usize;
-    let refine = options.refine_iterations() as usize * outer;
+    let refine_iterations = options.refine_iterations() as usize;
+    let refine = refine_iterations * outer;
     let face_count = result.charts().num_faces();
     let stages = passes.stages() as usize;
     let dispatches = passes.dispatches() as usize;
-    // One submit per readback. Fixed batches are G0, G6, G8, G9 and G10 (the
-    // final mesh batch). Each outer iteration runs the full refine loop (one
-    // submit per iteration). A collapse iteration that continues submits
-    // header, body, tail and remap (4); each DSU iteration submits at most 1.
-    // Collapse and DSU each shrink a strictly decreasing count, so each has at
-    // most face_count iterations. The cube's shared connectivity/geometry
-    // builders record 20 stages. Unbatched, a refine iteration records 9
-    // stages; the bound includes the 20 build stages.
+    // Each submit records one stage. The cube's shared connectivity/geometry
+    // builders record BUILD_STAGES; init iota, final mesh and final keys add
+    // FIXED_STAGES outside the outer loop. Each of the `global_iterations`
+    // outer loop bodies adds FIXED_STAGES_PER_OUTER (DSU parent init and
+    // assign roots), one stage per `refine_iterations`, and both loops below.
+    // A collapse iteration that continues submits header, body, tail and remap
+    // (COLLAPSE_SUBMITS_PER_ITERATION); a collapse or DSU iteration that
+    // continues strictly lowers the chart count, so each runs at most
+    // `face_count` iterations within an outer body. Unbatched, a refine
+    // iteration records 9 stages.
     const BUILD_STAGES: usize = 20;
-    let bound = BUILD_STAGES + 5 + refine + 5 * face_count;
+    const FIXED_STAGES: usize = 3;
+    const FIXED_STAGES_PER_OUTER: usize = 2;
+    const COLLAPSE_SUBMITS_PER_ITERATION: usize = 4;
+    const DSU_SUBMITS_PER_ITERATION: usize = 1;
+    let collapse_iterations = face_count;
+    let dsu_iterations = face_count;
+    let bound = BUILD_STAGES
+        + FIXED_STAGES
+        + outer
+            * (FIXED_STAGES_PER_OUTER
+                + refine_iterations
+                + collapse_iterations * COLLAPSE_SUBMITS_PER_ITERATION
+                + dsu_iterations * DSU_SUBMITS_PER_ITERATION);
     assert!(
         stages <= bound,
         "chart stages {stages} exceed bound {bound}: {passes:?}"
