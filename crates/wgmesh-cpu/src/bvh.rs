@@ -298,12 +298,53 @@ impl<'a> MeshBvh<'a> {
     /// Borrows the tree from a cached topology without rebuilding it.
     ///
     /// The topology must have been built from the same `vertices` and `faces`
-    /// slices; no validation or tree construction runs here.
+    /// slices; no validation or tree construction runs here. At query time the
+    /// cached leaf ranges index `tri_order`, its triangle ids index `faces` as
+    /// flat triples, and face entries index `vertices` as flat triples.
+    /// Passing a topology built from different data whose buffers still cover
+    /// those indices returns wrong query results without an error.
+    ///
+    /// # Panics
+    ///
+    /// Query methods panic when a cached index points outside the supplied
+    /// slices: `faces` must cover every cached triangle id as a flat triple,
+    /// and a face vertex index must lie within `vertices` (which must hold at
+    /// least `3 * index + 3` coordinates).
     pub fn from_topology(
         vertices: &'a [f32],
         faces: &'a [u32],
         topology: &'a MeshBvhTopology,
     ) -> Self {
+        debug_assert!(
+            vertices.len().is_multiple_of(3),
+            "MeshBvh::from_topology requires a flat vertex buffer length multiple of 3"
+        );
+        debug_assert!(
+            faces.len().is_multiple_of(3),
+            "MeshBvh::from_topology requires a flat face buffer length multiple of 3"
+        );
+        debug_assert!(
+            faces.len() >= topology.tri_order.len() * 3,
+            "MeshBvh::from_topology faces buffer is shorter than the cached topology"
+        );
+        debug_assert!(
+            topology
+                .tri_order
+                .iter()
+                .all(|&tri_id| (tri_id as usize) < faces.len() / 3),
+            "MeshBvh::from_topology cached triangle id indexes past faces"
+        );
+        debug_assert!(
+            faces
+                .as_chunks::<3>()
+                .0
+                .iter()
+                .take(topology.tri_order.len())
+                .all(|face| face
+                    .iter()
+                    .all(|&index| (index as usize) < vertices.len() / 3)),
+            "MeshBvh::from_topology face vertex index indexes past vertices"
+        );
         Self {
             vertices,
             faces,
