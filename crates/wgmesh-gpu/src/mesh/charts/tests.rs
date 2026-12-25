@@ -263,6 +263,38 @@ fn assert_parity(
 }
 
 #[test]
+fn default_chart_stage_count_is_bounded() {
+    let Some((_ctx, mut executor)) = gpu_executor() else {
+        return;
+    };
+    let data = cube();
+    let options = ComputeChartsOptions::default();
+    let result = run_gpu(&mut executor, &data, &options);
+    let passes = result.passes();
+    let outer = options.global_iterations() as usize;
+    let refine = options.refine_iterations() as usize * outer;
+    let face_count = result.charts().num_faces();
+    let stages = passes.stages() as usize;
+    let dispatches = passes.dispatches() as usize;
+    // One submit per readback. Fixed batches are G0, G6, G8, G9 and G10 (the
+    // final mesh batch). Each outer iteration runs the full refine loop (one
+    // submit per iteration). A collapse iteration that continues submits
+    // header, body, tail and remap (4); each DSU iteration submits at most 1.
+    // Collapse and DSU each shrink a strictly decreasing count, so each has at
+    // most face_count iterations. The cube's shared connectivity/geometry
+    // builders record 20 stages. Unbatched, a refine iteration records 9
+    // stages; the bound includes the 20 build stages.
+    const BUILD_STAGES: usize = 20;
+    let bound = BUILD_STAGES + 5 + refine + 5 * face_count;
+    assert!(
+        stages <= bound,
+        "chart stages {stages} exceed bound {bound}: {passes:?}"
+    );
+    assert!(stages > refine);
+    assert!(dispatches >= stages);
+}
+
+#[test]
 fn single_triangle_parity_defaults() {
     let Some((_ctx, mut executor)) = gpu_executor() else {
         return;

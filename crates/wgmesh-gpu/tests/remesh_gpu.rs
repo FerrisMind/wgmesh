@@ -758,8 +758,9 @@ fn stats_include_build_scan_radix_clear_and_payload_readback() {
     // corner keys, lex sort (radix), dedup flags/scan/scatter, corner values,
     // dual, voxel keys/iota, lex sort, quad candidates/flags/scan/compact,
     // clear_used, mark_used, used_to_u32, used scan, used_positions, triangulate.
+    // Each lex sort records one stage.
     assert!(
-        passes.stages() >= 40,
+        passes.stages() >= 32,
         "expected build + remesh stages, got {stages}",
         stages = passes.stages()
     );
