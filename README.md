@@ -414,13 +414,14 @@ Hosted GPU cells use software or virtual adapters and are labeled
 | `hardware-linux` | `${{ vars.WGMESH_GPU_LINUX_RUNNER }}` | Vulkan, adapter empty | Optional self-hosted | `if: vars.WGMESH_GPU_LINUX_RUNNER != ''` |
 | `hardware-macos` | `${{ vars.WGMESH_GPU_MACOS_RUNNER }}` | Metal, adapter empty | Optional self-hosted | `if: vars.WGMESH_GPU_MACOS_RUNNER != ''` |
 
-All GPU jobs run `bash scripts/ci/run_gpu_matrix.sh` with
-`WGMESH_REQUIRE_GPU=1` (the script also exports it and
+All `backend-matrix.yml` GPU test jobs run `bash scripts/ci/run_gpu_matrix.sh`
+with `WGMESH_REQUIRE_GPU=1` (the script also exports it and
 `WGMESH_REQUIRE_CLI=1`) so a missing adapter, unsupported backend or silent
-fallback fails the job. The hosted Windows and Ubuntu lavapipe jobs are Mesa
-lavapipe software paths; neither is hardware DX12/Vulkan coverage. Hosted
-Windows DX12 WARP (`Microsoft Basic Render Driver`) was removed after it timed
-out or crashed (`STATUS_HEAP_CORRUPTION`) while executing the exact-math
+fallback fails the job. The report-only Metal benchmark job sets
+`WGMESH_REQUIRE_GPU=1` directly. The hosted Windows and Ubuntu lavapipe jobs
+are Mesa lavapipe software paths; neither is hardware DX12/Vulkan coverage.
+Hosted Windows DX12 WARP (`Microsoft Basic Render Driver`) was removed after it
+timed out or crashed (`STATUS_HEAP_CORRUPTION`) while executing the exact-math
 `mesh_geometry` compute shader; hardware DX12 remains covered only by the
 guarded `hardware-windows` job. CLI GPU smoke tests skip when
 `WGMESH_TEST_BACKEND=none` or, on Windows, when `WGMESH_TEST_ADAPTER` selects
@@ -445,9 +446,11 @@ use `permissions: contents: read`, bash as the default shell, job timeouts and
 before xatlas-building Cargo commands: Ubuntu installs `libclang-dev`, `clang`
 and `llvm` and exports `LIBCLANG_PATH`; macOS verifies Xcode `libclang.dylib`;
 Windows locates LLVM `libclang.dll` using environment-derived paths.
-GitHub-hosted runner execution and Linux/macOS runtime evidence are not
-asserted in this README; they are tracked in the external M5 verification
-artifact after the first CI run.
+GitHub-hosted runner execution evidence (including the observed
+`Apple Paravirtual device` Metal adapter and completed CPU, coverage, and
+benchmark jobs) is tracked in the external M5 verification artifact; the
+report-only `perf-report-metal` job remains to be observed on its first
+manual dispatch.
 
 Gazebo xatlas chart-count policy: upstream xatlas `test.cpp` expects 333
 charts, while the pinned Windows MSVC reference toolchain has observed 332.
