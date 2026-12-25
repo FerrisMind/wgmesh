@@ -382,7 +382,7 @@ impl GpuBvh {
         validate_storage_buffer_len(partials_bytes, limits, "bvh aabb partials")?;
 
         let mut pool = BufferPool::from_context(ctx)?;
-        let mut cache = PipelineCache::new(device);
+        let mut cache = ctx.pipeline_cache()?;
         let nodes = pool.acquire(BufferKind::Storage, layout.node_bytes)?;
         let triangles = match pool.acquire(BufferKind::Storage, layout.triangle_bytes) {
             Ok(buffer) => buffer,

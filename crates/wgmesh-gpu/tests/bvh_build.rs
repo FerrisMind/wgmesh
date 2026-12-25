@@ -441,6 +441,36 @@ fn build_accepts_cube_and_records_gpu_work() {
 }
 
 #[test]
+fn build_reuses_shared_context_pipeline_cache() {
+    let Some(ctx) = gpu_context() else {
+        return;
+    };
+    let first_mesh = fan_mesh(9);
+    let first_data = GpuMeshData::upload(&ctx, &first_mesh).expect("upload first");
+    let mut first = GpuBvh::build(&ctx, &first_data).expect("first build");
+    // Warm the unsigned-distance query pipeline used by other tests in this
+    // binary so a concurrent query cannot grow the shared cache during the
+    // second build.
+    first
+        .unsigned_distance(
+            &[[0.0, 0.0, 1.0]],
+            DistanceOptions::default().with_uvw(true),
+        )
+        .expect("warm query");
+    let cache = ctx.pipeline_cache().expect("shared pipeline cache");
+    let before = cache.cached_pipeline_count();
+    let second_mesh = fan_mesh(65);
+    let second_data = GpuMeshData::upload(&ctx, &second_mesh).expect("upload second");
+    let second = GpuBvh::build(&ctx, &second_data).expect("second build");
+    assert!(second.triangle_count() > first.triangle_count());
+    assert_eq!(
+        cache.cached_pipeline_count(),
+        before,
+        "second GpuBvh::build must reuse the shared context pipelines"
+    );
+}
+
+#[test]
 fn shared_gpu_context_is_reused_across_tests() {
     let first = gpu_context();
     let second = gpu_context();
