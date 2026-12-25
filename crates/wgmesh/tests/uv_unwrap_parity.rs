@@ -5,9 +5,12 @@
 //! xatlas wrapping and UV assembly) over committed fixtures and small
 //! generated meshes. Parity claims are structural: the deterministic CPU
 //! chart reference, CPU/GPU agreement under the chart margin rule, xatlas
-//! protocol/validity checks and the existing robust extension. No committed
-//! the reference chart or UV golden exists, so exact the reference output equality is not
-//! asserted.
+//! protocol/validity checks and the existing robust extension. Exact
+//! comparison against the committed reference goldens is covered separately
+//! by `m4_cumesh_goldens.rs` (`charts_default_exact_cpu_and_gpu`,
+//! `charts_variants_exact_cpu_and_gpu`,
+//! `uv_internal_chart_partition_exact_cpu_and_gpu` and
+//! `uv_output_exact_cpu_and_gpu`).
 
 #![forbid(unsafe_code)]
 #![cfg(feature = "xatlas")]

@@ -2134,8 +2134,9 @@ fn determinism_repeatable_entries_and_centroid_exception() {
         }
     }
 
-    // Charts and variants are deterministic on WgMesh even where the torus
-    // partition currently differs from the reference golden (separate blocker).
+    // Charts and variants are deterministic on WgMesh; exact comparison with
+    // the committed reference goldens is covered by
+    // `charts_default_exact_cpu_and_gpu` and `charts_variants_exact_cpu_and_gpu`.
     for name in charts_default_fixtures() {
         let entry = fixture_chart(name);
         let options = options_from(&entry["kwargs"]);
