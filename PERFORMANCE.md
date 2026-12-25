@@ -73,8 +73,9 @@ Stage definitions and timing boundaries:
   build the GPU BVH on the first call (warmup) and reuse the cached BVH on
   measured calls. Query `OpStats` are recorded after one warm call; `first_call`
   entries record the cold BVH build.
-- `Throughput::Elements(faces)` is used for every stage; one GPU context,
-  buffer pool and pipeline cache are reused for the whole run.
+- `Throughput::Elements(faces)` is used for every stage; one GPU context and
+  buffer pool are reused for the whole run; executors created for fresh meshes share the
+  context-owned pipeline cache.
 - `hash_table_u32` capacity is the next power of two above the input size;
   `union_find_u32` uses binary-tree edges `(i/2, i)`; `segmented_reduce` uses
   64-element segments.

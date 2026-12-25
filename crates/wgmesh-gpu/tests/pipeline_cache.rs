@@ -24,6 +24,22 @@ fn test_bindings() -> [BindingSpec; 3] {
 }
 
 #[test]
+fn executors_from_one_context_share_the_pipeline_cache() {
+    let Some(ctx) = gpu_context() else {
+        return;
+    };
+    let mut first = wgmesh_gpu::mesh::GpuExecutor::new(&ctx).expect("first executor");
+    let second = wgmesh_gpu::mesh::GpuExecutor::new(&ctx).expect("second executor");
+    let before = second.pipeline_cache().cached_pipeline_count();
+    first
+        .pipeline_cache_mut()
+        .compute_pipeline(TEST_WGSL, "main", &test_bindings())
+        .expect("pipeline through first executor");
+    assert_eq!(second.pipeline_cache().cached_pipeline_count(), before + 1);
+    assert_eq!(first.pipeline_cache().cached_pipeline_count(), before + 1);
+}
+
+#[test]
 fn cached_pipeline_count_deduplicates_identical_requests() {
     let Some(ctx) = gpu_context() else {
         return;
