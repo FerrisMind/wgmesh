@@ -816,6 +816,10 @@ fn clean_ply_output_still_supported_while_unwrap_is_obj_only() {
 
 #[test]
 fn gpu_smoke_reports_gpu_backend_and_valid_output() {
+    if common::cli_gpu_tests_disabled() {
+        eprintln!("skipping GPU unwrap smoke: selector disables GPU or targets a software adapter");
+        return;
+    }
     let temp = TempDir::new("gpu");
     let output_path = temp.file_arg("out.obj");
     let output = run(&[

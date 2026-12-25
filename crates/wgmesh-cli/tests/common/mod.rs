@@ -13,3 +13,36 @@ pub fn flag_enabled(value: Option<&str>) -> bool {
 pub fn require_flag(name: &str) -> bool {
     flag_enabled(std::env::var(name).ok().as_deref())
 }
+
+/// Returns whether CLI GPU smoke tests must be skipped for this test run.
+///
+/// The CLI resolves GPU contexts through `wgpu::Backends::PRIMARY` and
+/// intentionally ignores `WGMESH_TEST_BACKEND`/`WGMESH_TEST_ADAPTER`. A
+/// CPU-only matrix (`WGMESH_TEST_BACKEND=none`) or a Windows software-adapter
+/// selector would otherwise launch the CLI against a fallback adapter that
+/// cannot satisfy the GPU smoke assertions (and WARP can crash the process).
+pub fn cli_gpu_tests_disabled() -> bool {
+    let backend_none = std::env::var("WGMESH_TEST_BACKEND")
+        .ok()
+        .is_some_and(|value| {
+            value
+                .split(',')
+                .any(|token| token.trim().eq_ignore_ascii_case("none"))
+        });
+    if backend_none {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        if let Ok(adapter) = std::env::var("WGMESH_TEST_ADAPTER") {
+            let adapter = adapter.to_ascii_lowercase();
+            if ["llvmpipe", "swiftshader", "basic render driver", "software"]
+                .iter()
+                .any(|needle| adapter.contains(needle))
+            {
+                return true;
+            }
+        }
+    }
+    false
+}

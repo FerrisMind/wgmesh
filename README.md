@@ -248,9 +248,10 @@ Tests are kept in `crates/<crate>/tests/` and `src/<module>/tests.rs` (or
 Golden parity: vertices, faces, vmaps, chart partitions and GPU-vs-CPU UV
 output are compared bit-for-bit. Reference-golden UV coordinates are bit-exact
 on Windows MSVC (the recorded golden toolchain); other host toolchains compile
-the xatlas C++ dependency against a different libm, whose last-bit trig
-differences allow at most one float32 ULP per UV coordinate, with any larger
-difference failing.
+the xatlas C++ dependency against a different libm, whose trig differences
+(observed maximum 2 ULP on Linux) allow at most four float32 ULP per UV
+coordinate as a cross-libm margin; any larger difference fails. GPU-vs-CPU UV
+output remains bit-exact.
 
 ## Benchmarks and performance gate
 
@@ -413,7 +414,12 @@ lavapipe software paths; neither is hardware DX12/Vulkan coverage. Hosted
 Windows DX12 WARP (`Microsoft Basic Render Driver`) was removed after it timed
 out or crashed (`STATUS_HEAP_CORRUPTION`) while executing the exact-math
 `mesh_geometry` compute shader; hardware DX12 remains covered only by the
-guarded `hardware-windows` job. Hardware coverage is conditional on registering
+guarded `hardware-windows` job. CLI GPU smoke tests skip when
+`WGMESH_TEST_BACKEND=none` or, on Windows, when `WGMESH_TEST_ADAPTER` selects
+a software adapter: the CLI intentionally ignores the testkit selector, so it
+would otherwise target WARP instead of the selected test adapter. Linux
+lavapipe and hardware runs still execute those CLI GPU smoke tests. Hardware
+coverage is conditional on registering
 self-hosted runners in the repository variables
 `WGMESH_GPU_WINDOWS_RUNNER`, `WGMESH_GPU_LINUX_RUNNER` and
 `WGMESH_GPU_MACOS_RUNNER`. Each optional job has its own job-level `if:`

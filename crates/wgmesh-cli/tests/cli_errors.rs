@@ -425,6 +425,10 @@ fn new_commands_report_null_wgpu_backend_on_cpu_and_string_on_gpu() {
     assert!(cpu_report["adapter"].is_null());
     assert!(cpu_report["wgpu_backend"].is_null());
 
+    if common::cli_gpu_tests_disabled() {
+        eprintln!("skipping GPU bvh smoke: selector disables GPU or targets a software adapter");
+        return;
+    }
     let gpu = run(&[
         "bvh",
         &fixture("cube.obj"),

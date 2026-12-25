@@ -216,6 +216,10 @@ fn info_verbose_keeps_json_stdout_clean() {
 /// `WGMESH_TEST_ADAPTER` selectors instead.
 #[test]
 fn info_gpu_backend_smoke() {
+    if common::cli_gpu_tests_disabled() {
+        eprintln!("skipping GPU info smoke: selector disables GPU or targets a software adapter");
+        return;
+    }
     let output = run(&["info", &fixture("tetra.obj"), "--backend", "gpu", "--json"]);
     if !output.status.success() {
         let message = stderr(&output);

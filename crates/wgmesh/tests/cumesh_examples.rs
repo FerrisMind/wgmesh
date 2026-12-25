@@ -1206,13 +1206,28 @@ fn cli_simplify_outputs_loadable_mesh_and_matches_cpu_reference() {
     assert!(loaded.num_faces() >= min_faces && loaded.num_faces() <= max_faces);
 }
 
+fn cli_gpu_software_selector() -> bool {
+    #[cfg(windows)]
+    {
+        if let Ok(filter) = std::env::var("WGMESH_TEST_ADAPTER") {
+            let filter = filter.to_ascii_lowercase();
+            return ["llvmpipe", "swiftshader", "basic render driver", "software"]
+                .iter()
+                .any(|needle| filter.contains(needle));
+        }
+    }
+    false
+}
+
 #[test]
 fn cli_gpu_backend_runs_or_reports_no_adapter() {
     let Some(binary) = cli_binary() else {
         return;
     };
-    if test_backend_disabled() {
-        eprintln!("skipping CLI GPU backend test: test backend selector is none");
+    if test_backend_disabled() || cli_gpu_software_selector() {
+        eprintln!(
+            "skipping CLI GPU backend test: GPU selector disabled or targets software adapter"
+        );
         return;
     }
     let temp = TempDir::new("cli-gpu");
