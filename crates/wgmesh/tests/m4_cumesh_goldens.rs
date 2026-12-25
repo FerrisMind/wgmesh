@@ -8,10 +8,12 @@
 //! coordinates flow through the host libm (`atan2f`, `cosf`, `sinf`, `acosf`,
 //! `sqrtf`); GCC and Clang on Linux can differ from the MSVC-generated golden
 //! by a few ULP (observed maximum 2 ULP on the hosted Linux matrix).
-//! Reference-golden UV coordinates therefore stay bit-exact on Windows MSVC
-//! (the golden toolchain recorded in the fixture provenance) and allow at most
-//! four float32 ULP per coordinate on other targets as a cross-libm margin;
-//! any larger difference fails. GPU-vs-CPU UV output remains bit-exact. Documented
+//! `.cargo/config.toml` disables floating-point contraction for the xatlas C++
+//! build so ARM FMA does not change chart or atlas layout. Reference-golden UV
+//! coordinates therefore stay bit-exact on Windows MSVC (the golden toolchain
+//! recorded in the fixture provenance) and allow at most four float32 ULP per
+//! coordinate on other targets as a cross-libm margin; any larger difference
+//! fails. GPU-vs-CPU UV output remains bit-exact. Documented
 //! reference exceptions (the uninitialized `fill_holes` centroid z, the
 //! repeated-index face kept by `fill_holes`, runtime launch error entries,
 //! and the zero-area face normal robust extension) are encoded explicitly;

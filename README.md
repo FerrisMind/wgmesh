@@ -249,9 +249,12 @@ Golden parity: vertices, faces, vmaps, chart partitions and GPU-vs-CPU UV
 output are compared bit-for-bit. Reference-golden UV coordinates are bit-exact
 on Windows MSVC (the recorded golden toolchain); other host toolchains compile
 the xatlas C++ dependency against a different libm, whose trig differences
-(observed maximum 2 ULP on Linux) allow at most four float32 ULP per UV
-coordinate as a cross-libm margin; any larger difference fails. GPU-vs-CPU UV
-output remains bit-exact.
+(observed maximum 2 ULP on the hosted Linux matrix) allow at most
+four float32 ULP per UV coordinate as a cross-libm margin; any larger
+difference fails. `.cargo/config.toml` sets `CXXFLAGS=-ffp-contract=off` so
+Apple Clang on arm64 cannot fuse multiply-add pairs into FMA and change xatlas
+chart or atlas layout; MSVC ignores the flag because `/fp:precise` already
+keeps contraction off. GPU-vs-CPU UV output remains bit-exact.
 
 ## Benchmarks and performance gate
 

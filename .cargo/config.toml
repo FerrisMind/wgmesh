@@ -1,0 +1,7 @@
+# Disable floating-point contraction in xatlas' C++ build. Apple Clang on
+# arm64 fuses multiply-add pairs into FMA, which changes xatlas chart and
+# atlas layout enough to break reference-golden parity across platforms. MSVC
+# ignores this GCC/Clang flag (D9002); its default /fp:precise already keeps
+# contraction off.
+[env]
+CXXFLAGS = "-ffp-contract=off"
