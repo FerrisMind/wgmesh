@@ -1,0 +1,20 @@
+# Coverage thresholds in percent of lines (cargo-llvm-cov, tests excluded).
+#
+# Calibrated from an observed local cargo-llvm-cov 0.9.4 run (Rust 1.100.0,
+# Windows MSVC, workspace --all-features, WGMESH_TEST_BACKEND=vulkan,
+# WGMESH_REQUIRE_GPU=1). Measured baseline:
+#   overall 92.39 (22700/24570)
+#   wgmesh-core 95.93, wgmesh-cpu 94.87, wgmesh-gpu 93.82, wgmesh-uv 81.53,
+#   wgmesh 89.07, wgmesh-io 81.37, wgmesh-cli 95.28, wgmesh-gpu-testkit 87.97
+# Each floor is the measured baseline minus a 3 percentage point margin,
+# rounded down, and never above measured. Ratchet after CI lavapipe baseline
+# is confirmed; update together with the measured values above.
+overall=89
+wgmesh-core=92
+wgmesh-cpu=91
+wgmesh-gpu=90
+wgmesh-uv=78
+wgmesh=86
+wgmesh-io=78
+wgmesh-cli=92
+wgmesh-gpu-testkit=84

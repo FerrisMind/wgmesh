@@ -1,0 +1,37 @@
+name: Perf gate (stable runner)
+
+# Manual-only workflow for the 10% performance gate (plan D2/D5). It never runs
+# on push or pull_request. Hardware coverage is conditional: the job is guarded
+# at job level by vars.WGMESH_PERF_RUNNER, so an unset variable skips the job
+# before any runner is requested (skipped jobs report success). See
+# scripts/ci/perf_gate.sh for record/compare semantics.
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "record saves the perf baseline; compare gates regressions at 10%"
+        required: true
+        default: compare
+        type: choice
+        options:
+          - record
+          - compare
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  perf-gate:
+    if: ${{ vars.WGMESH_PERF_RUNNER != '' }}
+    name: perf gate (${{ inputs.mode }})
+    runs-on: ${{ vars.WGMESH_PERF_RUNNER }}
+    timeout-minutes: 240
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions-rust-lang/setup-rust-toolchain@v2
+      - name: Run stable perf gate
+        run: bash scripts/ci/perf_gate.sh ${{ inputs.mode }}

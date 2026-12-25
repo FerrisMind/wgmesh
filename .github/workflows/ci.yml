@@ -1,0 +1,143 @@
+name: CI
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  fmt:
+    name: fmt
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions-rust-lang/setup-rust-toolchain@v2
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+  clippy:
+    name: clippy
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions-rust-lang/setup-rust-toolchain@v2
+      - name: Clippy (workspace, all targets and features, warnings denied)
+        run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
+
+  docs:
+    name: docs and doctests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions-rust-lang/setup-rust-toolchain@v2
+      - name: Build rustdoc with warnings denied
+        run: RUSTDOCFLAGS="-D warnings" cargo doc --workspace --all-features --no-deps --locked
+      - name: Run doctests
+        run: cargo test --workspace --all-features --doc --locked
+
+  feature-matrix:
+    name: feature matrix
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions-rust-lang/setup-rust-toolchain@v2
+      - name: Run feature matrix
+        run: bash scripts/ci/feature_matrix.sh
+
+  hygiene:
+    name: hygiene
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions-rust-lang/setup-rust-toolchain@v2
+      - name: Run hygiene checks
+        run: bash scripts/ci/check_hygiene.sh
+
+  bench:
+    name: bench compile and smoke
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions-rust-lang/setup-rust-toolchain@v2
+      # Criterion targets wgmesh-gpu::primitives and wgmesh::stages (Task 2).
+      - name: Compile benchmarks
+        run: cargo bench --workspace --all-features --no-run --locked
+      - name: Smoke-run benchmarks once (Criterion --test, no measurement)
+        run: WGMESH_BENCH_SMOKE=1 cargo bench --workspace --all-features --locked -- --test
+
+  coverage:
+    name: coverage
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    env:
+      # Run GPU tests on Mesa lavapipe (software Vulkan fallback) so GPU code
+      # executes and WGMESH_REQUIRE_GPU fails closed if no adapter is found.
+      WGMESH_TEST_BACKEND: vulkan
+      WGMESH_TEST_ADAPTER: llvmpipe
+      WGMESH_REQUIRE_GPU: "1"
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions-rust-lang/setup-rust-toolchain@v2
+      - name: Install Mesa lavapipe, Vulkan tools and libclang/LLVM
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            mesa-vulkan-drivers vulkan-tools libclang-dev clang llvm
+          ICD="$(ls /usr/share/vulkan/icd.d/lvp_icd*.json | head -1)"
+          test -f "$ICD"
+          echo "VK_DRIVER_FILES=$ICD" >> "$GITHUB_ENV"
+          echo "VK_ICD_FILENAMES=$ICD" >> "$GITHUB_ENV"
+          LIBCLANG_LIBDIR="$(llvm-config --libdir 2>/dev/null || echo /usr/lib/llvm-18/lib)"
+          test -d "$LIBCLANG_LIBDIR"
+          echo "LIBCLANG_PATH=$LIBCLANG_LIBDIR" >> "$GITHUB_ENV"
+          vulkaninfo --summary
+      - name: Install cargo-llvm-cov 0.9.4
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-llvm-cov@0.9.4
+      - name: Run coverage report and threshold gate
+        run: bash scripts/ci/coverage.sh
+      - name: Upload coverage artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: coverage
+          path: target/coverage/
+          if-no-files-found: warn
+
+  perf-report:
+    # Hosted perf run is report-only: uploads Criterion output, never gates.
+    # Criterion targets: wgmesh-gpu::primitives and wgmesh::stages (Task 2).
+    name: perf report (hosted, report-only)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions-rust-lang/setup-rust-toolchain@v2
+      - name: Run hosted perf report
+        env:
+          WGMESH_BENCH_SIZES: "5000,50000"
+        run: cargo bench --workspace --all-features --locked -- --noplot --warm-up-time 1 --measurement-time 3 --sample-size 10
+      - name: Upload perf report artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: perf-report
+          path: target/criterion/
+          if-no-files-found: warn
