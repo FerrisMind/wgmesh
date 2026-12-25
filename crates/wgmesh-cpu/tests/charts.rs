@@ -151,7 +151,10 @@ fn tetra() -> MeshData {
 }
 
 fn grid() -> MeshData {
-    let side = 3usize;
+    grid_side(3)
+}
+
+fn grid_side(side: usize) -> MeshData {
     let mut positions = Vec::new();
     for y in 0..side {
         for x in 0..side {
@@ -772,6 +775,31 @@ fn grid_invariants_and_determinism() {
     assert_eq!(first.num_faces(), 8);
     assert!(first.chart_count() >= 1 && first.chart_count() <= 8);
     assert_consistent(&first);
+}
+
+#[test]
+fn parallel_charts_match_single_thread() {
+    let data = grid_side(24);
+    let options = ComputeChartsOptions::default();
+    let single = rayon::ThreadPoolBuilder::new()
+        .num_threads(1)
+        .build()
+        .expect("single-thread pool");
+    let four = rayon::ThreadPoolBuilder::new()
+        .num_threads(4)
+        .build()
+        .expect("four-thread pool");
+    let serial = single
+        .install(|| compute_charts(&data, &options))
+        .expect("serial charts");
+    let parallel = four
+        .install(|| compute_charts(&data, &options))
+        .expect("parallel charts");
+    assert_eq!(serial, parallel);
+    let repeat = four
+        .install(|| compute_charts(&data, &options))
+        .expect("repeat charts");
+    assert_eq!(parallel, repeat);
 }
 
 #[test]

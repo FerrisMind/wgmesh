@@ -22,6 +22,7 @@
 //! term is skipped when `new_area` is not finite or not positive, and
 //! propagation stores the signed `min_eid = -1` sentinel as `0xFFFF_FFFF`.
 
+use rayon::prelude::*;
 use wgmesh_core::cu_math::rsqrtf;
 use wgmesh_core::{
     ChartData, ComputeChartsOptions, MeshData, Result, WgMeshError, connectivity, geometry,
@@ -104,10 +105,10 @@ pub fn compute_charts(data: &MeshData, options: &ComputeChartsOptions) -> Result
                     break;
                 }
                 let next_count = compress_ranks(&mut chart_map);
-                let mut next_chart_ids = vec![0u32; face_count];
-                for (face, &old_chart) in chart_ids.iter().enumerate() {
-                    next_chart_ids[face] = chart_map[old_chart as usize];
-                }
+                let next_chart_ids: Vec<u32> = chart_ids
+                    .par_iter()
+                    .map(|&old_chart| chart_map[old_chart as usize])
+                    .collect();
                 chart_ids = next_chart_ids;
                 chart_count = next_count;
             }
@@ -475,18 +476,19 @@ fn build_chart_adjacency(
     chart_count: u32,
     manifold_face_adj: &[[u32; 2]],
 ) -> Option<ChartAdjacency> {
-    let mut entries: Vec<(u32, u32, f32)> = Vec::with_capacity(manifold_face_adj.len());
-    for &[f0, f1] in manifold_face_adj {
-        let c0 = chart_ids[f0 as usize];
-        let c1 = chart_ids[f1 as usize];
-        if c0 == c1 {
-            entries.push((u32::MAX, u32::MAX, 0.0));
-            continue;
-        }
-        let (key0, key1) = if c0 < c1 { (c0, c1) } else { (c1, c0) };
-        let length = common_edge_length(positions, faces[f0 as usize], faces[f1 as usize]);
-        entries.push((key0, key1, length));
-    }
+    let mut entries: Vec<(u32, u32, f32)> = manifold_face_adj
+        .par_iter()
+        .map(|&[f0, f1]| {
+            let c0 = chart_ids[f0 as usize];
+            let c1 = chart_ids[f1 as usize];
+            if c0 == c1 {
+                return (u32::MAX, u32::MAX, 0.0);
+            }
+            let (key0, key1) = if c0 < c1 { (c0, c1) } else { (c1, c0) };
+            let length = common_edge_length(positions, faces[f0 as usize], faces[f1 as usize]);
+            (key0, key1, length)
+        })
+        .collect();
     entries.sort_by_key(|&(key0, key1, _)| (key0, key1));
 
     let mut pairs = Vec::new();
@@ -539,15 +541,18 @@ fn build_chart_adjacency(
     }
 
     let mut perimeters = vec![0.0_f32; chart_capacity];
-    for (chart, perimeter) in perimeters.iter_mut().enumerate() {
-        let start = row_offsets[chart] as usize;
-        let end = row_offsets[chart + 1] as usize;
-        let mut sum = 0.0_f32;
-        for &edge_id in &row_edges[start..end] {
-            sum += pairs[edge_id as usize].length;
-        }
-        *perimeter = sum;
-    }
+    perimeters
+        .par_iter_mut()
+        .enumerate()
+        .for_each(|(chart, perimeter)| {
+            let start = row_offsets[chart] as usize;
+            let end = row_offsets[chart + 1] as usize;
+            let mut sum = 0.0_f32;
+            for &edge_id in &row_edges[start..end] {
+                sum += pairs[edge_id as usize].length;
+            }
+            *perimeter = sum;
+        });
 
     Some(ChartAdjacency {
         pairs,
@@ -576,31 +581,37 @@ fn compute_chart_cones(
         chart_face_offsets[chart + 1] += chart_face_offsets[chart];
     }
 
-    let mut axes = vec![[0.0_f32; 3]; chart_capacity];
-    let mut half_angles = vec![0.0_f32; chart_capacity];
-    let mut areas = vec![0.0_f32; chart_capacity];
-    for chart in 0..chart_capacity {
-        let start = chart_face_offsets[chart];
-        let end = chart_face_offsets[chart + 1];
-        let row_len = end - start;
-        let sum_area = cub_segment_sum(start, row_len, |index| {
-            face_areas[face_order[start + index] as usize]
-        });
-        let sum_normal = cub_segment_sum(start, row_len, |index| {
-            face_normals[face_order[start + index] as usize]
-        });
-        let axis = normalize_div(sum_normal);
-        let mut half_angle = 0.0_f32;
-        for &face in &face_order[start..end] {
-            let face = face as usize;
-            let deviation = acos_clamped(dot3(axis, face_normals[face]));
-            if deviation > half_angle {
-                half_angle = deviation;
+    let rows: Vec<([f32; 3], f32, f32)> = (0..chart_capacity)
+        .into_par_iter()
+        .map(|chart| {
+            let start = chart_face_offsets[chart];
+            let end = chart_face_offsets[chart + 1];
+            let row_len = end - start;
+            let sum_area = cub_segment_sum(start, row_len, |index| {
+                face_areas[face_order[start + index] as usize]
+            });
+            let sum_normal = cub_segment_sum(start, row_len, |index| {
+                face_normals[face_order[start + index] as usize]
+            });
+            let axis = normalize_div(sum_normal);
+            let mut half_angle = 0.0_f32;
+            for &face in &face_order[start..end] {
+                let face = face as usize;
+                let deviation = acos_clamped(dot3(axis, face_normals[face]));
+                if deviation > half_angle {
+                    half_angle = deviation;
+                }
             }
-        }
-        axes[chart] = axis;
-        half_angles[chart] = half_angle;
-        areas[chart] = sum_area;
+            (axis, half_angle, sum_area)
+        })
+        .collect();
+    let mut axes = Vec::with_capacity(chart_capacity);
+    let mut half_angles = Vec::with_capacity(chart_capacity);
+    let mut areas = Vec::with_capacity(chart_capacity);
+    for (axis, half_angle, area) in rows {
+        axes.push(axis);
+        half_angles.push(half_angle);
+        areas.push(area);
     }
 
     ChartCones {
@@ -618,7 +629,7 @@ fn compute_costs(
 ) -> Vec<f32> {
     adjacency
         .pairs
-        .iter()
+        .par_iter()
         .map(|pair| {
             let c0 = pair.c0 as usize;
             let c1 = pair.c1 as usize;
@@ -648,21 +659,24 @@ fn compute_costs(
 fn propagate_costs(adjacency: &ChartAdjacency, costs: &[f32], chart_count: u32) -> Vec<(u32, u32)> {
     let chart_capacity = chart_count as usize;
     let mut propagated = vec![(f32::MAX.to_bits(), u32::MAX); chart_capacity];
-    for chart in 0..chart_capacity {
-        let start = adjacency.row_offsets[chart] as usize;
-        let end = adjacency.row_offsets[chart + 1] as usize;
-        let mut min_cost = f32::MAX;
-        let mut min_eid = -1i32;
-        for &edge_id in &adjacency.row_edges[start..end] {
-            let cost = costs[edge_id as usize];
-            let signed_eid = edge_id as i32;
-            if cost < min_cost || (cost == min_cost && signed_eid < min_eid) {
-                min_cost = cost;
-                min_eid = signed_eid;
+    propagated
+        .par_iter_mut()
+        .enumerate()
+        .for_each(|(chart, slot)| {
+            let start = adjacency.row_offsets[chart] as usize;
+            let end = adjacency.row_offsets[chart + 1] as usize;
+            let mut min_cost = f32::MAX;
+            let mut min_eid = -1i32;
+            for &edge_id in &adjacency.row_edges[start..end] {
+                let cost = costs[edge_id as usize];
+                let signed_eid = edge_id as i32;
+                if cost < min_cost || (cost == min_cost && signed_eid < min_eid) {
+                    min_cost = cost;
+                    min_eid = signed_eid;
+                }
             }
-        }
-        propagated[chart] = (min_cost.to_bits(), min_eid as u32);
-    }
+            *slot = (min_cost.to_bits(), min_eid as u32);
+        });
     propagated
 }
 
@@ -737,74 +751,75 @@ fn refine_charts(
     let edges = connectivity.edges();
     let face2edge = connectivity.face2edge();
     let edge2face = connectivity.edge2face();
-    let mut next_chart_ids = vec![0u32; face_count];
-    for face in 0..face_count {
-        let current_chart = chart_ids[face];
-        let normal = face_normals[face];
-        let mut candidates = [0u32; 4];
-        let mut smooth_scores = [0.0_f32; 4];
-        candidates[0] = current_chart;
-        let mut candidate_count = 1usize;
-        for &edge_id in &face2edge[face] {
-            let [v0, v1] = edges[edge_id as usize];
-            let p0 = positions[v0 as usize];
-            let p1 = positions[v1 as usize];
-            let edge_length = length3(p1[0] - p0[0], p1[1] - p0[1], p1[2] - p0[2]);
-            let Some(row) = edge2face.row(edge_id as usize) else {
-                continue;
-            };
-            for &neighbor in row {
-                let neighbor_face = neighbor as usize;
-                if neighbor_face == face {
+    (0..face_count)
+        .into_par_iter()
+        .map(|face| {
+            let current_chart = chart_ids[face];
+            let normal = face_normals[face];
+            let mut candidates = [0u32; 4];
+            let mut smooth_scores = [0.0_f32; 4];
+            candidates[0] = current_chart;
+            let mut candidate_count = 1usize;
+            for &edge_id in &face2edge[face] {
+                let [v0, v1] = edges[edge_id as usize];
+                let p0 = positions[v0 as usize];
+                let p1 = positions[v1 as usize];
+                let edge_length = length3(p1[0] - p0[0], p1[1] - p0[1], p1[2] - p0[2]);
+                let Some(row) = edge2face.row(edge_id as usize) else {
                     continue;
-                }
-                let neighbor_chart = chart_ids[neighbor_face];
-                let mut slot = None;
-                for (candidate_index, &candidate) in
-                    candidates[..candidate_count].iter().enumerate()
-                {
-                    if candidate == neighbor_chart {
-                        slot = Some(candidate_index);
-                        break;
+                };
+                for &neighbor in row {
+                    let neighbor_face = neighbor as usize;
+                    if neighbor_face == face {
+                        continue;
+                    }
+                    let neighbor_chart = chart_ids[neighbor_face];
+                    let mut slot = None;
+                    for (candidate_index, &candidate) in
+                        candidates[..candidate_count].iter().enumerate()
+                    {
+                        if candidate == neighbor_chart {
+                            slot = Some(candidate_index);
+                            break;
+                        }
+                    }
+                    if slot.is_none() && candidate_count < 4 {
+                        let new_slot = candidate_count;
+                        candidate_count += 1;
+                        candidates[new_slot] = neighbor_chart;
+                        smooth_scores[new_slot] = 0.0_f32;
+                        slot = Some(new_slot);
+                    }
+                    if let Some(candidate_index) = slot {
+                        smooth_scores[candidate_index] += edge_length;
                     }
                 }
-                if slot.is_none() && candidate_count < 4 {
-                    let new_slot = candidate_count;
-                    candidate_count += 1;
-                    candidates[new_slot] = neighbor_chart;
-                    smooth_scores[new_slot] = 0.0_f32;
-                    slot = Some(new_slot);
-                }
-                if let Some(candidate_index) = slot {
-                    smooth_scores[candidate_index] += edge_length;
-                }
             }
-        }
 
-        let mut best_chart = current_chart;
-        let mut best_total = -1e9_f32;
-        for index in 0..candidate_count {
-            let candidate = candidates[index];
-            let axis = cones.axes[candidate as usize];
-            let geo_similarity = dot3(axis, normal);
-            if geo_similarity <= 0.0 {
-                continue;
+            let mut best_chart = current_chart;
+            let mut best_total = -1e9_f32;
+            for index in 0..candidate_count {
+                let candidate = candidates[index];
+                let axis = cones.axes[candidate as usize];
+                let geo_similarity = dot3(axis, normal);
+                if geo_similarity <= 0.0 {
+                    continue;
+                }
+                let total = smooth_scores[index].mul_add(smooth_strength, geo_similarity);
+                if candidate == current_chart && best_total == -1e9 {
+                    best_total = total;
+                    best_chart = candidate;
+                }
+                let diff = total - best_total;
+                let epsilon = 1e-5_f32;
+                if diff > epsilon || (diff.abs() <= epsilon && candidate < best_chart) {
+                    best_total = total;
+                    best_chart = candidate;
+                }
             }
-            let total = smooth_scores[index].mul_add(smooth_strength, geo_similarity);
-            if candidate == current_chart && best_total == -1e9 {
-                best_total = total;
-                best_chart = candidate;
-            }
-            let diff = total - best_total;
-            let epsilon = 1e-5_f32;
-            if diff > epsilon || (diff.abs() <= epsilon && candidate < best_chart) {
-                best_total = total;
-                best_chart = candidate;
-            }
-        }
-        next_chart_ids[face] = best_chart;
-    }
-    next_chart_ids
+            best_chart
+        })
+        .collect()
 }
 
 fn find_root(parent: &[u32], element: u32) -> u32 {
