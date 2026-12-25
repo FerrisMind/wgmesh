@@ -55,12 +55,12 @@ if ! awk -v t="$threshold" 'BEGIN { exit !(t ~ /^-?[0-9]+([.][0-9]+)?([eE][+-]?[
 fi
 
 if [ "$mode" = "record" ]; then
-    cargo bench --workspace --all-features --locked -- --noplot --save-baseline "$baseline"
+    cargo bench --workspace --all-features --locked --bench primitives --bench stages -- --noplot --save-baseline "$baseline"
     printf 'perf_gate: recorded baseline %s\n' "$baseline"
     exit 0
 fi
 
-cargo bench --workspace --all-features --locked -- --noplot --baseline "$baseline" --baseline-lenient
+cargo bench --workspace --all-features --locked --bench primitives --bench stages -- --noplot --baseline "$baseline" --baseline-lenient
 
 if [ ! -d "$criterion_root" ]; then
     printf 'perf_gate: criterion output directory not found: %s\n' "$criterion_root" >&2

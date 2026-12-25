@@ -28,6 +28,11 @@ pub use common::{
     populate_caches, square, tetra, torus,
 };
 
+/// Returns `true` when the test matrix selector explicitly disables adapters.
+pub fn test_backend_disabled() -> bool {
+    matches!(common::test_selection(), Ok((backends, _)) if backends.is_empty())
+}
+
 /// Directory containing the committed reference fixtures and goldens.
 pub const FIXTURES_DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/cumesh");
 

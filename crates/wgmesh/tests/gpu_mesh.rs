@@ -54,8 +54,10 @@ fn assert_gpu_stats(ctx: &GpuContext, stats: &OpStats, label: &str, expect_work:
             stats.stages()
         );
     }
+    // Matches parity_common's GPU operation bound and tolerates the
+    // instrumentation overhead of coverage builds.
     assert!(
-        stats.elapsed() <= Duration::from_secs(60),
+        stats.elapsed() <= Duration::from_secs(120),
         "{label}: elapsed {:?}",
         stats.elapsed()
     );

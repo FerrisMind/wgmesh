@@ -66,41 +66,12 @@ jobs:
         run: bash scripts/ci/run_cpu_matrix.sh
         env:
           WGMESH_XATLAS_STRICT_GAZEBO: ${{ matrix.strict_gazebo }}
+          WGMESH_TEST_BACKEND: none
       - name: Run compile-time API contract tests
         run: cargo test -p wgmesh --all-features --locked --test api_contract
         env:
           WGMESH_XATLAS_STRICT_GAZEBO: ${{ matrix.strict_gazebo }}
-
-  windows-dx12-warp:
-    # Software/fallback DX12 via WARP on hosted Windows; this is NOT hardware
-    # DX12 coverage. Hardware DX12 is covered only by the guarded
-    # hardware-windows self-hosted job below.
-    name: windows DX12 WARP (software fallback)
-    runs-on: windows-2025
-    timeout-minutes: 120
-    env:
-      WGMESH_TEST_BACKEND: dx12
-      WGMESH_TEST_ADAPTER: "Microsoft Basic Render Driver"
-      WGMESH_REQUIRE_GPU: "1"
-      WGMESH_XATLAS_STRICT_GAZEBO: "1"
-    steps:
-      - uses: actions/checkout@v7
-      - uses: actions-rust-lang/setup-rust-toolchain@v2
-      - name: Verify LLVM libclang (Windows)
-        shell: pwsh
-        run: |
-          $candidates = @(
-            (Join-Path $env:ProgramFiles 'LLVM\bin\libclang.dll')
-            (Join-Path $env:ProgramFiles 'LLVM\lib\libclang.dll')
-          )
-          $libclang = $candidates | Where-Object { Test-Path -Path $_ -PathType Leaf } | Select-Object -First 1
-          if (-not $libclang) {
-            throw "libclang.dll not found under $(Join-Path $env:ProgramFiles 'LLVM') (checked bin and lib)"
-          }
-          $libdir = Split-Path -Parent $libclang
-          "LIBCLANG_PATH=$libdir" | Out-File -FilePath $env:GITHUB_ENV -Append
-      - name: Run GPU matrix (DX12 WARP software adapter)
-        run: bash scripts/ci/run_gpu_matrix.sh
+          WGMESH_TEST_BACKEND: none
 
   windows-vulkan-lavapipe:
     # Software/fallback Vulkan via Mesa lavapipe on hosted Windows; this is NOT

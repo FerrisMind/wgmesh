@@ -174,7 +174,7 @@ flags use truthy semantics: any value other than `0` or `false`
 
 | Variable | Effect |
 |---|---|
-| `WGMESH_TEST_BACKEND` | Test/benchmark backend mask: `vulkan`, `dx12`, `metal`, `primary`, or a comma-separated list (case-insensitive). Unset or blank means `wgpu::Backends::PRIMARY`. Does not affect the CLI binary. |
+| `WGMESH_TEST_BACKEND` | Test/benchmark backend mask: `vulkan`, `dx12`, `metal`, `primary`, `none`, or a comma-separated list of the backend names (case-insensitive). Unset or blank means `wgpu::Backends::PRIMARY`. `none` disables adapter selection (empty mask, so GPU-dependent tests explicitly skip and cannot be combined with backend names). Does not affect the CLI binary. |
 | `WGMESH_TEST_ADAPTER` | Case-insensitive adapter-name substring filter. When set, exactly one adapter must match; selection fails closed instead of falling back to CPU. Blank means no filter. |
 | `WGMESH_REQUIRE_GPU` | When truthy, GPU tests fail instead of explicitly skipping when no adapter/backend is available, the device is lost, or Auto would fall back to CPU. Without it, GPU tests print an explicit skip reason. |
 | `WGMESH_REQUIRE_BUNNY` | When truthy, bunny-fixture tests fail instead of skipping when the Stanford bunny file is absent. Without it, bunny-fixture tests print an explicit skip reason when the file is absent; the heavy parity golden test is also `#[ignore]` and requires `--ignored`. |
@@ -245,6 +245,13 @@ WGMESH_TEST_BACKEND=dx12 bash scripts/ci/run_gpu_matrix.sh
 Tests are kept in `crates/<crate>/tests/` and `src/<module>/tests.rs` (or
 `src/<module>/tests/*.rs`); production files only declare test modules.
 
+Golden parity: vertices, faces, vmaps, chart partitions and GPU-vs-CPU UV
+output are compared bit-for-bit. Reference-golden UV coordinates are bit-exact
+on Windows MSVC (the recorded golden toolchain); other host toolchains compile
+the xatlas C++ dependency against a different libm, whose last-bit trig
+differences allow at most one float32 ULP per UV coordinate, with any larger
+difference failing.
+
 ## Benchmarks and performance gate
 
 Two Criterion benchmark targets cover primitives and pipeline stages. They use
@@ -270,14 +277,18 @@ Size controls:
 
 ```bash
 # Compile all benchmark targets without running them
-cargo bench --workspace --all-features --no-run --locked
+cargo bench --workspace --all-features --no-run --locked --bench primitives --bench stages
 
 # Quick smoke: run each benchmark once without measuring
-WGMESH_BENCH_SMOKE=1 cargo bench --workspace --all-features --locked -- --test
+WGMESH_BENCH_SMOKE=1 cargo bench --workspace --all-features --locked --bench primitives --bench stages -- --test
 
 # Local measurement (optionally with a fast size override)
-cargo bench --workspace --all-features --locked -- --noplot
+cargo bench --workspace --all-features --locked --bench primitives --bench stages -- --noplot
 ```
+
+Explicit `--bench primitives --bench stages` target selection is required:
+`cargo bench --workspace` otherwise also runs library unit-test harnesses,
+whose libtest runner rejects Criterion flags such as `--noplot`.
 
 Metadata artifacts are written under the Criterion directory of the Cargo
 target directory (`target/criterion/` by default):
@@ -352,7 +363,10 @@ margin). CI enforces the same floors on Ubuntu 24.04 with Mesa lavapipe;
 confirm or re-calibrate from the first CI artifact if platform coverage
 differs, then ratchet upward. Spec targets are roughly 80% overall, 80-90%
 for GPU modules/shader glue and 70-80% for Rust glue/integration; 100% is not
-a goal. The raw calibration artifacts (`cov.json`, `lcov.info`,
+a goal. A local verification rerun of `scripts/ci/coverage.sh` on Windows
+MSVC with Rust 1.100.0, `--all-features` and a hardware RX 570 Vulkan adapter
+measured overall 92.39% (22718/24588 lines) with every per-crate floor
+passing. The raw artifacts from that run (`cov.json`, `lcov.info`,
 `coverage-by-crate.tsv`, `gate.txt`) are retained in the external M5
 verification artifacts. By default `cargo-llvm-cov` excludes test files, so
 the report measures production code.
@@ -383,8 +397,7 @@ Hosted GPU cells use software or virtual adapters and are labeled
 
 | Job | Runner | Backend / adapter | Kind | Notes |
 |---|---|---|---|---|
-| `cpu` | `windows-2025`, `ubuntu-24.04`, `macos-15` | CPU | Hosted | `run_cpu_matrix.sh` then `api_contract`; Windows sets `WGMESH_XATLAS_STRICT_GAZEBO=1` |
-| `windows-dx12-warp` | `windows-2025` | DX12 / `Microsoft Basic Render Driver` | Hosted software/fallback | D3D12 WARP; strict gazebo |
+| `cpu` | `windows-2025`, `ubuntu-24.04`, `macos-15` | CPU | Hosted | `run_cpu_matrix.sh` then `api_contract`; sets `WGMESH_TEST_BACKEND=none` so GPU-dependent tests explicitly skip even when a software adapter exists; Windows sets `WGMESH_XATLAS_STRICT_GAZEBO=1` |
 | `windows-vulkan-lavapipe` | `windows-2025` | Vulkan / `llvmpipe` | Hosted software/fallback | Vulkan runtime and lavapipe installed; strict gazebo |
 | `linux-lavapipe` | `ubuntu-24.04` | Vulkan / `llvmpipe` | Hosted software/fallback | Mesa lavapipe; same environment as coverage |
 | `macos-metal` | `macos-15` | Metal, no adapter filter | Hosted, fail-closed | Hosted arm64 is expected to expose a paravirtual Metal device, but this is unverified until the first CI run; the job fails closed (no `continue-on-error`) if no adapter is available or tests fail |
@@ -395,9 +408,12 @@ Hosted GPU cells use software or virtual adapters and are labeled
 All GPU jobs run `bash scripts/ci/run_gpu_matrix.sh` with
 `WGMESH_REQUIRE_GPU=1` (the script also exports it and
 `WGMESH_REQUIRE_CLI=1`) so a missing adapter, unsupported backend or silent
-fallback fails the job. The hosted Windows WARP/lavapipe jobs are D3D12 WARP
-and Mesa lavapipe software paths; the Ubuntu job is Mesa lavapipe; none is
-hardware DX12/Vulkan coverage. Hardware coverage is conditional on registering
+fallback fails the job. The hosted Windows and Ubuntu lavapipe jobs are Mesa
+lavapipe software paths; neither is hardware DX12/Vulkan coverage. Hosted
+Windows DX12 WARP (`Microsoft Basic Render Driver`) was removed after it timed
+out or crashed (`STATUS_HEAP_CORRUPTION`) while executing the exact-math
+`mesh_geometry` compute shader; hardware DX12 remains covered only by the
+guarded `hardware-windows` job. Hardware coverage is conditional on registering
 self-hosted runners in the repository variables
 `WGMESH_GPU_WINDOWS_RUNNER`, `WGMESH_GPU_LINUX_RUNNER` and
 `WGMESH_GPU_MACOS_RUNNER`. Each optional job has its own job-level `if:`

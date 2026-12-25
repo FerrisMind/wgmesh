@@ -2,7 +2,15 @@
 //!
 //! The committed golden fixture was generated from the reference
 //! implementation; these tests read JSON only and never invoke external
-//! runtimes. Expected arrays are compared with exact float bits. Documented
+//! runtimes. Cleanup, chart and UV topology/mapping arrays (vertices, faces,
+//! vmaps and chart partitions) are compared bit-for-bit. The reference host
+//! build compiles xatlas with the host C++ compiler, so reference-golden UV
+//! coordinates flow through the host libm (`atan2f`, `cosf`, `sinf`, `acosf`,
+//! `sqrtf`); GCC and Clang on Linux can differ from the MSVC-generated golden
+//! by one ULP. Reference-golden UV coordinates therefore stay bit-exact on
+//! Windows MSVC (the golden toolchain recorded in the fixture provenance) and
+//! allow at most one float32 ULP per coordinate on other targets; any larger
+//! difference fails. GPU-vs-CPU UV output remains bit-exact. Documented
 //! reference exceptions (the uninitialized `fill_holes` centroid z, the
 //! repeated-index face kept by `fill_holes`, runtime launch error entries,
 //! and the zero-area face normal robust extension) are encoded explicitly;
@@ -24,7 +32,21 @@ use wgmesh::{
     OpStats, PackOptions, RemoveDegenerateOptions,
 };
 #[cfg(feature = "xatlas")]
-use wgmesh::{UvUnwrapOptions, UvUnwrapResult};
+use wgmesh::{UvUnwrapData, UvUnwrapOptions, UvUnwrapResult};
+
+/// Maximum ULP distance allowed between an xatlas-produced UV coordinate and
+/// its reference golden.
+///
+/// The golden was generated with MSVC on Windows (fixture provenance), so the
+/// MSVC build keeps exact bit comparison. Other host toolchains link a
+/// different libm for xatlas' `atan2f`/`cosf`/`sinf`/`acosf`/`sqrtf` calls,
+/// which can change the last bit of packed UV coordinates.
+#[cfg(feature = "xatlas")]
+const UV_GOLDEN_MAX_ULP: u64 = if cfg!(all(target_os = "windows", target_env = "msvc")) {
+    0
+} else {
+    1
+};
 
 const M4_GOLDENS_PATH: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
@@ -224,8 +246,33 @@ fn position_diffs(actual: &[[f32; 3]], expected: &[[f32; 3]], label: &str) -> Ve
     diffs
 }
 
+/// Maps a finite `f32` to a monotonic integer so ULP distances work across
+/// the sign boundary (`-0.0` and `+0.0` differ by one ULP rather than matching).
 #[cfg(feature = "xatlas")]
-fn uv_coord_diffs(actual: &[[f32; 2]], expected: &[[f32; 2]], label: &str) -> Vec<String> {
+fn ordered_float_bits(value: f32) -> i64 {
+    let bits = value.to_bits() as i32;
+    let ordered = if bits < 0 { bits ^ i32::MAX } else { bits };
+    i64::from(ordered)
+}
+
+/// Returns the ULP distance between two `f32` values, or `u64::MAX` when
+/// either value is NaN.
+#[cfg(feature = "xatlas")]
+fn ulp_distance(a: f32, b: f32) -> u64 {
+    if a.is_nan() || b.is_nan() {
+        u64::MAX
+    } else {
+        ordered_float_bits(a).abs_diff(ordered_float_bits(b))
+    }
+}
+
+#[cfg(feature = "xatlas")]
+fn uv_coord_diffs_with_limit(
+    actual: &[[f32; 2]],
+    expected: &[[f32; 2]],
+    max_ulp: u64,
+    label: &str,
+) -> Vec<String> {
     let mut diffs = Vec::new();
     if actual.len() != expected.len() {
         diffs.push(format!(
@@ -238,13 +285,16 @@ fn uv_coord_diffs(actual: &[[f32; 2]], expected: &[[f32; 2]], label: &str) -> Ve
     let mut differing = 0usize;
     let mut first = None;
     let mut max_abs_diff = 0.0_f32;
+    let mut max_ulp_diff = 0_u64;
     for index in 0..common {
         let mut row_differs = false;
         for coordinate in 0..2 {
             let a = actual[index][coordinate];
             let b = expected[index][coordinate];
             max_abs_diff = max_abs_diff.max((a - b).abs());
-            if a.to_bits() != b.to_bits() {
+            let ulp = ulp_distance(a, b);
+            max_ulp_diff = max_ulp_diff.max(ulp);
+            if ulp > max_ulp {
                 row_differs = true;
             }
         }
@@ -256,11 +306,50 @@ fn uv_coord_diffs(actual: &[[f32; 2]], expected: &[[f32; 2]], label: &str) -> Ve
         }
     }
     if let Some((index, wg, cu)) = first {
+        let bound = if max_ulp == 0 {
+            "bit-exact".to_string()
+        } else {
+            format!("within {max_ulp} ULP")
+        };
         diffs.push(format!(
-            "{label}: {differing}/{common} uv rows differ in float bits (max abs diff {max_abs_diff}); first uv[{index}] wg={wg:?} cu={cu:?}"
+            "{label}: {differing}/{common} uv rows outside golden bound ({bound}; max {max_ulp_diff} ULP, max abs diff {max_abs_diff}); first uv[{index}] wg={wg:?} cu={cu:?}"
         ));
     }
     diffs
+}
+
+#[cfg(feature = "xatlas")]
+fn uv_coord_diffs(actual: &[[f32; 2]], expected: &[[f32; 2]], label: &str) -> Vec<String> {
+    uv_coord_diffs_with_limit(actual, expected, UV_GOLDEN_MAX_ULP, label)
+}
+
+#[cfg(feature = "xatlas")]
+fn float_rows_bitwise_eq<const N: usize>(left: &[[f32; N]], right: &[[f32; N]]) -> bool {
+    left.len() == right.len()
+        && left.iter().zip(right).all(|(left, right)| {
+            left.iter()
+                .zip(right)
+                .all(|(left, right)| left.to_bits() == right.to_bits())
+        })
+}
+
+#[cfg(feature = "xatlas")]
+fn gpu_cpu_parity_diffs(gpu: &UvUnwrapResult, cpu: &UvUnwrapResult, label: &str) -> Vec<String> {
+    if float_rows_bitwise_eq(gpu.vertices(), cpu.vertices())
+        && gpu.faces() == cpu.faces()
+        && float_rows_bitwise_eq(gpu.uvs(), cpu.uvs())
+        && gpu.vmapping() == cpu.vmapping()
+    {
+        Vec::new()
+    } else {
+        vec![format!(
+            "{label}: GPU output differs from CPU (GPU v/f={}/{}, CPU v/f={}/{})",
+            gpu.vertices().len(),
+            gpu.faces().len(),
+            cpu.vertices().len(),
+            cpu.faces().len()
+        )]
+    }
 }
 
 fn face_diffs(actual: &[[u32; 3]], expected: &[[u32; 3]], label: &str) -> Vec<String> {
@@ -1925,26 +2014,77 @@ fn uv_output_exact_cpu_and_gpu() {
                 "{label}: chart count matches cache"
             );
             diffs.extend(uv_result_diffs(&gpu_result, entry, &label));
-            if gpu_result.vertices() != cpu_result.vertices()
-                || gpu_result.faces() != cpu_result.faces()
-                || gpu_result.uvs() != cpu_result.uvs()
-                || gpu_result.vmapping() != cpu_result.vmapping()
-            {
-                diffs.push(format!(
-                    "{label}: GPU output differs from CPU (GPU v/f={}/{}, CPU v/f={}/{})",
-                    gpu_result.vertices().len(),
-                    gpu_result.faces().len(),
-                    cpu_result.vertices().len(),
-                    cpu_result.faces().len()
-                ));
-            }
+            diffs.extend(gpu_cpu_parity_diffs(&gpu_result, &cpu_result, &label));
         }
     }
     assert!(
         diffs.is_empty(),
-        "UV output exact mismatches:\n{}",
+        "UV output mismatches:\n{}",
         diffs.join("\n")
     );
+}
+
+#[cfg(feature = "xatlas")]
+fn result_with_uvs(uvs: Vec<[f32; 2]>) -> UvUnwrapResult {
+    let vertices = vec![[0.0_f32, 0.0, 0.0]; uvs.len()];
+    let vmapping = Some((0..uvs.len() as u32).collect());
+    let data = UvUnwrapData::new(vertices, Vec::new(), uvs, vmapping, 0, 64, 64)
+        .expect("valid synthetic uv data");
+    let stats = OpStats::new(Backend::Cpu, None, 1, 0, std::time::Duration::ZERO);
+    UvUnwrapResult::new(data, stats)
+}
+
+#[cfg(feature = "xatlas")]
+fn next_float_up(value: f32, steps: u32) -> f32 {
+    assert!(
+        value.is_finite() && value > 0.0,
+        "test helper expects positive finite values"
+    );
+    f32::from_bits(value.to_bits() + steps)
+}
+
+#[cfg(feature = "xatlas")]
+#[test]
+fn uv_golden_tolerance_bound_and_gpu_cpu_exactness() {
+    let golden = [[0.5_f32, 0.7331613_f32]];
+    let one_ulp = [[
+        next_float_up(golden[0][0], 1),
+        next_float_up(golden[0][1], 1),
+    ]];
+    let two_ulp = [[next_float_up(golden[0][0], 2), golden[0][1]]];
+
+    assert!(uv_coord_diffs_with_limit(&one_ulp, &golden, 1, "one-ulp").is_empty());
+    let too_large = uv_coord_diffs_with_limit(&two_ulp, &golden, 1, "two-ulp");
+    assert_eq!(too_large.len(), 1, "{too_large:?}");
+    assert!(
+        too_large[0].contains("outside golden bound"),
+        "{too_large:?}"
+    );
+    assert!(too_large[0].contains("max 2 ULP"), "{too_large:?}");
+
+    // The exact MSVC path still rejects even a one-ULP change.
+    assert!(uv_coord_diffs_with_limit(&golden, &golden, 0, "exact").is_empty());
+    let strict = uv_coord_diffs_with_limit(&one_ulp, &golden, 0, "strict");
+    assert_eq!(strict.len(), 1, "{strict:?}");
+
+    #[cfg(all(target_os = "windows", target_env = "msvc"))]
+    assert_eq!(UV_GOLDEN_MAX_ULP, 0);
+    #[cfg(not(all(target_os = "windows", target_env = "msvc")))]
+    assert_eq!(UV_GOLDEN_MAX_ULP, 1);
+
+    // GPU-vs-CPU parity remains exact even where the golden allows one ULP.
+    let cpu = result_with_uvs(vec![golden[0]]);
+    let gpu = result_with_uvs(vec![golden[0]]);
+    assert!(gpu_cpu_parity_diffs(&gpu, &cpu, "exact gpu/cpu").is_empty());
+    let perturbed_cpu = result_with_uvs(vec![one_ulp[0]]);
+    let parity = gpu_cpu_parity_diffs(&gpu, &perturbed_cpu, "perturbed gpu/cpu");
+    assert_eq!(parity.len(), 1, "{parity:?}");
+
+    // Float equality treats -0.0 and +0.0 as equal; bit parity must not.
+    let signed_zero = result_with_uvs(vec![[0.0, 0.0]]);
+    let signed_zero_cpu = result_with_uvs(vec![[-0.0, 0.0]]);
+    let parity = gpu_cpu_parity_diffs(&signed_zero, &signed_zero_cpu, "signed zero gpu/cpu");
+    assert_eq!(parity.len(), 1, "{parity:?}");
 }
 
 #[cfg(feature = "xatlas")]

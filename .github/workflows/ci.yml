@@ -106,10 +106,12 @@ jobs:
           test -d "$LIBCLANG_LIBDIR"
           echo "LIBCLANG_PATH=$LIBCLANG_LIBDIR" >> "$GITHUB_ENV"
       # Criterion targets wgmesh-gpu::primitives and wgmesh::stages (Task 2).
+      # Explicit --bench targets select only wgmesh-gpu::primitives and
+      # wgmesh::stages; --benches would also run the lib test harnesses.
       - name: Compile benchmarks
-        run: cargo bench --workspace --all-features --no-run --locked
+        run: cargo bench --workspace --all-features --no-run --locked --bench primitives --bench stages
       - name: Smoke-run benchmarks once (Criterion --test, no measurement)
-        run: WGMESH_BENCH_SMOKE=1 cargo bench --workspace --all-features --locked -- --test
+        run: WGMESH_BENCH_SMOKE=1 cargo bench --workspace --all-features --locked --bench primitives --bench stages -- --test
 
   coverage:
     name: coverage
@@ -173,7 +175,7 @@ jobs:
       - name: Run hosted perf report
         env:
           WGMESH_BENCH_SIZES: "5000,50000"
-        run: cargo bench --workspace --all-features --locked -- --noplot --warm-up-time 1 --measurement-time 3 --sample-size 10
+        run: cargo bench --workspace --all-features --locked --bench primitives --bench stages -- --noplot --warm-up-time 1 --measurement-time 3 --sample-size 10
       - name: Upload perf report artifact
         if: always()
         uses: actions/upload-artifact@v4

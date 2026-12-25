@@ -13,6 +13,7 @@ use parity_common::{
     assert_topology_matches_golden, assert_valid_mesh, cli_binary, cpu_context, fixture_path,
     golden_cleanup, golden_fixture, golden_params, golden_simplify, gpu_context, load_bunny,
     load_fixture, load_fixture_mesh, load_goldens, mesh_from, orientation_conflicts, run_cli,
+    test_backend_disabled,
 };
 use wgmesh::{
     Backend, FillHolesOptions, GpuContext, Mesh, MeshData, OpStats, RemoveDegenerateOptions,
@@ -1210,21 +1211,28 @@ fn cli_gpu_backend_runs_or_reports_no_adapter() {
     let Some(binary) = cli_binary() else {
         return;
     };
+    if test_backend_disabled() {
+        eprintln!("skipping CLI GPU backend test: test backend selector is none");
+        return;
+    }
     let temp = TempDir::new("cli-gpu");
     let input = fixture_path("cube.obj");
-    let gpu_available = gpu_context().is_some();
-    if !gpu_available {
-        let output = run_cli(
-            &binary,
-            vec![
-                arg("info"),
-                arg(&input),
-                arg("--backend"),
-                arg("gpu"),
-                arg("--json"),
-            ],
-        );
-        output.assert_error(1, "cli info gpu without adapter");
+    // The CLI ignores the testkit backend selector, so probe its own GPU
+    // availability instead of consulting the harness context.
+    let info = run_cli(
+        &binary,
+        vec![
+            arg("info"),
+            arg(&input),
+            arg("--backend"),
+            arg("gpu"),
+            arg("--adapter"),
+            arg("auto"),
+            arg("--json"),
+        ],
+    );
+    if info.status != 0 {
+        info.assert_error(1, "cli info gpu without adapter");
         let clean_output = temp.path().join("gpu-cleaned.obj");
         let clean = run_cli(
             &binary,
@@ -1244,21 +1252,19 @@ fn cli_gpu_backend_runs_or_reports_no_adapter() {
         );
         return;
     }
-
-    let info = run_cli(
-        &binary,
-        vec![
-            arg("info"),
-            arg(&input),
-            arg("--backend"),
-            arg("gpu"),
-            arg("--adapter"),
-            arg("auto"),
-            arg("--json"),
-        ],
-    );
     info.assert_success("cli info gpu");
     let json = info.json_object("cli info gpu");
+    if json
+        .get("adapter")
+        .and_then(Json::as_str)
+        .is_some_and(|name| {
+            name.to_ascii_lowercase()
+                .contains("microsoft basic render driver")
+        })
+    {
+        eprintln!("skipping CLI GPU execution test: D3D12 WARP cannot run exact-math GPU stages");
+        return;
+    }
     assert_eq!(json.get("vertices").and_then(Json::as_usize), Some(8));
     assert_eq!(json.get("faces").and_then(Json::as_usize), Some(12));
     for key in ["backend", "requested_backend"] {

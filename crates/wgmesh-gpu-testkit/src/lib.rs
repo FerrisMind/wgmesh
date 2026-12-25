@@ -63,19 +63,37 @@ impl TestSelection {
 }
 
 /// Parses `WGMESH_TEST_BACKEND` syntax: `vulkan`, `dx12`, `metal`, `primary`,
-/// or a comma-separated list of those names (case-insensitive).
+/// `none`, or a comma-separated list of the backend names (case-insensitive).
 ///
-/// A blank spec defaults to [`wgpu::Backends::PRIMARY`].
+/// A blank spec defaults to [`wgpu::Backends::PRIMARY`]. `none` disables
+/// adapter selection (empty backend mask) and cannot be combined with backend
+/// names.
 ///
 /// # Errors
-/// Returns `InvalidInput` for any unknown backend token.
+/// Returns `InvalidInput` for any unknown backend token or when `none` is
+/// combined with backend names.
 pub fn parse_test_backends(spec: &str) -> Result<wgpu::Backends> {
     let mut backends = wgpu::Backends::empty();
     let mut parsed_any = false;
+    let mut parsed_none = false;
     for raw in spec.split(',') {
         let token = raw.trim();
         if token.is_empty() {
             continue;
+        }
+        if token.eq_ignore_ascii_case("none") {
+            if parsed_any {
+                return Err(WgMeshError::InvalidInput(ErrorDetail::new(format!(
+                    "{TEST_BACKEND_ENV}=none cannot be combined with backend names"
+                ))));
+            }
+            parsed_none = true;
+            continue;
+        }
+        if parsed_none {
+            return Err(WgMeshError::InvalidInput(ErrorDetail::new(format!(
+                "{TEST_BACKEND_ENV}=none cannot be combined with backend names"
+            ))));
         }
         let backend = match token.to_ascii_lowercase().as_str() {
             "vulkan" => wgpu::Backends::VULKAN,
@@ -84,12 +102,15 @@ pub fn parse_test_backends(spec: &str) -> Result<wgpu::Backends> {
             "primary" => wgpu::Backends::PRIMARY,
             _ => {
                 return Err(WgMeshError::InvalidInput(ErrorDetail::new(format!(
-                    "unknown {TEST_BACKEND_ENV} backend {token:?}; expected vulkan, dx12, metal or primary"
+                    "unknown {TEST_BACKEND_ENV} backend {token:?}; expected vulkan, dx12, metal, primary or none"
                 ))));
             }
         };
         backends |= backend;
         parsed_any = true;
+    }
+    if parsed_none {
+        return Ok(wgpu::Backends::empty());
     }
     if !parsed_any {
         return Ok(wgpu::Backends::PRIMARY);

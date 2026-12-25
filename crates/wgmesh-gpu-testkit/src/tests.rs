@@ -1,5 +1,18 @@
 use super::*;
 
+use std::sync::{Mutex, MutexGuard};
+
+// Windows Vulkan adapter enumeration can fail transiently when two testkit
+// tests initialize independent instances concurrently. Serialize the two
+// device-initializing smoke tests within this test binary.
+static GPU_INIT_LOCK: Mutex<()> = Mutex::new(());
+
+fn lock_gpu_init() -> MutexGuard<'static, ()> {
+    GPU_INIT_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
 fn flag_enabled(value: Option<&std::ffi::OsStr>) -> bool {
     value.is_some_and(|value| {
         let value = value.to_string_lossy();
@@ -51,6 +64,19 @@ fn backend_parser_maps_names_and_lists() {
         parse_test_backends("metal,vulkan").ok(),
         Some(wgpu::Backends::METAL | wgpu::Backends::VULKAN)
     );
+    assert_eq!(
+        parse_test_backends("none").ok(),
+        Some(wgpu::Backends::empty())
+    );
+    assert_eq!(
+        parse_test_backends(" NONE ").ok(),
+        Some(wgpu::Backends::empty())
+    );
+    assert_eq!(
+        parse_test_backends(",none,").ok(),
+        Some(wgpu::Backends::empty()),
+        "empty list entries are ignored around none"
+    );
 }
 
 #[test]
@@ -76,7 +102,16 @@ fn backend_parser_defaults_blank_to_primary() {
 
 #[test]
 fn backend_parser_rejects_unknown_names() {
-    for spec in ["gl", "vulkan,opengl", "primary,unknown", "vulkan,,bogus"] {
+    for spec in [
+        "gl",
+        "vulkan,opengl",
+        "primary,unknown",
+        "vulkan,,bogus",
+        "none,vulkan",
+        "vulkan,none",
+        "none,dx12,metal",
+        "none,none,dx12",
+    ] {
         assert!(
             matches!(parse_test_backends(spec), Err(WgMeshError::InvalidInput(_))),
             "expected InvalidInput for {spec:?}, got {:?}",
@@ -148,6 +183,7 @@ fn empty_backend_selection_preserves_request_adapter_source() {
 
 #[test]
 fn testkit_initializes_or_reports_explicit_skip() {
+    let _guard = lock_gpu_init();
     match TestGpu::new(wgpu::Backends::PRIMARY) {
         Ok(gpu) => assert!(!gpu.adapter_info.name.is_empty()),
         Err(err) if require_gpu() => {
@@ -162,6 +198,7 @@ fn testkit_initializes_or_reports_explicit_skip() {
 
 #[test]
 fn testkit_initializes_with_environment_selection_or_reports_skip() {
+    let _guard = lock_gpu_init();
     let selection = TestSelection::from_env();
     assert!(
         selection.is_ok(),

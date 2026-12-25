@@ -303,10 +303,27 @@ fn bench_upload(group: &mut BenchmarkGroup<'_, WallTime>, cfg: &BackendConfig, m
         b.iter_batched(
             || (vertices.clone(), faces.clone()),
             |(verts, fc)| {
-                black_box(
-                    Mesh::from_cpu(&cfg.ctx, &verts, &fc)
-                        .unwrap_or_else(|err| panic!("upload stage failed: {err}")),
-                )
+                let mesh = Mesh::from_cpu(&cfg.ctx, &verts, &fc)
+                    .unwrap_or_else(|err| panic!("upload stage failed: {err}"));
+                if cfg.is_gpu {
+                    // `Mesh::from_cpu` stages its buffer writes on the wgpu queue
+                    // (`queue.write_buffer`). Without a submit, pending staging
+                    // memory and deferred buffer destruction grow unboundedly
+                    // across benchmark iterations. An empty submit flushes the
+                    // staged writes and maintains the device; its cost is part of
+                    // the measured GPU upload stage.
+                    let queue = cfg
+                        .ctx
+                        .queue()
+                        .unwrap_or_else(|err| panic!("upload stage queue unavailable: {err}"));
+                    if queue
+                        .submit(std::iter::empty::<wgpu::CommandBuffer>())
+                        .is_none()
+                    {
+                        panic!("upload stage queue flush failed");
+                    }
+                }
+                black_box(mesh)
             },
             BatchSize::LargeInput,
         );
@@ -883,7 +900,7 @@ fn main() {
         },
         "stage_ids": STAGE_IDS,
         "stage_definitions": {
-            "upload": "Mesh::from_cpu on the backend context (GPU upload; CPU validation/clone baseline)",
+            "upload": "Mesh::from_cpu on the backend context; GPU upload also submits an empty queue flush per iteration so staged write_buffer transfers are submitted and reclaimed (CPU baseline is validation/clone)",
             "preprocess": "Mesh::connectivity followed by Mesh::geometry on a fresh mesh",
             "charts": "Mesh::compute_charts(ComputeChartsOptions::default())",
             "readback": "Mesh::to_cpu on a prepared mesh (GPU readback; CPU clone baseline)",
@@ -901,6 +918,7 @@ fn main() {
             "remesh_band": REMESH_BAND,
             "query_count": QUERY_COUNT,
             "query_warmup": "one untimed query call per prepared mesh before query stages",
+            "upload_gpu_flush": "one empty queue submit per GPU upload iteration to flush staged write_buffer transfers and maintain the device",
             "xatlas_only_charts": "CPU chart computation on the original grid (no cleanup)",
             "grid": "rippled quad grid (2 triangles per quad; odd sizes append one triangle)",
         },
@@ -917,6 +935,7 @@ fn main() {
             "query OpStats are recorded after one warm call; first_call entries record the cold BVH build call",
             "CPU-backed meshes rebuild the CPU BVH on every query call; GPU-backed meshes lazily build and cache the GPU BVH after the first call",
             "preprocess and query stages include facade readback of results on GPU; upload/readback CPU baselines measure validation/clone",
+            "GPU upload iterations include an empty queue submit flush so pending write_buffer staging memory stays bounded; CPU upload is unchanged",
             "xatlas_only is CPU-only and runs on CPU-precomputed charts for both backend configurations",
             "Throughput::Elements(faces) is used for every stage"
         ],
