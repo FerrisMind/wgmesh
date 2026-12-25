@@ -13,7 +13,7 @@ use wgmesh_core::{
     Backend, DistanceOptions, DistanceResult, MeshData, OpStats, RayTraceResult, Result,
     SignedDistanceOptions, WgMeshError,
 };
-use wgmesh_cpu::bvh::{DistanceHit, MeshBvh, RayHit};
+use wgmesh_cpu::bvh::{DistanceHit, MeshBvh, MeshBvhTopology, RayHit};
 use wgmesh_gpu::mesh::bvh::GpuBvh;
 use wgmesh_gpu::mesh::{GpuExecutor, GpuMeshData, PassStats};
 
@@ -285,9 +285,34 @@ fn distance_result_with_stats(result: &DistanceResult, stats: OpStats) -> Result
     )
 }
 
+/// Returns a BVH over `data`, building and caching the topology on first use.
+pub(crate) fn cpu_bvh<'a>(
+    data: &'a MeshData,
+    cache: &'a mut Option<MeshBvhTopology>,
+) -> Result<MeshBvh<'a>> {
+    if cache.is_none() {
+        let vertices = data.as_flat_vertices();
+        let faces = data.as_flat_faces();
+        let topology = MeshBvhTopology::build(vertices, faces)?;
+        *cache = Some(topology);
+    }
+    let cache: &'a Option<MeshBvhTopology> = cache;
+    let topology = cache.as_ref().ok_or_else(|| {
+        WgMeshError::InternalError(ErrorDetail::new(
+            "CPU BVH topology missing after build".to_owned(),
+        ))
+    })?;
+    Ok(MeshBvh::from_topology(
+        data.as_flat_vertices(),
+        data.as_flat_faces(),
+        topology,
+    ))
+}
+
 /// Runs a ray-trace query on CPU storage without touching the GPU.
 pub(crate) fn cpu_ray_trace(
     data: &MeshData,
+    cache: &mut Option<MeshBvhTopology>,
     origins: &[[f32; 3]],
     directions: &[[f32; 3]],
     started: Instant,
@@ -295,7 +320,7 @@ pub(crate) fn cpu_ray_trace(
     if origins.is_empty() {
         return empty_cpu_ray_result(started);
     }
-    let bvh = MeshBvh::build(data.as_flat_vertices(), data.as_flat_faces())?;
+    let bvh = cpu_bvh(data, cache)?;
     let hits = bvh.ray_trace(origins, directions)?;
     ray_result_from_hits(hits, cpu_query_stats(started))
 }
@@ -303,6 +328,7 @@ pub(crate) fn cpu_ray_trace(
 /// Runs an unsigned-distance query on CPU storage without touching the GPU.
 pub(crate) fn cpu_unsigned_distance(
     data: &MeshData,
+    cache: &mut Option<MeshBvhTopology>,
     points: &[[f32; 3]],
     return_uvw: bool,
     started: Instant,
@@ -311,7 +337,7 @@ pub(crate) fn cpu_unsigned_distance(
         return empty_cpu_distance_result(return_uvw, started);
     }
     validate_mesh_distance_coordinates(data)?;
-    let bvh = MeshBvh::build(data.as_flat_vertices(), data.as_flat_faces())?;
+    let bvh = cpu_bvh(data, cache)?;
     let hits = bvh.unsigned_distance(points)?;
     distance_result_from_hits(&hits, return_uvw, cpu_query_stats(started))
 }
@@ -319,6 +345,7 @@ pub(crate) fn cpu_unsigned_distance(
 /// Runs a signed-distance query on CPU storage without touching the GPU.
 pub(crate) fn cpu_signed_distance(
     data: &MeshData,
+    cache: &mut Option<MeshBvhTopology>,
     points: &[[f32; 3]],
     options: SignedDistanceOptions,
     started: Instant,
@@ -327,7 +354,7 @@ pub(crate) fn cpu_signed_distance(
         return empty_cpu_distance_result(options.return_uvw(), started);
     }
     validate_mesh_distance_coordinates(data)?;
-    let bvh = MeshBvh::build(data.as_flat_vertices(), data.as_flat_faces())?;
+    let bvh = cpu_bvh(data, cache)?;
     let hits = bvh.signed_distance(points, options.mode())?;
     distance_result_from_hits(&hits, options.return_uvw(), cpu_query_stats(started))
 }

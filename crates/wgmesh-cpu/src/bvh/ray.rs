@@ -22,6 +22,7 @@
 //!
 //! [`MeshBvh`]: super::MeshBvh
 
+use rayon::prelude::*;
 use wgmesh_core::{Result, WgMeshError};
 
 use super::{MeshBvh, add, cross, dot, scale, sub, vertex};
@@ -80,12 +81,14 @@ impl<'a> MeshBvh<'a> {
         for (&origin, &direction) in origins.iter().zip(directions.iter()) {
             validate_ray(origin, direction)?;
         }
-        let mut hits = Vec::with_capacity(origins.len());
-        let mut stack = Vec::with_capacity(64);
-        for (&origin, &direction) in origins.iter().zip(directions.iter()) {
-            hits.push(self.trace_validated_ray(origin, direction, &mut stack));
-        }
-        Ok(hits)
+        Ok(origins
+            .par_iter()
+            .zip(directions.par_iter())
+            .map_init(
+                || Vec::with_capacity(64),
+                |stack, (&origin, &direction)| self.trace_validated_ray(origin, direction, stack),
+            )
+            .collect())
     }
 }
 

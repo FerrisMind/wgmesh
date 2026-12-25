@@ -42,6 +42,7 @@
 //! [`MeshBvh`]: super::MeshBvh
 //! [`MeshBvh::closest_point`]: super::MeshBvh::closest_point
 
+use rayon::prelude::*;
 use wgmesh_core::ErrorDetail;
 use wgmesh_core::{Result, SignedDistanceMode, WgMeshError};
 
@@ -94,20 +95,24 @@ impl<'a> MeshBvh<'a> {
     /// empty `Vec`.
     pub fn unsigned_distance(&self, points: &[[f32; 3]]) -> Result<Vec<DistanceHit>> {
         validate_points(points)?;
-        let mut stack = Vec::with_capacity(64);
-        let mut hits = Vec::with_capacity(points.len());
-        for &point in points {
-            let closest = self.closest_point_for_distance(point, &mut stack)?;
-            let distance = closest.finite_distance().ok_or_else(|| {
-                WgMeshError::invalid_input("closest distance exceeds the finite f32 range")
-            })?;
-            hits.push(DistanceHit {
-                distance,
-                face_id: closest.tri_id,
-                uvw: closest.uvw,
-            });
-        }
-        Ok(hits)
+        let hits: Vec<Result<DistanceHit>> = points
+            .par_iter()
+            .map_init(
+                || Vec::with_capacity(64),
+                |stack, &point| {
+                    let closest = self.closest_point_for_distance(point, stack)?;
+                    let distance = closest.finite_distance().ok_or_else(|| {
+                        WgMeshError::invalid_input("closest distance exceeds the finite f32 range")
+                    })?;
+                    Ok(DistanceHit {
+                        distance,
+                        face_id: closest.tri_id,
+                        uvw: closest.uvw,
+                    })
+                },
+            )
+            .collect();
+        hits.into_iter().collect()
     }
 
     /// Signed distance, closest face id, and barycentric UVW for every query
@@ -130,34 +135,40 @@ impl<'a> MeshBvh<'a> {
         mode: SignedDistanceMode,
     ) -> Result<Vec<DistanceHit>> {
         validate_points(points)?;
-        let mut stack = Vec::with_capacity(64);
-        let mut hits = Vec::with_capacity(points.len());
-        for &point in points {
-            let closest = self.closest_point_for_distance(point, &mut stack)?;
-            let unsigned = closest.finite_distance().ok_or_else(|| {
-                WgMeshError::invalid_input("closest distance exceeds the finite f32 range")
-            })?;
-            let distance = match mode {
-                SignedDistanceMode::Watertight => {
-                    match self.watertight_sign_normal(closest.position, closest.tri_id) {
-                        Some(normal) => {
-                            let side = watertight_side(normal, point, closest.position);
-                            f32::copysign(unsigned, side)
+        let hits: Vec<Result<DistanceHit>> = points
+            .par_iter()
+            .map_init(
+                || Vec::with_capacity(64),
+                |stack, &point| {
+                    let closest = self.closest_point_for_distance(point, stack)?;
+                    let unsigned = closest.finite_distance().ok_or_else(|| {
+                        WgMeshError::invalid_input("closest distance exceeds the finite f32 range")
+                    })?;
+                    let distance = match mode {
+                        SignedDistanceMode::Watertight => {
+                            match self.watertight_sign_normal(closest.position, closest.tri_id) {
+                                Some(normal) => {
+                                    let side = watertight_side(normal, point, closest.position);
+                                    f32::copysign(unsigned, side)
+                                }
+                                // No valid normal: positive distance directly so an
+                                // all-negative offset cannot turn into `-0.0` side.
+                                None => unsigned,
+                            }
                         }
-                        // No valid normal: positive distance directly so an
-                        // all-negative offset cannot turn into `-0.0` side.
-                        None => unsigned,
-                    }
-                }
-                SignedDistanceMode::RayStab => self.raystab_signed_distance(point, unsigned),
-            };
-            hits.push(DistanceHit {
-                distance,
-                face_id: closest.tri_id,
-                uvw: closest.uvw,
-            });
-        }
-        Ok(hits)
+                        SignedDistanceMode::RayStab => {
+                            self.raystab_signed_distance(point, unsigned)
+                        }
+                    };
+                    Ok(DistanceHit {
+                        distance,
+                        face_id: closest.tri_id,
+                        uvw: closest.uvw,
+                    })
+                },
+            )
+            .collect();
+        hits.into_iter().collect()
     }
 
     /// Reuse the existing closest-point traversal, which already implements

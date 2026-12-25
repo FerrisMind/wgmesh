@@ -369,3 +369,54 @@ fn non_finite_queries_are_rejected() {
     let bvh = MeshBvh::build(&vertices, &[0, 1, 2]).expect("build bvh");
     let _ = bvh.closest_point([f32::NAN, 0.0, 0.0]);
 }
+
+#[test]
+fn parallel_queries_match_single_thread_pool() {
+    let (vertices, faces) = torus(1.0, 0.35, 20, 14);
+    let bvh = MeshBvh::build(&vertices, &faces).expect("build torus bvh");
+    let mut rng = Lcg::new(0x9a7a_11e1);
+    let points: Vec<[f32; 3]> = (0..300).map(|_| rng.point(-1.8, 1.8)).collect();
+    let origins: Vec<[f32; 3]> = (0..300).map(|_| rng.point(-2.0, 2.0)).collect();
+    let directions: Vec<[f32; 3]> = (0..300)
+        .map(|_| {
+            loop {
+                let direction = rng.point(-1.0, 1.0);
+                if direction.iter().any(|&value| value != 0.0) {
+                    break direction;
+                }
+            }
+        })
+        .collect();
+    let cutoff = 0.35f32;
+
+    let run = |pool: &rayon::ThreadPool| {
+        pool.install(|| {
+            (
+                bvh.closest_points(&points),
+                bvh.closest_points_within(&points, cutoff),
+                bvh.ray_trace(&origins, &directions).expect("valid rays"),
+                bvh.unsigned_distance(&points).expect("finite distances"),
+                bvh.signed_distance(&points, SignedDistanceMode::Watertight)
+                    .expect("finite distances"),
+                bvh.signed_distance(&points, SignedDistanceMode::RayStab)
+                    .expect("finite distances"),
+            )
+        })
+    };
+    let one = rayon::ThreadPoolBuilder::new()
+        .num_threads(1)
+        .build()
+        .expect("one-thread pool");
+    let four = rayon::ThreadPoolBuilder::new()
+        .num_threads(4)
+        .build()
+        .expect("four-thread pool");
+    let single = run(&one);
+    let parallel = run(&four);
+    assert_eq!(single.0, parallel.0);
+    assert_eq!(single.1, parallel.1);
+    assert_eq!(single.2, parallel.2);
+    assert_eq!(single.3, parallel.3);
+    assert_eq!(single.4, parallel.4);
+    assert_eq!(single.5, parallel.5);
+}

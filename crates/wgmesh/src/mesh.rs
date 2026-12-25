@@ -12,6 +12,7 @@ use wgmesh_core::{
 };
 #[cfg(feature = "xatlas")]
 use wgmesh_core::{UvUnwrapOptions, UvUnwrapResult};
+use wgmesh_cpu::bvh::MeshBvhTopology;
 use wgmesh_cpu::ops;
 use wgmesh_gpu::GpuContext;
 use wgmesh_gpu::mesh::bvh::GpuBvh;
@@ -89,6 +90,7 @@ pub struct Mesh {
     geometry: Option<Geometry>,
     connectivity: Option<Connectivity>,
     charts: Option<ChartData>,
+    cpu_bvh: Option<MeshBvhTopology>,
 }
 
 impl Mesh {
@@ -158,6 +160,7 @@ impl Mesh {
             geometry: None,
             connectivity: None,
             charts: None,
+            cpu_bvh: None,
         })
     }
 
@@ -220,8 +223,8 @@ impl Mesh {
         self.requested_backend
     }
 
-    /// Drops cached connectivity, geometry, chart data and GPU BVH so they
-    /// are recomputed on demand.
+    /// Drops cached connectivity, geometry, chart data, CPU BVH topology and
+    /// GPU BVH so they are recomputed on demand.
     ///
     /// Mesh data is untouched. Caches are also cleared automatically after
     /// every successful mutation and after an [`Backend::Auto`] GPU-to-CPU
@@ -230,6 +233,7 @@ impl Mesh {
         self.geometry = None;
         self.connectivity = None;
         self.charts = None;
+        self.cpu_bvh = None;
         if let MeshStorage::Gpu { bvh, .. } = &mut self.storage {
             *bvh = None;
         }
@@ -765,7 +769,8 @@ impl Mesh {
     /// Hits follow the locked lower-face-id tie policy; misses report
     /// `face_id = None`, depth `1000.0` and the sentinel miss position.
     ///
-    /// CPU-backed meshes build the CPU reference BVH per call. GPU-backed
+    /// CPU-backed meshes lazily build and cache the CPU reference BVH; the
+    /// build is included in the first query's elapsed time. GPU-backed
     /// meshes lazily build and cache a GPU BVH; the first query includes the
     /// build stages and dispatches in its statistics. Under [`Backend::Auto`],
     /// an unsupported or device-limit preflight failure switches the mesh to
@@ -789,7 +794,13 @@ impl Mesh {
         let outcome = match &mut self.storage {
             MeshStorage::Cpu(data) => {
                 require_query_mesh(data.num_vertices(), data.num_faces())?;
-                QueryOutcome::Ready(cpu_ray_trace(data, origins, directions, started)?)
+                QueryOutcome::Ready(cpu_ray_trace(
+                    data,
+                    &mut self.cpu_bvh,
+                    origins,
+                    directions,
+                    started,
+                )?)
             }
             MeshStorage::Gpu {
                 executor,
@@ -804,7 +815,9 @@ impl Mesh {
                     Ok(result) => QueryOutcome::Ready(result),
                     Err(err) if should_fallback_to_cpu(requested, &err) => {
                         let cpu_data = data.to_mesh_data(executor.context())?;
-                        let result = cpu_ray_trace(&cpu_data, origins, directions, started)?;
+                        let mut cache = None;
+                        let result =
+                            cpu_ray_trace(&cpu_data, &mut cache, origins, directions, started)?;
                         QueryOutcome::Fallback { cpu_data, result }
                     }
                     Err(err) => return Err(err),
@@ -826,7 +839,8 @@ impl Mesh {
     /// (`|coordinate| <= 1e18`) so `f32` squared-distance arithmetic stays
     /// finite; outputs are validated to be finite before returning.
     ///
-    /// CPU-backed meshes build the CPU reference BVH per call. GPU-backed
+    /// CPU-backed meshes lazily build and cache the CPU reference BVH; the
+    /// build is included in the first query's elapsed time. GPU-backed
     /// meshes lazily build and cache a GPU BVH, with build stages and
     /// dispatches included in the first query's statistics. Under
     /// [`Backend::Auto`], an unsupported or device-limit preflight failure
@@ -856,6 +870,7 @@ impl Mesh {
                 require_query_mesh(data.num_vertices(), data.num_faces())?;
                 QueryOutcome::Ready(cpu_unsigned_distance(
                     data,
+                    &mut self.cpu_bvh,
                     points,
                     options.return_uvw(),
                     started,
@@ -881,8 +896,10 @@ impl Mesh {
                     Ok(result) => QueryOutcome::Ready(result),
                     Err(err) if should_fallback_to_cpu(requested, &err) => {
                         let cpu_data = data.to_mesh_data(executor.context())?;
+                        let mut cache = None;
                         let result = cpu_unsigned_distance(
                             &cpu_data,
+                            &mut cache,
                             points,
                             options.return_uvw(),
                             started,
@@ -909,7 +926,8 @@ impl Mesh {
     /// (`|coordinate| <= 1e18`) so `f32` squared-distance arithmetic stays
     /// finite; outputs are validated to be finite before returning.
     ///
-    /// CPU-backed meshes build the CPU reference BVH per call. GPU-backed
+    /// CPU-backed meshes lazily build and cache the CPU reference BVH; the
+    /// build is included in the first query's elapsed time. GPU-backed
     /// meshes lazily build and cache a GPU BVH, with build stages and
     /// dispatches included in the first query's statistics. Under
     /// [`Backend::Auto`], an unsupported or device-limit preflight failure
@@ -937,7 +955,13 @@ impl Mesh {
         let outcome = match &mut self.storage {
             MeshStorage::Cpu(data) => {
                 require_query_mesh(data.num_vertices(), data.num_faces())?;
-                QueryOutcome::Ready(cpu_signed_distance(data, points, options, started)?)
+                QueryOutcome::Ready(cpu_signed_distance(
+                    data,
+                    &mut self.cpu_bvh,
+                    points,
+                    options,
+                    started,
+                )?)
             }
             MeshStorage::Gpu {
                 executor,
@@ -958,7 +982,9 @@ impl Mesh {
                     Ok(result) => QueryOutcome::Ready(result),
                     Err(err) if should_fallback_to_cpu(requested, &err) => {
                         let cpu_data = data.to_mesh_data(executor.context())?;
-                        let result = cpu_signed_distance(&cpu_data, points, options, started)?;
+                        let mut cache = None;
+                        let result =
+                            cpu_signed_distance(&cpu_data, &mut cache, points, options, started)?;
                         QueryOutcome::Fallback { cpu_data, result }
                     }
                     Err(err) => return Err(err),
@@ -1124,3 +1150,6 @@ impl fmt::Debug for Mesh {
             .finish()
     }
 }
+
+#[cfg(test)]
+mod tests;
