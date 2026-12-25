@@ -185,6 +185,59 @@ fn encode_sort_kernel(
     Ok(())
 }
 
+/// Compute dispatches issued by one `u32` stable pair sort (four radix passes × 5).
+pub(crate) const STABLE_SORT_U32_DISPATCHES: u32 = 4 * 5;
+/// Compute dispatches issued by one lexicographic `(hi, lo)` stable sort:
+/// iota + radix + gather + radix + gather.
+pub(crate) const STABLE_SORT_LEX_U32_DISPATCHES: u32 = 1 + 4 * 5 + 1 + 4 * 5 + 1;
+
+/// Encode a stable `u32` key/payload sort into `encoder` without submitting.
+///
+/// Appends every transient buffer (outputs, scratch) to `tracked` in allocation order:
+/// outputs first, then scratch; the caller keeps `tracked` alive until after the submit
+/// and returns all of it to `pool`. `count == 0` acquires 4-byte outputs and encodes nothing.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn encode_stable_sort_pairs_u32(
+    ctx: &GpuContext,
+    pool: &mut BufferPool,
+    cache: &mut PipelineCache,
+    encoder: &mut wgpu::CommandEncoder,
+    keys_in: &wgpu::Buffer,
+    values_in: &wgpu::Buffer,
+    count: u32,
+    tracked: &mut Vec<(BufferKind, wgpu::Buffer)>,
+) -> Result<GpuSortedPairs> {
+    let limits = ctx.limits()?;
+    let bytes = u64::from(count) * 4;
+    if keys_in.size() < bytes || values_in.size() < bytes {
+        return Err(WgMeshError::InvalidInput(ErrorDetail::new(format!(
+            "sort inputs must hold {bytes} bytes for {count} elements"
+        ))));
+    }
+    let _ = checked_blocks(count, limits)?;
+    if count == 0 {
+        let keys = acquire_tracked(pool, 4, tracked)?;
+        let values = acquire_tracked(pool, 4, tracked)?;
+        return Ok(GpuSortedPairs {
+            keys,
+            values,
+            len: 0,
+        });
+    }
+    let keys_out = acquire_tracked(pool, bytes, tracked)?;
+    let values_out = acquire_tracked(pool, bytes, tracked)?;
+    let mut scratch = RadixScratch::new(pool, count)?;
+    scratch.track(tracked);
+    encode_radix_sort_pairs(ctx, cache, encoder, keys_in, values_in, &mut scratch)?;
+    encoder.copy_buffer_to_buffer(&scratch.keys_a, 0, &keys_out, 0, bytes);
+    encoder.copy_buffer_to_buffer(&scratch.values_a, 0, &values_out, 0, bytes);
+    Ok(GpuSortedPairs {
+        keys: keys_out,
+        values: values_out,
+        len: count,
+    })
+}
+
 /// Stable GPU-resident sort of `(key, payload)` `u32` pairs by `key`.
 ///
 /// Reads `keys_in`/`values_in` (each at least `count` `u32` elements) and
@@ -237,26 +290,26 @@ pub(crate) fn stable_sort_pairs_u32_gpu(
 
     let mut tracked: Vec<(BufferKind, wgpu::Buffer)> = Vec::new();
     let result = (|| -> Result<()> {
-        let keys_out = acquire_tracked(pool, bytes, &mut tracked)?;
-        let values_out = acquire_tracked(pool, bytes, &mut tracked)?;
-        let mut scratch = RadixScratch::new(pool, count)?;
-        let encode_result = (|| -> Result<()> {
-            let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("wgmesh-bvh-sort-pairs"),
-            });
-            encode_radix_sort_pairs(ctx, cache, &mut encoder, keys_in, values_in, &mut scratch)?;
-            encoder.copy_buffer_to_buffer(&scratch.keys_a, 0, &keys_out, 0, bytes);
-            encoder.copy_buffer_to_buffer(&scratch.values_a, 0, &values_out, 0, bytes);
-            submit_encoder_labeled(device, queue, encoder, "bvh sort pairs")?;
-            Ok(())
-        })();
-        scratch.release(pool);
-        encode_result
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("wgmesh-bvh-sort-pairs"),
+        });
+        encode_stable_sort_pairs_u32(
+            ctx,
+            pool,
+            cache,
+            &mut encoder,
+            keys_in,
+            values_in,
+            count,
+            &mut tracked,
+        )?;
+        submit_encoder_labeled(device, queue, encoder, "bvh sort pairs")?;
+        Ok(())
     })();
 
     match result {
         Ok(()) => {
-            passes.record(4 * 5);
+            passes.record(STABLE_SORT_U32_DISPATCHES);
             let mut iter = tracked.into_iter();
             let keys = iter
                 .next()
@@ -280,6 +333,116 @@ pub(crate) fn stable_sort_pairs_u32_gpu(
             Err(err)
         }
     }
+}
+
+/// Encode a stable lexicographic `(hi, lo)` key/payload sort into `encoder` without
+/// submitting.
+///
+/// Appends every transient buffer (outputs, scratch, parameters) to `tracked`:
+/// the three outputs first, then the remaining buffers; the caller keeps `tracked`
+/// alive until after the submit and returns all of it to `pool`. `count == 0`
+/// acquires three 4-byte outputs and encodes nothing.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn encode_stable_sort_pairs_lex_u32(
+    ctx: &GpuContext,
+    pool: &mut BufferPool,
+    cache: &mut PipelineCache,
+    encoder: &mut wgpu::CommandEncoder,
+    hi_in: &wgpu::Buffer,
+    lo_in: &wgpu::Buffer,
+    payload_in: &wgpu::Buffer,
+    count: u32,
+    tracked: &mut Vec<(BufferKind, wgpu::Buffer)>,
+) -> Result<GpuSortedLexPairs> {
+    let limits = ctx.limits()?;
+    let bytes = u64::from(count) * 4;
+    if hi_in.size() < bytes || lo_in.size() < bytes || payload_in.size() < bytes {
+        return Err(WgMeshError::InvalidInput(ErrorDetail::new(format!(
+            "lex sort inputs must hold {bytes} bytes for {count} elements"
+        ))));
+    }
+    let blocks = checked_blocks(count, limits)?;
+    if count == 0 {
+        let hi = acquire_tracked(pool, 4, tracked)?;
+        let lo = acquire_tracked(pool, 4, tracked)?;
+        let payload = acquire_tracked(pool, 4, tracked)?;
+        return Ok(GpuSortedLexPairs {
+            hi,
+            lo,
+            payload,
+            len: 0,
+        });
+    }
+
+    // Outputs are acquired first so they are the first three entries appended to
+    // `tracked`; the caller may pass a list that already holds other buffers.
+    let first = tracked.len();
+    let hi_out = acquire_tracked(pool, bytes, tracked)?;
+    let lo_out = acquire_tracked(pool, bytes, tracked)?;
+    let payload_out = acquire_tracked(pool, bytes, tracked)?;
+    let identity = acquire_tracked(pool, bytes, tracked)?;
+    let hi_b = acquire_tracked(pool, bytes, tracked)?;
+    let params = upload_uniform_tracked(pool, &IndexParams::new(count), tracked)?;
+    let mut scratch = RadixScratch::new(pool, count)?;
+    scratch.track(tracked);
+    encode_sort_kernel(
+        ctx,
+        cache,
+        encoder,
+        "iota",
+        &[BindingSpec::uniform(0), BindingSpec::storage(4)],
+        &[(0, &params), (4, &identity)],
+        blocks,
+    )?;
+    encode_radix_sort_pairs(ctx, cache, encoder, lo_in, &identity, &mut scratch)?;
+    let order_by_lo = scratch.values_a.clone();
+    encode_sort_kernel(
+        ctx,
+        cache,
+        encoder,
+        "gather_single",
+        &[
+            BindingSpec::uniform(0),
+            BindingSpec::storage_read_only(1),
+            BindingSpec::storage_read_only(3),
+            BindingSpec::storage(4),
+        ],
+        &[(0, &params), (1, hi_in), (3, &order_by_lo), (4, &hi_b)],
+        blocks,
+    )?;
+    encode_radix_sort_pairs(ctx, cache, encoder, &hi_b, &order_by_lo, &mut scratch)?;
+    let final_order = scratch.values_a.clone();
+    let sorted_hi = scratch.keys_a.clone();
+    encoder.copy_buffer_to_buffer(&sorted_hi, 0, &hi_out, 0, bytes);
+    encode_sort_kernel(
+        ctx,
+        cache,
+        encoder,
+        "gather_pair",
+        &[
+            BindingSpec::uniform(0),
+            BindingSpec::storage_read_only(1),
+            BindingSpec::storage_read_only(2),
+            BindingSpec::storage_read_only(3),
+            BindingSpec::storage(4),
+            BindingSpec::storage(5),
+        ],
+        &[
+            (0, &params),
+            (1, lo_in),
+            (2, payload_in),
+            (3, &final_order),
+            (4, &lo_out),
+            (5, &payload_out),
+        ],
+        blocks,
+    )?;
+    Ok(GpuSortedLexPairs {
+        hi: tracked[first].1.clone(),
+        lo: tracked[first + 1].1.clone(),
+        payload: tracked[first + 2].1.clone(),
+        len: count,
+    })
 }
 
 /// Stable GPU-resident lexicographic sort of `(hi, lo)` `u32` pairs carrying a
@@ -320,7 +483,7 @@ pub(crate) fn stable_sort_pairs_lex_u32_gpu(
             "lex sort inputs must hold {bytes} bytes for {count} elements"
         ))));
     }
-    let blocks = checked_blocks(count, limits)?;
+    let _ = checked_blocks(count, limits)?;
     if count == 0 {
         let hi = pool.acquire(BufferKind::Storage, 4)?;
         let lo = match pool.acquire(BufferKind::Storage, 4) {
@@ -348,84 +511,31 @@ pub(crate) fn stable_sort_pairs_lex_u32_gpu(
 
     let mut tracked: Vec<(BufferKind, wgpu::Buffer)> = Vec::new();
     let result = (|| -> Result<()> {
-        // Outputs are acquired first so they are the first three tracked entries.
-        let hi_out = acquire_tracked(pool, bytes, &mut tracked)?;
-        let lo_out = acquire_tracked(pool, bytes, &mut tracked)?;
-        let payload_out = acquire_tracked(pool, bytes, &mut tracked)?;
-        let identity = acquire_tracked(pool, bytes, &mut tracked)?;
-        let hi_b = acquire_tracked(pool, bytes, &mut tracked)?;
-        let params = upload_uniform_tracked(pool, &IndexParams::new(count), &mut tracked)?;
-        let mut scratch = RadixScratch::new(pool, count)?;
-        let encode_result = (|| -> Result<()> {
-            let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("wgmesh-bvh-sort-lex-pairs"),
-            });
-            encode_sort_kernel(
-                ctx,
-                cache,
-                &mut encoder,
-                "iota",
-                &[BindingSpec::uniform(0), BindingSpec::storage(4)],
-                &[(0, &params), (4, &identity)],
-                blocks,
-            )?;
-            encode_radix_sort_pairs(ctx, cache, &mut encoder, lo_in, &identity, &mut scratch)?;
-            let order_by_lo = scratch.values_a.clone();
-            encode_sort_kernel(
-                ctx,
-                cache,
-                &mut encoder,
-                "gather_single",
-                &[
-                    BindingSpec::uniform(0),
-                    BindingSpec::storage_read_only(1),
-                    BindingSpec::storage_read_only(3),
-                    BindingSpec::storage(4),
-                ],
-                &[(0, &params), (1, hi_in), (3, &order_by_lo), (4, &hi_b)],
-                blocks,
-            )?;
-            encode_radix_sort_pairs(ctx, cache, &mut encoder, &hi_b, &order_by_lo, &mut scratch)?;
-            let final_order = scratch.values_a.clone();
-            let sorted_hi = scratch.keys_a.clone();
-            encoder.copy_buffer_to_buffer(&sorted_hi, 0, &hi_out, 0, bytes);
-            encode_sort_kernel(
-                ctx,
-                cache,
-                &mut encoder,
-                "gather_pair",
-                &[
-                    BindingSpec::uniform(0),
-                    BindingSpec::storage_read_only(1),
-                    BindingSpec::storage_read_only(2),
-                    BindingSpec::storage_read_only(3),
-                    BindingSpec::storage(4),
-                    BindingSpec::storage(5),
-                ],
-                &[
-                    (0, &params),
-                    (1, lo_in),
-                    (2, payload_in),
-                    (3, &final_order),
-                    (4, &lo_out),
-                    (5, &payload_out),
-                ],
-                blocks,
-            )?;
-            submit_encoder_labeled(device, queue, encoder, "bvh lex sort pairs")?;
-            Ok(())
-        })();
-        scratch.release(pool);
-        encode_result
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("wgmesh-bvh-sort-lex-pairs"),
+        });
+        encode_stable_sort_pairs_lex_u32(
+            ctx,
+            pool,
+            cache,
+            &mut encoder,
+            hi_in,
+            lo_in,
+            payload_in,
+            count,
+            &mut tracked,
+        )?;
+        submit_encoder_labeled(device, queue, encoder, "bvh lex sort pairs")?;
+        Ok(())
     })();
 
     match result {
         Ok(()) => {
             passes
                 .record(1)
-                .record(4 * 5)
+                .record(STABLE_SORT_U32_DISPATCHES)
                 .record(1)
-                .record(4 * 5)
+                .record(STABLE_SORT_U32_DISPATCHES)
                 .record(1);
             let mut iter = tracked.into_iter();
             let hi = iter

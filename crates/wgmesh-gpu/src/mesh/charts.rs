@@ -25,7 +25,10 @@ use super::connectivity::{build_edge_adjacency, build_edges, read_counts};
 use super::dispatch::checked_blocks;
 use super::exact_math::exact_math_source;
 use super::geometry::build_face_geometry;
-use super::sort::{stable_sort_pairs_lex_u32_gpu, stable_sort_pairs_u32_gpu};
+use super::sort::{
+    STABLE_SORT_LEX_U32_DISPATCHES, STABLE_SORT_U32_DISPATCHES, encode_stable_sort_pairs_lex_u32,
+    encode_stable_sort_pairs_u32,
+};
 use super::storage::{GpuMeshData, PassStats, validate_staging_buffer_len};
 use super::wgsl::concatenate_sources;
 use crate::error::{capture_gpu_errors, submit_encoder_labeled, with_mapped_read_after};
@@ -222,25 +225,24 @@ fn create_group(
 }
 
 #[allow(clippy::too_many_arguments)] // pipeline stage helper threads context, pool, cache, temps and bindings
-fn launch_chart(
+fn encode_chart(
     ctx: &GpuContext,
     pool: &mut BufferPool,
     cache: &mut PipelineCache,
+    encoder: &mut wgpu::CommandEncoder,
     temps: &mut Temps,
     entry: &str,
     params: ChartsParams,
     dispatch_items: u32,
     storage: &[(u32, &wgpu::Buffer)],
-    passes: &mut PassStats,
-) -> Result<()> {
+) -> Result<u32> {
     if dispatch_items == 0 {
-        return Ok(());
+        return Ok(0);
     }
     let limits = ctx.limits()?;
     let blocks = checked_blocks(dispatch_items, limits)?;
     let params_buf = temps.uniform(pool, &params)?;
     let device = ctx.device()?;
-    let queue = ctx.queue()?;
     let mut specs = Vec::with_capacity(storage.len() + 1);
     specs.push(BindingSpec::uniform(0));
     let mut bind_entries: Vec<(u32, &wgpu::Buffer)> = Vec::with_capacity(storage.len() + 1);
@@ -252,9 +254,6 @@ fn launch_chart(
     let layout = cache.bind_group_layout(&specs)?;
     let pipeline = cache.compute_pipeline(chart_source(), entry, &specs)?;
     let group = create_group(device, &layout, &bind_entries)?;
-    let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-        label: Some("wgmesh-mesh-charts"),
-    });
     {
         let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
             label: Some("wgmesh-mesh-charts-pass"),
@@ -264,106 +263,76 @@ fn launch_chart(
         pass.set_bind_group(0, &group, &[]);
         pass.dispatch_workgroups(blocks, 1, 1);
     }
+    Ok(1)
+}
+
+#[allow(clippy::too_many_arguments)] // pipeline stage helper threads context, pool, cache, temps and bindings
+fn launch_chart(
+    ctx: &GpuContext,
+    pool: &mut BufferPool,
+    cache: &mut PipelineCache,
+    temps: &mut Temps,
+    entry: &str,
+    params: ChartsParams,
+    dispatch_items: u32,
+    storage: &[(u32, &wgpu::Buffer)],
+    passes: &mut PassStats,
+) -> Result<()> {
+    let device = ctx.device()?;
+    let queue = ctx.queue()?;
+    let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+        label: Some("wgmesh-mesh-charts"),
+    });
+    let dispatches = encode_chart(
+        ctx,
+        pool,
+        cache,
+        &mut encoder,
+        temps,
+        entry,
+        params,
+        dispatch_items,
+        storage,
+    )?;
+    if dispatches == 0 {
+        return Ok(());
+    }
     submit_encoder_labeled(device, queue, encoder, "charts launch chart")?;
-    passes.record(1);
+    passes.record(dispatches);
     Ok(())
 }
 
 #[allow(clippy::too_many_arguments)] // pipeline stage helper threads context, pool, cache, temps and bindings
-fn launch_scan(
+fn encode_scan_in(
     ctx: &GpuContext,
     pool: &mut BufferPool,
     cache: &mut PipelineCache,
+    encoder: &mut wgpu::CommandEncoder,
     temps: &mut Temps,
     input: &wgpu::Buffer,
     output: &wgpu::Buffer,
     n: u32,
     inclusive: bool,
-    passes: &mut PassStats,
-) -> Result<()> {
+) -> Result<u32> {
     if n == 0 {
-        return Ok(());
+        return Ok(0);
     }
-    let limits = ctx.limits()?;
-    let _ = checked_blocks(n, limits)?;
+    let _ = checked_blocks(n, ctx.limits()?)?;
     let scratch = ScanScratch::new(pool, n)?;
     temps.track(BufferKind::Storage, scratch.block_sums.clone());
     temps.track(BufferKind::Storage, scratch.block_offsets.clone());
     let params_buf = temps.uniform(pool, &ScanParams::new(n, inclusive))?;
-    let device = ctx.device()?;
-    let queue = ctx.queue()?;
-    let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-        label: Some("wgmesh-mesh-charts-scan"),
-    });
-    encode_scan(
-        ctx,
-        cache,
-        &mut encoder,
-        input,
-        output,
-        n,
-        &params_buf,
-        &scratch,
-    )?;
-    submit_encoder_labeled(device, queue, encoder, "charts launch scan")?;
-    passes.record(3);
-    Ok(())
+    encode_scan(ctx, cache, encoder, input, output, n, &params_buf, &scratch)?;
+    Ok(3)
 }
 
-#[allow(clippy::too_many_arguments)] // pipeline stage helper threads context, pool, cache, temps and bindings
-fn sort_u32_tracked(
-    ctx: &GpuContext,
-    pool: &mut BufferPool,
-    cache: &mut PipelineCache,
-    temps: &mut Temps,
-    keys_in: &wgpu::Buffer,
-    values_in: &wgpu::Buffer,
-    count: u32,
-    passes: &mut PassStats,
-) -> Result<(wgpu::Buffer, wgpu::Buffer)> {
-    let sorted = stable_sort_pairs_u32_gpu(ctx, pool, cache, keys_in, values_in, count, passes)?;
-    let keys = sorted.keys.clone();
-    let values = sorted.values.clone();
-    temps.track(BufferKind::Storage, sorted.keys);
-    temps.track(BufferKind::Storage, sorted.values);
-    Ok((keys, values))
-}
-
-#[allow(clippy::too_many_arguments)] // pipeline stage helper threads context, pool, cache, temps and bindings
-fn sort_lex_tracked(
-    ctx: &GpuContext,
-    pool: &mut BufferPool,
-    cache: &mut PipelineCache,
-    temps: &mut Temps,
-    hi_in: &wgpu::Buffer,
-    lo_in: &wgpu::Buffer,
-    payload_in: &wgpu::Buffer,
-    count: u32,
-    passes: &mut PassStats,
-) -> Result<(wgpu::Buffer, wgpu::Buffer, wgpu::Buffer)> {
-    let sorted =
-        stable_sort_pairs_lex_u32_gpu(ctx, pool, cache, hi_in, lo_in, payload_in, count, passes)?;
-    let hi = sorted.hi.clone();
-    let lo = sorted.lo.clone();
-    let payload = sorted.payload.clone();
-    temps.track(BufferKind::Storage, sorted.hi);
-    temps.track(BufferKind::Storage, sorted.lo);
-    temps.track(BufferKind::Storage, sorted.payload);
-    Ok((hi, lo, payload))
-}
-
-fn copy_scalar_to_control(
-    ctx: &GpuContext,
+fn encode_scalar_to_control(
+    encoder: &mut wgpu::CommandEncoder,
     source: &wgpu::Buffer,
     source_index: u32,
     control: &wgpu::Buffer,
     slot: usize,
-) -> Result<()> {
-    let device = ctx.device()?;
-    let queue = ctx.queue()?;
-    let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-        label: Some("wgmesh-mesh-charts-control"),
-    });
+) {
     encoder.copy_buffer_to_buffer(
         source,
         u64::from(source_index) * 4,
@@ -371,8 +340,62 @@ fn copy_scalar_to_control(
         slot as u64 * 4,
         4,
     );
-    submit_encoder_labeled(device, queue, encoder, "charts copy scalar control")?;
-    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)] // pipeline stage helper threads context, pool, cache, temps and bindings
+fn encode_sort_u32_in(
+    ctx: &GpuContext,
+    pool: &mut BufferPool,
+    cache: &mut PipelineCache,
+    encoder: &mut wgpu::CommandEncoder,
+    temps: &mut Temps,
+    keys_in: &wgpu::Buffer,
+    values_in: &wgpu::Buffer,
+    count: u32,
+    dispatches: &mut u32,
+) -> Result<(wgpu::Buffer, wgpu::Buffer)> {
+    debug_assert!(count > 0, "batched chart sorts always have items");
+    let sorted = encode_stable_sort_pairs_u32(
+        ctx,
+        pool,
+        cache,
+        encoder,
+        keys_in,
+        values_in,
+        count,
+        &mut temps.items,
+    )?;
+    *dispatches += STABLE_SORT_U32_DISPATCHES;
+    Ok((sorted.keys, sorted.values))
+}
+
+#[allow(clippy::too_many_arguments)] // pipeline stage helper threads context, pool, cache, temps and bindings
+fn encode_sort_lex_in(
+    ctx: &GpuContext,
+    pool: &mut BufferPool,
+    cache: &mut PipelineCache,
+    encoder: &mut wgpu::CommandEncoder,
+    temps: &mut Temps,
+    hi_in: &wgpu::Buffer,
+    lo_in: &wgpu::Buffer,
+    payload_in: &wgpu::Buffer,
+    count: u32,
+    dispatches: &mut u32,
+) -> Result<(wgpu::Buffer, wgpu::Buffer, wgpu::Buffer)> {
+    debug_assert!(count > 0, "batched chart sorts always have items");
+    let sorted = encode_stable_sort_pairs_lex_u32(
+        ctx,
+        pool,
+        cache,
+        encoder,
+        hi_in,
+        lo_in,
+        payload_in,
+        count,
+        &mut temps.items,
+    )?;
+    *dispatches += STABLE_SORT_LEX_U32_DISPATCHES;
+    Ok((sorted.hi, sorted.lo, sorted.payload))
 }
 
 fn read_control(pool: &mut BufferPool, control: &wgpu::Buffer) -> Result<[u32; CONTROL_SLOTS]> {
@@ -524,6 +547,8 @@ fn run_charts(
     temps: &mut Temps,
 ) -> Result<(ChartData, PassStats)> {
     let limits = ctx.limits()?;
+    let device = ctx.device()?;
+    let queue = ctx.queue()?;
     let mut passes = PassStats::new();
 
     // Connectivity and face geometry reuse the canonical shared builders.
@@ -599,30 +624,38 @@ fn run_charts(
     let chart_faces = temps.acquire(pool, u32_bytes(max_slots))?;
     let vertex_map = temps.acquire(pool, u32_bytes(max_slots))?;
 
-    launch_chart(
-        ctx,
-        pool,
-        cache,
-        temps,
-        "init_iota",
-        ChartsParams::count(face_count),
-        face_count,
-        &[(11, &iota_identity)],
-        &mut passes,
-    )?;
     let mut current_ids = ids_a;
     let mut next_ids = ids_b;
-    launch_chart(
-        ctx,
-        pool,
-        cache,
-        temps,
-        "init_iota",
-        ChartsParams::count(face_count),
-        face_count,
-        &[(11, &current_ids)],
-        &mut passes,
-    )?;
+    {
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("wgmesh-mesh-charts-init"),
+        });
+        let mut dispatches = 0u32;
+        dispatches += encode_chart(
+            ctx,
+            pool,
+            cache,
+            &mut encoder,
+            temps,
+            "init_iota",
+            ChartsParams::count(face_count),
+            face_count,
+            &[(11, &iota_identity)],
+        )?;
+        dispatches += encode_chart(
+            ctx,
+            pool,
+            cache,
+            &mut encoder,
+            temps,
+            "init_iota",
+            ChartsParams::count(face_count),
+            face_count,
+            &[(11, &current_ids)],
+        )?;
+        submit_encoder_labeled(device, queue, encoder, "charts init iota")?;
+        passes.record(dispatches);
+    }
     let mut chart_count = face_count;
 
     let run_outer = options.global_iterations() > 0 && manifold_count > 0;
@@ -654,10 +687,16 @@ fn run_charts(
             loop {
                 let mut stage = Temps::new();
                 let step = (|| -> Result<CollapseStep> {
-                    launch_chart(
+                    let mut encoder =
+                        device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                            label: Some("wgmesh-mesh-charts-collapse-header"),
+                        });
+                    let mut dispatches = 0u32;
+                    dispatches += encode_chart(
                         ctx,
                         pool,
                         cache,
+                        &mut encoder,
                         &mut stage,
                         "chart_adj_init",
                         ChartsParams::count(manifold_count)
@@ -673,55 +712,75 @@ fn run_charts(
                             (13, &adj_lo),
                             (14, &adj_len),
                         ],
-                        &mut passes,
                     )?;
-                    let (sorted_hi, sorted_lo, sorted_payload) = sort_lex_tracked(
+                    let (sorted_hi, sorted_lo, sorted_payload) = encode_sort_lex_in(
                         ctx,
                         pool,
                         cache,
+                        &mut encoder,
                         &mut stage,
                         &adj_hi,
                         &adj_lo,
                         &adj_len,
                         manifold_count,
-                        &mut passes,
+                        &mut dispatches,
                     )?;
-                    launch_chart(
+                    dispatches += encode_chart(
                         ctx,
                         pool,
                         cache,
+                        &mut encoder,
                         &mut stage,
                         "run_flags_lex",
                         ChartsParams::count(manifold_count),
                         manifold_count,
                         &[(15, &sorted_hi), (16, &sorted_lo), (18, &flags)],
-                        &mut passes,
                     )?;
-                    launch_scan(
+                    dispatches += encode_scan_in(
                         ctx,
                         pool,
                         cache,
+                        &mut encoder,
                         &mut stage,
                         &flags,
                         &prefix,
                         manifold_count,
                         true,
-                        &mut passes,
                     )?;
-                    launch_chart(
+                    dispatches += encode_chart(
                         ctx,
                         pool,
                         cache,
+                        &mut encoder,
                         &mut stage,
                         "compact_run_starts",
                         ChartsParams::count(manifold_count).with_a(manifold_count),
                         manifold_count,
                         &[(18, &flags), (19, &prefix), (20, &starts)],
-                        &mut passes,
                     )?;
-                    copy_scalar_to_control(ctx, &prefix, manifold_count - 1, &control, 0)?;
-                    copy_scalar_to_control(ctx, &sorted_hi, manifold_count - 1, &control, 1)?;
-                    copy_scalar_to_control(ctx, &sorted_lo, manifold_count - 1, &control, 2)?;
+                    encode_scalar_to_control(
+                        &mut encoder,
+                        &prefix,
+                        manifold_count - 1,
+                        &control,
+                        0,
+                    );
+                    encode_scalar_to_control(
+                        &mut encoder,
+                        &sorted_hi,
+                        manifold_count - 1,
+                        &control,
+                        1,
+                    );
+                    encode_scalar_to_control(
+                        &mut encoder,
+                        &sorted_lo,
+                        manifold_count - 1,
+                        &control,
+                        2,
+                    );
+                    submit_encoder_labeled(device, queue, encoder, "charts collapse header")?;
+                    passes.record(dispatches);
                     let header = read_control(pool, &control)?;
                     let unique_keys = header[0];
                     let last_is_sentinel = header[1] == u32::MAX && header[2] == u32::MAX;
@@ -733,10 +792,16 @@ fn run_charts(
                     if unique_pairs == 0 {
                         return Ok(CollapseStep::End);
                     }
-                    launch_chart(
+                    let mut encoder =
+                        device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                            label: Some("wgmesh-mesh-charts-collapse-body"),
+                        });
+                    let mut dispatches = 0u32;
+                    dispatches += encode_chart(
                         ctx,
                         pool,
                         cache,
+                        &mut encoder,
                         &mut stage,
                         "segment_adj_sum",
                         ChartsParams::count(unique_keys).with_a(manifold_count),
@@ -750,17 +815,17 @@ fn run_charts(
                             (22, &unique_lo),
                             (23, &unique_len),
                         ],
-                        &mut passes,
                     )?;
                     let slot_count = unique_pairs.checked_mul(2).ok_or_else(|| {
                         WgMeshError::LimitExceeded(ErrorDetail::new(
                             "chart slot count overflow".to_owned(),
                         ))
                     })?;
-                    launch_chart(
+                    dispatches += encode_chart(
                         ctx,
                         pool,
                         cache,
+                        &mut encoder,
                         &mut stage,
                         "edge_slots",
                         ChartsParams::count(unique_pairs),
@@ -771,45 +836,47 @@ fn run_charts(
                             (24, &slot_raw_chart),
                             (25, &slot_raw_edge),
                         ],
-                        &mut passes,
                     )?;
-                    launch_chart(
+                    dispatches += encode_chart(
                         ctx,
                         pool,
                         cache,
+                        &mut encoder,
                         &mut stage,
                         "init_iota",
                         ChartsParams::count(slot_count),
                         slot_count,
                         &[(11, &slot_raw_id)],
-                        &mut passes,
                     )?;
-                    let (slot_sorted_chart, slot_sorted_edge, _slot_sorted_id) = sort_lex_tracked(
+                    let (slot_sorted_chart, slot_sorted_edge, _slot_sorted_id) =
+                        encode_sort_lex_in(
+                            ctx,
+                            pool,
+                            cache,
+                            &mut encoder,
+                            &mut stage,
+                            &slot_raw_chart,
+                            &slot_raw_edge,
+                            &slot_raw_id,
+                            slot_count,
+                            &mut dispatches,
+                        )?;
+                    dispatches += encode_chart(
                         ctx,
                         pool,
                         cache,
-                        &mut stage,
-                        &slot_raw_chart,
-                        &slot_raw_edge,
-                        &slot_raw_id,
-                        slot_count,
-                        &mut passes,
-                    )?;
-                    launch_chart(
-                        ctx,
-                        pool,
-                        cache,
+                        &mut encoder,
                         &mut stage,
                         "chart_edge_offsets",
                         ChartsParams::count(chart_count + 1).with_a(slot_count),
                         chart_count + 1,
                         &[(15, &slot_sorted_chart), (27, &chart_row_offsets)],
-                        &mut passes,
                     )?;
-                    launch_chart(
+                    dispatches += encode_chart(
                         ctx,
                         pool,
                         cache,
+                        &mut encoder,
                         &mut stage,
                         "chart_perims",
                         ChartsParams::count(chart_count)
@@ -822,33 +889,34 @@ fn run_charts(
                             (23, &unique_len),
                             (28, &chart_perimeters),
                         ],
-                        &mut passes,
                     )?;
-                    let (face_charts, face_ids) = sort_u32_tracked(
+                    let (face_charts, face_ids) = encode_sort_u32_in(
                         ctx,
                         pool,
                         cache,
+                        &mut encoder,
                         &mut stage,
                         &current_ids,
                         &iota_identity,
                         face_count,
-                        &mut passes,
+                        &mut dispatches,
                     )?;
-                    launch_chart(
+                    dispatches += encode_chart(
                         ctx,
                         pool,
                         cache,
+                        &mut encoder,
                         &mut stage,
                         "chart_face_offsets",
                         ChartsParams::count(chart_count + 1).with_a(face_count),
                         chart_count + 1,
                         &[(29, &face_charts), (31, &chart_face_offsets_buf)],
-                        &mut passes,
                     )?;
-                    launch_chart(
+                    dispatches += encode_chart(
                         ctx,
                         pool,
                         cache,
+                        &mut encoder,
                         &mut stage,
                         "chart_cones",
                         ChartsParams::count(chart_count).with_a(face_count),
@@ -861,12 +929,12 @@ fn run_charts(
                             (32, &chart_areas),
                             (33, &chart_cones),
                         ],
-                        &mut passes,
                     )?;
-                    launch_chart(
+                    dispatches += encode_chart(
                         ctx,
                         pool,
                         cache,
+                        &mut encoder,
                         &mut stage,
                         "chart_edge_costs",
                         ChartsParams::count(unique_pairs)
@@ -883,12 +951,12 @@ fn run_charts(
                             (28, &chart_perimeters),
                             (34, &chart_edge_costs),
                         ],
-                        &mut passes,
                     )?;
-                    launch_chart(
+                    dispatches += encode_chart(
                         ctx,
                         pool,
                         cache,
+                        &mut encoder,
                         &mut stage,
                         "propagate_cost",
                         ChartsParams::count(chart_count)
@@ -901,34 +969,34 @@ fn run_charts(
                             (34, &chart_edge_costs),
                             (35, &propagated),
                         ],
-                        &mut passes,
                     )?;
-                    launch_chart(
+                    dispatches += encode_chart(
                         ctx,
                         pool,
                         cache,
+                        &mut encoder,
                         &mut stage,
                         "init_iota",
                         ChartsParams::count(chart_count),
                         chart_count,
                         &[(11, &chart_map)],
-                        &mut passes,
                     )?;
-                    launch_chart(
+                    dispatches += encode_chart(
                         ctx,
                         pool,
                         cache,
+                        &mut encoder,
                         &mut stage,
                         "reset_control",
                         ChartsParams::count(CONTROL_COLLAPSE_END as u32).with_a(1),
                         1,
                         &[(36, &control)],
-                        &mut passes,
                     )?;
-                    launch_chart(
+                    dispatches += encode_chart(
                         ctx,
                         pool,
                         cache,
+                        &mut encoder,
                         &mut stage,
                         "collapse_edges",
                         ChartsParams::count(unique_pairs)
@@ -944,56 +1012,65 @@ fn run_charts(
                             (37, &chart_map),
                             (36, &control),
                         ],
-                        &mut passes,
                     )?;
+                    submit_encoder_labeled(device, queue, encoder, "charts collapse body")?;
+                    passes.record(dispatches);
                     let collapse_control = read_control(pool, &control)?;
                     if collapse_control[CONTROL_COLLAPSE_END] != 0 {
                         return Ok(CollapseStep::End);
                     }
-                    let (map_keys, map_perm) = sort_u32_tracked(
+                    let mut encoder =
+                        device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                            label: Some("wgmesh-mesh-charts-collapse-tail"),
+                        });
+                    let mut dispatches = 0u32;
+                    let (map_keys, map_perm) = encode_sort_u32_in(
                         ctx,
                         pool,
                         cache,
+                        &mut encoder,
                         &mut stage,
                         &chart_map,
                         &iota_identity,
                         chart_count,
-                        &mut passes,
+                        &mut dispatches,
                     )?;
-                    launch_chart(
+                    dispatches += encode_chart(
                         ctx,
                         pool,
                         cache,
+                        &mut encoder,
                         &mut stage,
                         "map_run_flags",
                         ChartsParams::count(chart_count),
                         chart_count,
                         &[(38, &map_keys), (18, &flags)],
-                        &mut passes,
                     )?;
-                    launch_scan(
+                    dispatches += encode_scan_in(
                         ctx,
                         pool,
                         cache,
+                        &mut encoder,
                         &mut stage,
                         &flags,
                         &prefix,
                         chart_count,
                         false,
-                        &mut passes,
                     )?;
-                    launch_chart(
+                    dispatches += encode_chart(
                         ctx,
                         pool,
                         cache,
+                        &mut encoder,
                         &mut stage,
                         "map_scatter",
                         ChartsParams::count(chart_count).with_a(chart_count),
                         chart_count,
                         &[(39, &map_perm), (19, &prefix), (37, &chart_map)],
-                        &mut passes,
                     )?;
-                    copy_scalar_to_control(ctx, &prefix, chart_count - 1, &control, 0)?;
+                    encode_scalar_to_control(&mut encoder, &prefix, chart_count - 1, &control, 0);
+                    submit_encoder_labeled(device, queue, encoder, "charts collapse tail")?;
+                    passes.record(dispatches);
                     let compressed = read_control(pool, &control)?;
                     let new_chart_count = compressed[0].checked_add(1).ok_or_else(|| {
                         WgMeshError::InternalError(ErrorDetail::new(
@@ -1026,31 +1103,38 @@ fn run_charts(
             for _ in 0..options.refine_iterations() {
                 let mut stage = Temps::new();
                 let result = (|| -> Result<u32> {
-                    let (face_charts, face_ids) = sort_u32_tracked(
+                    let mut encoder =
+                        device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                            label: Some("wgmesh-mesh-charts-refine"),
+                        });
+                    let mut dispatches = 0u32;
+                    let (face_charts, face_ids) = encode_sort_u32_in(
                         ctx,
                         pool,
                         cache,
+                        &mut encoder,
                         &mut stage,
                         &current_ids,
                         &iota_identity,
                         face_count,
-                        &mut passes,
+                        &mut dispatches,
                     )?;
-                    launch_chart(
+                    dispatches += encode_chart(
                         ctx,
                         pool,
                         cache,
+                        &mut encoder,
                         &mut stage,
                         "chart_face_offsets",
                         ChartsParams::count(chart_count + 1).with_a(face_count),
                         chart_count + 1,
                         &[(29, &face_charts), (31, &chart_face_offsets_buf)],
-                        &mut passes,
                     )?;
-                    launch_chart(
+                    dispatches += encode_chart(
                         ctx,
                         pool,
                         cache,
+                        &mut encoder,
                         &mut stage,
                         "chart_cones",
                         ChartsParams::count(chart_count).with_a(face_count),
@@ -1063,12 +1147,12 @@ fn run_charts(
                             (32, &chart_areas),
                             (33, &chart_cones),
                         ],
-                        &mut passes,
                     )?;
-                    launch_chart(
+                    dispatches += encode_chart(
                         ctx,
                         pool,
                         cache,
+                        &mut encoder,
                         &mut stage,
                         "refine_candidates",
                         ChartsParams::count(face_count)
@@ -1086,12 +1170,12 @@ fn run_charts(
                             (40, &refine_candidates),
                             (41, &refine_scores),
                         ],
-                        &mut passes,
                     )?;
-                    launch_chart(
+                    dispatches += encode_chart(
                         ctx,
                         pool,
                         cache,
+                        &mut encoder,
                         &mut stage,
                         "refine_choose",
                         ChartsParams::count(face_count)
@@ -1106,53 +1190,55 @@ fn run_charts(
                             (3, &geometry.normals),
                             (11, &next_ids),
                         ],
-                        &mut passes,
                     )?;
                     std::mem::swap(&mut current_ids, &mut next_ids);
-                    let (compressed_charts, compressed_face_ids) = sort_u32_tracked(
+                    let (compressed_charts, compressed_face_ids) = encode_sort_u32_in(
                         ctx,
                         pool,
                         cache,
+                        &mut encoder,
                         &mut stage,
                         &current_ids,
                         &iota_identity,
                         face_count,
-                        &mut passes,
+                        &mut dispatches,
                     )?;
-                    launch_chart(
+                    dispatches += encode_chart(
                         ctx,
                         pool,
                         cache,
+                        &mut encoder,
                         &mut stage,
                         "face_id_run_flags",
                         ChartsParams::count(face_count),
                         face_count,
                         &[(29, &compressed_charts), (18, &flags)],
-                        &mut passes,
                     )?;
-                    launch_scan(
+                    dispatches += encode_scan_in(
                         ctx,
                         pool,
                         cache,
+                        &mut encoder,
                         &mut stage,
                         &flags,
                         &prefix,
                         face_count,
                         false,
-                        &mut passes,
                     )?;
-                    launch_chart(
+                    dispatches += encode_chart(
                         ctx,
                         pool,
                         cache,
+                        &mut encoder,
                         &mut stage,
                         "face_id_scatter",
                         ChartsParams::count(face_count).with_a(face_count),
                         face_count,
                         &[(39, &compressed_face_ids), (19, &prefix), (11, &next_ids)],
-                        &mut passes,
                     )?;
-                    copy_scalar_to_control(ctx, &prefix, face_count - 1, &control, 0)?;
+                    encode_scalar_to_control(&mut encoder, &prefix, face_count - 1, &control, 0);
+                    submit_encoder_labeled(device, queue, encoder, "charts refine")?;
+                    passes.record(dispatches);
                     let compressed = read_control(pool, &control)?;
                     let new_chart_count = compressed[0].checked_add(1).ok_or_else(|| {
                         WgMeshError::InternalError(ErrorDetail::new(
@@ -1178,21 +1264,26 @@ fn run_charts(
                 &mut passes,
             )?;
             loop {
-                launch_chart(
+                let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("wgmesh-mesh-charts-dsu"),
+                });
+                let mut dispatches = 0u32;
+                dispatches += encode_chart(
                     ctx,
                     pool,
                     cache,
+                    &mut encoder,
                     temps,
                     "reset_control",
                     ChartsParams::count(CONTROL_DSU_CHANGED as u32).with_a(0),
                     1,
                     &[(36, &control)],
-                    &mut passes,
                 )?;
-                launch_chart(
+                dispatches += encode_chart(
                     ctx,
                     pool,
                     cache,
+                    &mut encoder,
                     temps,
                     "dsu_hook",
                     ChartsParams::count(manifold_count).with_a(face_count),
@@ -1203,81 +1294,89 @@ fn run_charts(
                         (42, &dsu_parent),
                         (36, &control),
                     ],
-                    &mut passes,
                 )?;
-                launch_chart(
+                dispatches += encode_chart(
                     ctx,
                     pool,
                     cache,
+                    &mut encoder,
                     temps,
                     "dsu_compress",
                     ChartsParams::count(face_count),
                     face_count,
                     &[(42, &dsu_parent)],
-                    &mut passes,
                 )?;
+                submit_encoder_labeled(device, queue, encoder, "charts dsu")?;
+                passes.record(dispatches);
                 let dsu_control = read_control(pool, &control)?;
                 if dsu_control[CONTROL_DSU_CHANGED] == 0 {
                     break;
                 }
             }
-            launch_chart(
-                ctx,
-                pool,
-                cache,
-                temps,
-                "assign_roots",
-                ChartsParams::count(face_count),
-                face_count,
-                &[(42, &dsu_parent), (11, &current_ids)],
-                &mut passes,
-            )?;
             let mut stage = Temps::new();
             let result = (|| -> Result<u32> {
-                let (root_charts, root_face_ids) = sort_u32_tracked(
+                let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("wgmesh-mesh-charts-assign-roots"),
+                });
+                let mut dispatches = 0u32;
+                dispatches += encode_chart(
                     ctx,
                     pool,
                     cache,
+                    &mut encoder,
+                    &mut stage,
+                    "assign_roots",
+                    ChartsParams::count(face_count),
+                    face_count,
+                    &[(42, &dsu_parent), (11, &current_ids)],
+                )?;
+                let (root_charts, root_face_ids) = encode_sort_u32_in(
+                    ctx,
+                    pool,
+                    cache,
+                    &mut encoder,
                     &mut stage,
                     &current_ids,
                     &iota_identity,
                     face_count,
-                    &mut passes,
+                    &mut dispatches,
                 )?;
-                launch_chart(
+                dispatches += encode_chart(
                     ctx,
                     pool,
                     cache,
+                    &mut encoder,
                     &mut stage,
                     "face_id_run_flags",
                     ChartsParams::count(face_count),
                     face_count,
                     &[(29, &root_charts), (18, &flags)],
-                    &mut passes,
                 )?;
-                launch_scan(
+                dispatches += encode_scan_in(
                     ctx,
                     pool,
                     cache,
+                    &mut encoder,
                     &mut stage,
                     &flags,
                     &prefix,
                     face_count,
                     false,
-                    &mut passes,
                 )?;
-                launch_chart(
+                dispatches += encode_chart(
                     ctx,
                     pool,
                     cache,
+                    &mut encoder,
                     &mut stage,
                     "face_id_scatter",
                     ChartsParams::count(face_count).with_a(face_count),
                     face_count,
                     &[(39, &root_face_ids), (19, &prefix), (11, &next_ids)],
-                    &mut passes,
                 )?;
-                copy_scalar_to_control(ctx, &prefix, face_count - 1, &control, 0)?;
+                encode_scalar_to_control(&mut encoder, &prefix, face_count - 1, &control, 0);
+                submit_encoder_labeled(device, queue, encoder, "charts assign roots")?;
+                passes.record(dispatches);
                 let compressed = read_control(pool, &control)?;
                 let new_chart_count = compressed[0].checked_add(1).ok_or_else(|| {
                     WgMeshError::InternalError(ErrorDetail::new(
@@ -1293,31 +1392,37 @@ fn run_charts(
     }
 
     // Construct the chart mesh from the final chart ids.
-    let (mesh_face_charts, mesh_face_ids) = sort_u32_tracked(
+    let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+        label: Some("wgmesh-mesh-charts-final-mesh"),
+    });
+    let mut dispatches = 0u32;
+    let (mesh_face_charts, mesh_face_ids) = encode_sort_u32_in(
         ctx,
         pool,
         cache,
+        &mut encoder,
         temps,
         &current_ids,
         &iota_identity,
         face_count,
-        &mut passes,
+        &mut dispatches,
     )?;
-    launch_chart(
+    dispatches += encode_chart(
         ctx,
         pool,
         cache,
+        &mut encoder,
         temps,
         "chart_face_offsets",
         ChartsParams::count(chart_count + 1).with_a(face_count),
         chart_count + 1,
         &[(29, &mesh_face_charts), (31, &chart_face_offsets_buf)],
-        &mut passes,
     )?;
-    launch_chart(
+    dispatches += encode_chart(
         ctx,
         pool,
         cache,
+        &mut encoder,
         temps,
         "expand_chart_keys",
         ChartsParams::count(face_count).with_a(face_count),
@@ -1330,23 +1435,24 @@ fn run_charts(
             (44, &key_vertex),
             (45, &key_slot),
         ],
-        &mut passes,
     )?;
-    let (key_sorted_chart, key_sorted_vertex, key_sorted_slot) = sort_lex_tracked(
+    let (key_sorted_chart, key_sorted_vertex, key_sorted_slot) = encode_sort_lex_in(
         ctx,
         pool,
         cache,
+        &mut encoder,
         temps,
         &key_chart,
         &key_vertex,
         &key_slot,
         max_slots,
-        &mut passes,
+        &mut dispatches,
     )?;
-    launch_chart(
+    dispatches += encode_chart(
         ctx,
         pool,
         cache,
+        &mut encoder,
         temps,
         "run_flags_lex",
         ChartsParams::count(max_slots),
@@ -1356,26 +1462,32 @@ fn run_charts(
             (16, &key_sorted_vertex),
             (18, &flags),
         ],
-        &mut passes,
     )?;
-    launch_scan(
+    dispatches += encode_scan_in(
         ctx,
         pool,
         cache,
+        &mut encoder,
         temps,
         &flags,
         &prefix,
         max_slots,
         true,
-        &mut passes,
     )?;
-    copy_scalar_to_control(ctx, &prefix, max_slots - 1, &control, 0)?;
+    encode_scalar_to_control(&mut encoder, &prefix, max_slots - 1, &control, 0);
+    submit_encoder_labeled(device, queue, encoder, "charts final mesh")?;
+    passes.record(dispatches);
     let key_control = read_control(pool, &control)?;
     let unique_vertices = key_control[0];
-    launch_chart(
+    let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+        label: Some("wgmesh-mesh-charts-final-keys"),
+    });
+    let mut dispatches = 0u32;
+    dispatches += encode_chart(
         ctx,
         pool,
         cache,
+        &mut encoder,
         temps,
         "unique_chart_keys",
         ChartsParams::count(max_slots).with_a(unique_vertices),
@@ -1390,19 +1502,20 @@ fn run_charts(
             (49, &vertex_map),
             (47, &unique_chart),
         ],
-        &mut passes,
     )?;
-    launch_chart(
+    dispatches += encode_chart(
         ctx,
         pool,
         cache,
+        &mut encoder,
         temps,
         "chart_vertex_offsets",
         ChartsParams::count(chart_count + 1).with_a(unique_vertices),
         chart_count + 1,
         &[(47, &unique_chart), (50, &chart_vertex_offsets)],
-        &mut passes,
     )?;
+    submit_encoder_labeled(device, queue, encoder, "charts final keys")?;
+    passes.record(dispatches);
 
     let parts = [
         (&current_ids, face_count as usize),
