@@ -19,10 +19,6 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          # Windows MSVC is the reference toolchain for the exact gazebo 332
-          # chart-count assertion (WGMESH_XATLAS_STRICT_GAZEBO=1).
-          - os: windows-2025
-            strict_gazebo: "1"
           - os: ubuntu-24.04
             strict_gazebo: "0"
           - os: macos-15
@@ -45,20 +41,6 @@ jobs:
           set -euo pipefail
           xcode-select -p
           test -f "$(xcode-select -p)/Toolchains/XcodeDefault.xctoolchain/usr/lib/libclang.dylib"
-      - name: Verify LLVM libclang (Windows)
-        if: matrix.os == 'windows-2025'
-        shell: pwsh
-        run: |
-          $candidates = @(
-            (Join-Path $env:ProgramFiles 'LLVM\bin\libclang.dll')
-            (Join-Path $env:ProgramFiles 'LLVM\lib\libclang.dll')
-          )
-          $libclang = $candidates | Where-Object { Test-Path -Path $_ -PathType Leaf } | Select-Object -First 1
-          if (-not $libclang) {
-            throw "libclang.dll not found under $(Join-Path $env:ProgramFiles 'LLVM') (checked bin and lib)"
-          }
-          $libdir = Split-Path -Parent $libclang
-          "LIBCLANG_PATH=$libdir" | Out-File -FilePath $env:GITHUB_ENV -Append
       - name: Run CPU matrix
         run: bash scripts/ci/run_cpu_matrix.sh
         env:
@@ -69,57 +51,6 @@ jobs:
         env:
           WGMESH_XATLAS_STRICT_GAZEBO: ${{ matrix.strict_gazebo }}
           WGMESH_TEST_BACKEND: none
-
-  windows-vulkan-lavapipe:
-    # Software/fallback Vulkan via Mesa lavapipe on hosted Windows; this is NOT
-    # hardware Vulkan coverage. Hardware Vulkan is covered only by the guarded
-    # hardware-windows self-hosted job below.
-    # Pin jakoch/install-vulkan-sdk-action to a commit once the first CI run
-    # confirms the runtime-only path and lavapipe ICD location.
-    name: windows Vulkan lavapipe (software fallback)
-    runs-on: windows-2025
-    timeout-minutes: 120
-    env:
-      WGMESH_TEST_BACKEND: vulkan
-      WGMESH_TEST_ADAPTER: llvmpipe
-      WGMESH_REQUIRE_GPU: "1"
-      WGMESH_XATLAS_STRICT_GAZEBO: "1"
-    steps:
-      - uses: actions/checkout@v7
-      - uses: actions-rust-lang/setup-rust-toolchain@v2
-      - name: Verify LLVM libclang (Windows)
-        shell: pwsh
-        run: |
-          $candidates = @(
-            (Join-Path $env:ProgramFiles 'LLVM\bin\libclang.dll')
-            (Join-Path $env:ProgramFiles 'LLVM\lib\libclang.dll')
-          )
-          $libclang = $candidates | Where-Object { Test-Path -Path $_ -PathType Leaf } | Select-Object -First 1
-          if (-not $libclang) {
-            throw "libclang.dll not found under $(Join-Path $env:ProgramFiles 'LLVM') (checked bin and lib)"
-          }
-          $libdir = Split-Path -Parent $libclang
-          "LIBCLANG_PATH=$libdir" | Out-File -FilePath $env:GITHUB_ENV -Append
-      - name: Install Vulkan runtime and Mesa lavapipe
-        id: vk
-        uses: jakoch/install-vulkan-sdk-action@v1
-        with:
-          install_runtime_only: true
-          install_lavapipe: true
-          cache: true
-          github_token: ${{ secrets.GITHUB_TOKEN }}
-      - name: Expose Vulkan runtime and lavapipe ICD
-        shell: pwsh
-        run: |
-          $rt = Join-Path $env:VULKAN_SDK "$env:VULKAN_VERSION\runtime\x64"
-          if (-not (Test-Path (Join-Path $rt "vulkan-1.dll"))) { throw "vulkan-1.dll missing at $rt" }
-          Add-Content -Path $env:GITHUB_PATH -Value $rt
-          $icd = Join-Path $env:SystemDrive 'lavapipe\share\vulkan\icd.d\lvp_icd.x86_64.json'
-          if (-not (Test-Path $icd)) { throw "lavapipe ICD missing at $icd" }
-          "VK_DRIVER_FILES=$icd" | Out-File -FilePath $env:GITHUB_ENV -Append
-          "VK_ICD_FILENAMES=$icd" | Out-File -FilePath $env:GITHUB_ENV -Append
-      - name: Run GPU matrix (Vulkan lavapipe software adapter)
-        run: bash scripts/ci/run_gpu_matrix.sh
 
   linux-lavapipe:
     # Software/fallback Vulkan via Mesa lavapipe on hosted Ubuntu; this is NOT
@@ -153,9 +84,9 @@ jobs:
         run: bash scripts/ci/run_gpu_matrix.sh
 
   macos-metal:
-    # Fail-closed (no continue-on-error): hosted macos-15 paravirtual Metal
-    # support is unverified for wgpu 31 + WgMesh, so adapter or test failures
-    # must fail the job. No adapter-name filter: hosted and real Macs differ.
+    # Fail-closed (no continue-on-error): hosted macos-15 exposes a
+    # paravirtual Metal adapter; adapter or test failures must fail the job.
+    # No adapter-name filter: hosted and real Macs differ.
     name: macos Metal (fail-closed)
     runs-on: macos-15
     timeout-minutes: 120
@@ -179,26 +110,6 @@ jobs:
   # report success, so these jobs cannot prove hardware coverage and must be
   # recorded as unverified until runners are registered. Self-hosted entries
   # are never mixed into a hosted matrix.
-  hardware-windows:
-    if: ${{ vars.WGMESH_GPU_WINDOWS_RUNNER != '' }}
-    name: hardware windows (${{ matrix.backend }})
-    runs-on: ${{ vars.WGMESH_GPU_WINDOWS_RUNNER }}
-    timeout-minutes: 180
-    strategy:
-      fail-fast: false
-      matrix:
-        backend: [dx12, vulkan]
-    steps:
-      - uses: actions/checkout@v7
-      - uses: actions-rust-lang/setup-rust-toolchain@v2
-      - name: Run GPU matrix on hardware
-        run: bash scripts/ci/run_gpu_matrix.sh
-        env:
-          WGMESH_TEST_BACKEND: ${{ matrix.backend }}
-          WGMESH_TEST_ADAPTER: ""
-          WGMESH_REQUIRE_GPU: "1"
-          WGMESH_XATLAS_STRICT_GAZEBO: "1"
-
   hardware-linux:
     if: ${{ vars.WGMESH_GPU_LINUX_RUNNER != '' }}
     name: hardware linux (vulkan)

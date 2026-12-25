@@ -162,8 +162,9 @@ echoes the CLI request, so an `--backend auto` call that falls back to CPU has
 force DX12 versus Vulkan; `--adapter` selects a preference, not a graphics API.
 `WGMESH_TEST_BACKEND` and `WGMESH_TEST_ADAPTER` affect the testkit,
 integration tests and benchmarks only, not the CLI process. Backend-matrix
-jobs therefore pin DX12, Vulkan or Metal through the testkit environment, and
-`wgmesh info` reports whichever primary adapter `wgpu` selects.
+jobs pin Vulkan or Metal through the testkit environment; DX12 and other
+Windows targets are verified locally. `wgmesh info` reports whichever primary
+adapter `wgpu` selects.
 
 ## Test environment variables
 
@@ -181,7 +182,7 @@ flags use truthy semantics: any value other than `0` or `false`
 | `WGMESH_REQUIRE_CLI` | When truthy, CLI-dependent tests fail instead of skipping when the `wgmesh` binary cannot be found. The CI CPU/GPU matrix scripts export this. |
 | `WGMESH_BUNNY_PATH` | Explicit path to `bun_zipper.ply`; takes precedence over the test cache. |
 | `WGMESH_TEST_CACHE` | Test cache root; defaults to `target/test-cache`. The bunny fixture cache path is `<cache>/bunny/bun_zipper.ply`. |
-| `WGMESH_XATLAS_STRICT_GAZEBO` | When truthy, the xatlas gazebo protocol test asserts exact `332` charts. By default the test prints the observed count, accepts `{332, 333}`, and fails on any other count. Set on Windows MSVC reference CI jobs. |
+| `WGMESH_XATLAS_STRICT_GAZEBO` | When truthy, the xatlas gazebo protocol test asserts exact `332` charts. By default the test prints the observed count, accepts `{332, 333}`, and fails on any other count. Used on local Windows MSVC reference runs. |
 
 `WGMESH_CLI_BIN` is also honored by CLI-dependent tests: an explicit binary
 path takes precedence over `CARGO_BIN_EXE_wgmesh` and a `wgmesh`/`wgmesh.exe`
@@ -406,11 +407,9 @@ Hosted GPU cells use software or virtual adapters and are labeled
 
 | Job | Runner | Backend / adapter | Kind | Notes |
 |---|---|---|---|---|
-| `cpu` | `windows-2025`, `ubuntu-24.04`, `macos-15` | CPU | Hosted | `run_cpu_matrix.sh` then `api_contract`; sets `WGMESH_TEST_BACKEND=none` so GPU-dependent tests explicitly skip even when a software adapter exists; Windows sets `WGMESH_XATLAS_STRICT_GAZEBO=1` |
-| `windows-vulkan-lavapipe` | `windows-2025` | Vulkan / `llvmpipe` | Hosted software/fallback | Vulkan runtime and lavapipe installed; strict gazebo |
+| `cpu` | `ubuntu-24.04`, `macos-15` | CPU | Hosted | `run_cpu_matrix.sh` then `api_contract`; sets `WGMESH_TEST_BACKEND=none` so GPU-dependent tests explicitly skip even when a software adapter exists |
 | `linux-lavapipe` | `ubuntu-24.04` | Vulkan / `llvmpipe` | Hosted software/fallback | Mesa lavapipe; same environment as coverage |
 | `macos-metal` | `macos-15` | Metal, no adapter filter | Hosted, fail-closed | Hosted arm64 exposes a paravirtual Metal device (`Apple Paravirtual device`); the job fails closed (no `continue-on-error`) if no adapter is available or tests fail |
-| `hardware-windows` | `${{ vars.WGMESH_GPU_WINDOWS_RUNNER }}` | DX12 and Vulkan matrix, adapter empty | Optional self-hosted | `if: vars.WGMESH_GPU_WINDOWS_RUNNER != ''`; strict gazebo |
 | `hardware-linux` | `${{ vars.WGMESH_GPU_LINUX_RUNNER }}` | Vulkan, adapter empty | Optional self-hosted | `if: vars.WGMESH_GPU_LINUX_RUNNER != ''` |
 | `hardware-macos` | `${{ vars.WGMESH_GPU_MACOS_RUNNER }}` | Metal, adapter empty | Optional self-hosted | `if: vars.WGMESH_GPU_MACOS_RUNNER != ''` |
 
@@ -418,34 +417,32 @@ All `backend-matrix.yml` GPU test jobs run `bash scripts/ci/run_gpu_matrix.sh`
 with `WGMESH_REQUIRE_GPU=1` (the script also exports it and
 `WGMESH_REQUIRE_CLI=1`) so a missing adapter, unsupported backend or silent
 fallback fails the job. The report-only Metal benchmark job sets
-`WGMESH_REQUIRE_GPU=1` directly. The hosted Windows and Ubuntu lavapipe jobs
-are Mesa lavapipe software paths; neither is hardware DX12/Vulkan coverage.
-Hosted Windows DX12 WARP (`Microsoft Basic Render Driver`) was removed after it
-timed out or crashed (`STATUS_HEAP_CORRUPTION`) while executing the exact-math
-`mesh_geometry` compute shader; hardware DX12 remains covered only by the
-guarded `hardware-windows` job. CLI GPU smoke tests skip when
+`WGMESH_REQUIRE_GPU=1` directly. The hosted Ubuntu lavapipe job is a Mesa
+lavapipe software path, not hardware Vulkan coverage. Windows targets (CPU,
+DX12 and Vulkan) are verified locally rather than in GitHub Actions; hosted
+Windows DX12 WARP (`Microsoft Basic Render Driver`) was removed after it timed
+out or crashed (`STATUS_HEAP_CORRUPTION`) while executing the exact-math
+`mesh_geometry` compute shader. CLI GPU smoke tests skip when
 `WGMESH_TEST_BACKEND=none` or, on Windows, when `WGMESH_TEST_ADAPTER` selects
 a software adapter: the CLI intentionally ignores the testkit selector, so it
 would otherwise target WARP instead of the selected test adapter. Linux
 lavapipe and hardware runs still execute those CLI GPU smoke tests. Hardware
 coverage is conditional on registering
 self-hosted runners in the repository variables
-`WGMESH_GPU_WINDOWS_RUNNER`, `WGMESH_GPU_LINUX_RUNNER` and
-`WGMESH_GPU_MACOS_RUNNER`. Each optional job has its own job-level `if:`
+`WGMESH_GPU_LINUX_RUNNER` and `WGMESH_GPU_MACOS_RUNNER`. Each optional job has
+its own job-level `if:`
 guard, so an unset variable skips the job before any runner is requested (no
 self-hosted job queues when unconfigured). Skipped jobs report success, so
 hardware coverage is conditional and must not be treated as a required check.
 Similarly, `perf-stable.yml` is gated by `vars.WGMESH_PERF_RUNNER`.
 
-Workflows pin runner labels (`ubuntu-24.04`, `windows-2025`, `macos-15`) and
+Workflows pin runner labels (`ubuntu-24.04`, `macos-15`) and
 actions (`actions/checkout@v7`, `actions-rust-lang/setup-rust-toolchain@v2`,
-`taiki-e/install-action@v2` with `cargo-llvm-cov@0.9.4`,
-`jakoch/install-vulkan-sdk-action@v1` for runtime-only Vulkan plus lavapipe),
-use `permissions: contents: read`, bash as the default shell, job timeouts and
+`taiki-e/install-action@v2` with `cargo-llvm-cov@0.9.4`), use
+`permissions: contents: read`, bash as the default shell, job timeouts and
 `--locked` Cargo commands. Hosted compile jobs provision or verify libclang
 before xatlas-building Cargo commands: Ubuntu installs `libclang-dev`, `clang`
-and `llvm` and exports `LIBCLANG_PATH`; macOS verifies Xcode `libclang.dylib`;
-Windows locates LLVM `libclang.dll` using environment-derived paths.
+and `llvm` and exports `LIBCLANG_PATH`; macOS verifies Xcode `libclang.dylib`.
 GitHub-hosted runner execution evidence (including the observed
 `Apple Paravirtual device` Metal adapter and completed CPU, coverage, and
 benchmark jobs) is tracked in the external M5 verification artifact; the
@@ -456,7 +453,7 @@ Gazebo xatlas chart-count policy: upstream xatlas `test.cpp` expects 333
 charts, while the pinned Windows MSVC reference toolchain has observed 332.
 The gazebo protocol test prints the actual chart count, accepts `{332, 333}`
 by default, and fails on any other value; `WGMESH_XATLAS_STRICT_GAZEBO=1`
-(set on Windows MSVC reference CI jobs) asserts exact `332`. All other xatlas
+(used on local Windows MSVC reference runs) asserts exact `332`. All other xatlas
 fixtures keep exact chart counts. Re-baseline explicitly if `xatlas-rs-v2` is
 updated.
 
