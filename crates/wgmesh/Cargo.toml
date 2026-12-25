@@ -25,6 +25,8 @@ flate2.workspace = true
 ndarray.workspace = true
 ndarray-npy.workspace = true
 serde_json.workspace = true
+criterion.workspace = true
+wgmesh-gpu-testkit.workspace = true
 
 [features]
 default = ["xatlas"]
@@ -35,4 +37,10 @@ uvunwrap = ["dep:wgmesh-uv", "wgmesh-uv/uvunwrap"]
 [[example]]
 name = "uv_unwrap"
 path = "examples/uv_unwrap.rs"
+required-features = ["xatlas"]
+
+[[bench]]
+name = "stages"
+path = "benches/stages.rs"
+harness = false
 required-features = ["xatlas"]

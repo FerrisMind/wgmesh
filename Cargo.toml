@@ -41,6 +41,7 @@ tracing = "0.1"
 flate2 = "1"
 ndarray = "0.16.1"
 ndarray-npy = "0.9.1"
+criterion = { version = "0.8.2", default-features = false, features = ["cargo_bench_support"] }
 
 [profile.release]
 codegen-units = 1

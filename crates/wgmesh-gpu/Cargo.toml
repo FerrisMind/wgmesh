@@ -24,3 +24,10 @@ tracing.workspace = true
 wgmesh-cpu.workspace = true
 wgmesh-gpu-testkit.workspace = true
 rustc-hash.workspace = true
+criterion.workspace = true
+serde_json.workspace = true
+
+[[bench]]
+name = "primitives"
+path = "benches/primitives.rs"
+harness = false
