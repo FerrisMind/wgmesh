@@ -29,7 +29,8 @@ use crate::queries::{
 ///
 /// CPU-backed meshes own validated [`MeshData`]. GPU-backed meshes keep the
 /// canonical `[f32; 4]`/`[u32; 4]` payload in GPU storage buffers alongside the
-/// executor that owns the context, buffer pool and pipeline cache.
+/// executor that owns the context, buffer pool and a handle to the
+/// context-shared pipeline cache.
 // The GPU variant owns the executor and GPU payload directly; boxing them would
 // add indirection on the hot storage path for a facade that usually has a few
 // meshes and already allocates device resources.

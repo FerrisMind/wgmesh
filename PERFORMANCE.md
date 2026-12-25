@@ -69,10 +69,13 @@ Stage definitions and timing boundaries:
   performs chart/control readback). GPU `upload` includes an empty
   queue submit per iteration to bound staging memory; CPU `upload` and
   `readback` measure validation/clone work.
-- CPU-backed meshes rebuild the CPU BVH on every query call; GPU-backed meshes
-  build the GPU BVH on the first call (warmup) and reuse the cached BVH on
-  measured calls. Query `OpStats` are recorded after one warm call; `first_call`
-  entries record the cold BVH build.
+- CPU-backed meshes build the CPU BVH on the first query call and reuse it
+  until `clear_cache` or a mutating operation, matching the GPU path; GPU
+  meshes build the GPU BVH on the first call (warmup) and reuse the cached
+  BVH on measured calls. Query `OpStats` are recorded after one warm call;
+  `first_call` entries record the cold BVH build. The CPU `bvh_*` rows and
+  CPU-inclusive BVH ratios in the tables were measured with per-call rebuild
+  (report of 2026-12-25) and will change when the benchmark is re-run.
 - `Throughput::Elements(faces)` is used for every stage; one GPU context and
   buffer pool are reused for the whole run; executors created for fresh meshes share the
   context-owned pipeline cache.
@@ -191,9 +194,9 @@ two columns are two CPU runs of the same stage.
 | `bvh_unsigned` † | 16.503 | 1.543 | 0.09x |
 | `bvh_signed` † | 16.047 | 2.177 | 0.14x |
 
-† CPU `bvh_*` times include per-call BVH rebuild; GPU `bvh_*` times use the
-GPU BVH built on the first call (warmup) and reused afterward (see
-Methodology).
+† CPU `bvh_*` times were measured with per-call BVH rebuild, before the CPU
+BVH cache existed; GPU `bvh_*` times use the GPU BVH built on the first call
+(warmup) and reused afterward (see Methodology).
 
 ### c. GPU primitives (ms)
 
@@ -287,7 +290,8 @@ Mapping notes and caveats:
   wgmesh resolves its grid inside the timed call.
 - **`bvh_*`:** CuMesh BVH construction is excluded (built once per size before
   timing and shared across the three query stages). wgmesh GPU BVH is cached
-  after warmup; CPU BVH is rebuilt per call. Query timings include GPU upload
+  after warmup; the CPU BVH numbers were measured with per-call rebuild,
+  before the CPU BVH cache existed. Query timings include GPU upload
   and readback where applicable.
 - **`charts` at 50000 faces:** the CuMesh mean of 0.263 s is inflated by two
   early outliers (0.506 s and 0.417 s); the median is 0.218 s. The ratio in the
@@ -412,8 +416,9 @@ CPU 2.07x slower), `xatlas_total` (2508.325 vs 4073.497 ms; 1.62x), `remesh`
 4.01x slower), `preprocess` (16.547 vs 80.087 ms; 4.84x) and the transfer stages
 `upload` (0.149 vs 0.928 ms) and `readback` (0.0251 vs 0.424 ms).
 
-BVH ratios compare CPU times that include per-call BVH rebuild against GPU
-times using the warm cached GPU BVH (see Methodology).
+BVH ratios compare CPU times measured with per-call BVH rebuild, before the
+CPU BVH cache existed, against GPU times using the warm cached GPU BVH (see
+Methodology).
 
 `xatlas_only` is CPU-only for both columns, so its near-parity (188.048 vs
 183.002 ms at 5000; 966.717 vs 963.502 ms at 50000) reflects CPU run variance,

@@ -82,8 +82,11 @@ struct Shared {
 /// Cache of shader modules, bind group layouts and compute pipelines bound to one device.
 ///
 /// Handles created with [`PipelineCache::share`] share one mutex-protected state, so every
-/// executor created from one context reuses the pipelines compiled by earlier executors. All
-/// methods lock the state for their duration and recover a poisoned lock, never panicking.
+/// executor created from one context reuses the pipelines compiled by earlier executors.
+/// `Clone` returns another handle to the same shared state, equivalent to
+/// [`PipelineCache::share`]. Calling [`PipelineCache::clear`] through any handle clears the
+/// shared cached state for all handles. All methods lock the state for their duration and
+/// recover a poisoned lock, never panicking.
 #[derive(Clone)]
 pub struct PipelineCache {
     shared: Arc<Mutex<Shared>>,

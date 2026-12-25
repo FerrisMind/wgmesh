@@ -1,8 +1,9 @@
 //! GPU-resident mesh storage, shared kernel scaffolding and operation modules.
 //!
 //! [`GpuMeshData`] owns the canonical mesh buffers (`[f32; 4]` vertices and
-//! `[u32; 4]` faces). [`GpuExecutor`] owns the context, buffer pool, pipeline
-//! cache and dispatch accounting used by mesh pipelines. [`PassStats`] records
+//! `[u32; 4]` faces). [`GpuExecutor`] owns the context, buffer pool, a handle
+//! to the context-shared pipeline cache and dispatch accounting used by mesh
+//! pipelines. [`PassStats`] records
 //! the number of stages and compute dispatches issued by an operation, and
 //! [`GpuOpResult`] pairs a resulting payload with those counts.
 
@@ -33,7 +34,8 @@ use wgmesh_core::{MeshData, Result};
 
 use crate::{BufferPool, GpuContext, PipelineCache};
 
-/// Owns the context, buffer pool, pipeline cache and accounting helpers for mesh operations.
+/// Owns the context, buffer pool, a handle to the context-shared pipeline
+/// cache and accounting helpers for mesh operations.
 pub struct GpuExecutor {
     context: GpuContext,
     pool: BufferPool,
