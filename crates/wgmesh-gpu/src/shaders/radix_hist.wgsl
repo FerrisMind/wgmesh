@@ -1,6 +1,7 @@
 // Per-workgroup histogram of the 8-bit digit at params.shift.
 // Each workgroup counts the digits of its 64 elements into a 256-bin local histogram
-// using shared atomics, then writes one row of `hist` (256 bins per workgroup).
+// using shared atomics, then writes its block's slice of the bin-major `hist`
+// (`hist[bin * blocks + block]`).
 
 struct RadixParams {
     n: u32,
@@ -43,7 +44,7 @@ fn main(@builtin(global_invocation_id) global_id: vec3<u32>,
         if (b >= 256u) {
             break;
         }
-        hist[block * 256u + b] = atomicLoad(&local_hist[b]);
+        hist[b * params.blocks + block] = atomicLoad(&local_hist[b]);
         b = b + 64u;
     }
 }

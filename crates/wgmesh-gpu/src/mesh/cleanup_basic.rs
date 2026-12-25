@@ -586,7 +586,7 @@ impl super::GpuExecutor {
                 &face_ids,
                 &mut scratch,
             )?;
-            passes.record(4 * 5);
+            passes.record(4 * 4);
             let order_by_max = scratch.values_a.clone();
             encode_kernel(
                 &ctx,
@@ -613,7 +613,7 @@ impl super::GpuExecutor {
                 &order_by_max,
                 &mut scratch,
             )?;
-            passes.record(4 * 5);
+            passes.record(4 * 4);
             let order_by_mid = scratch.values_a.clone();
             encode_kernel(
                 &ctx,
@@ -640,7 +640,7 @@ impl super::GpuExecutor {
                 &order_by_mid,
                 &mut scratch,
             )?;
-            passes.record(4 * 5);
+            passes.record(4 * 4);
             let final_order = scratch.values_a.clone();
             encode_kernel(
                 &ctx,
@@ -1122,7 +1122,7 @@ impl super::GpuExecutor {
                 &face_ids,
                 &mut scratch,
             )?;
-            passes.record(4 * 5);
+            passes.record(4 * 4);
             encode_kernel(
                 &ctx,
                 &mut self.cache,
