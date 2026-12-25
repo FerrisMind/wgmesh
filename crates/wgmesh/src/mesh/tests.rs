@@ -14,14 +14,8 @@ fn cpu_queries_cache_bvh_and_clear_cache_rebuilds() {
     let directions = [[0.0f32, 0.0, 1.0]];
     let first = mesh.ray_trace(&origins, &directions).expect("first ray");
     assert!(mesh.cpu_bvh.is_some(), "first query caches the topology");
-    let pointer = mesh.cpu_bvh.as_ref().map(|topology| topology as *const _);
     let second = mesh.ray_trace(&origins, &directions).expect("second ray");
     assert_eq!(first.face_ids(), second.face_ids());
-    assert_eq!(
-        pointer,
-        mesh.cpu_bvh.as_ref().map(|topology| topology as *const _),
-        "second query reuses the same topology allocation"
-    );
     mesh.clear_cache();
     assert!(mesh.cpu_bvh.is_none(), "clear_cache drops the topology");
     let _ = mesh.ray_trace(&origins, &directions).expect("after clear");

@@ -223,3 +223,72 @@ fn cross_leaf_equal_distance_tie_visits_lower_face_id_second() {
     assert_eq!(hits[0].distance, 1.0);
     assert_eq!(hits[0].uvw, [1.0, 0.0, 0.0]);
 }
+
+#[test]
+fn batch_reports_earliest_invalid_input_error() {
+    // Collapsed triangle at -f32::MAX: a query near +f32::MAX is finite in
+    // f64 but its closest distance exceeds the finite f32 range.
+    let vertices = [
+        -f32::MAX,
+        0.0,
+        0.0, //
+        -f32::MAX,
+        0.0,
+        0.0, //
+        -f32::MAX,
+        0.0,
+        0.0, //
+    ];
+    let bvh = MeshBvh::build(&vertices, &[0, 1, 2]).expect("build collapsed triangle");
+    let nan_point = [f32::NAN, 0.0, 0.0];
+    let far_point = [f32::MAX, f32::MAX, 0.0];
+
+    let one = rayon::ThreadPoolBuilder::new()
+        .num_threads(1)
+        .build()
+        .expect("one-thread pool");
+    let four = rayon::ThreadPoolBuilder::new()
+        .num_threads(4)
+        .build()
+        .expect("four-thread pool");
+    let single_nan = one.install(|| {
+        format!(
+            "{:?}",
+            bvh.unsigned_distance(&[nan_point])
+                .expect_err("nan point must fail")
+        )
+    });
+    let single_far = one.install(|| {
+        format!(
+            "{:?}",
+            bvh.unsigned_distance(&[far_point])
+                .expect_err("far point must fail")
+        )
+    });
+    assert_ne!(
+        single_nan, single_far,
+        "invalid inputs must yield distinct errors"
+    );
+
+    let batch = [nan_point, far_point];
+    for (threads, pool) in [(1, &one), (4, &four)] {
+        pool.install(|| {
+            let unsigned = bvh.unsigned_distance(&batch).expect_err("batch must fail");
+            assert_eq!(
+                format!("{unsigned:?}"),
+                single_nan,
+                "{threads}-thread unsigned_distance must report the earlier input error"
+            );
+            for mode in [SignedDistanceMode::Watertight, SignedDistanceMode::RayStab] {
+                let signed = bvh
+                    .signed_distance(&batch, mode)
+                    .expect_err("batch must fail");
+                assert_eq!(
+                    format!("{signed:?}"),
+                    single_nan,
+                    "{threads}-thread signed_distance {mode:?} must report the earlier input error"
+                );
+            }
+        });
+    }
+}
