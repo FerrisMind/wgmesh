@@ -326,6 +326,58 @@ impl BufferPool {
         })
     }
 
+    /// Copy `len` elements starting at `offset_elems` back to the host.
+    ///
+    /// # Errors
+    /// Same validation/mapping errors as [`BufferPool::readback`], plus `InvalidInput` when the
+    /// offset range exceeds `buffer.size()`.
+    pub(crate) fn readback_at<T: Pod>(
+        &mut self,
+        buffer: &wgpu::Buffer,
+        offset_elems: usize,
+        len: usize,
+    ) -> Result<Vec<T>> {
+        let elem_size = std::mem::size_of::<T>();
+        if elem_size == 0 {
+            return Err(WgMeshError::InvalidInput(ErrorDetail::new(
+                "cannot read back a zero-sized type".to_owned(),
+            )));
+        }
+        if std::mem::align_of::<T>() > ALIGNMENT as usize {
+            return Err(WgMeshError::InvalidInput(ErrorDetail::new(format!(
+                "type alignment {} exceeds buffer alignment {ALIGNMENT}",
+                std::mem::align_of::<T>()
+            ))));
+        }
+        if len == 0 {
+            return Ok(Vec::new());
+        }
+        let byte_offset = offset_elems.checked_mul(elem_size).ok_or_else(|| {
+            WgMeshError::InvalidInput(ErrorDetail::new(
+                "readback offset overflows usize".to_owned(),
+            ))
+        })?;
+        let byte_len = len.checked_mul(elem_size).ok_or_else(|| {
+            WgMeshError::InvalidInput(ErrorDetail::new(
+                "readback byte length overflows usize".to_owned(),
+            ))
+        })?;
+        let offset = u64::try_from(byte_offset).map_err(|_| {
+            WgMeshError::InvalidInput(ErrorDetail::new(format!(
+                "readback offset {byte_offset} does not fit in u64"
+            )))
+        })?;
+        self.readback_raw_at(buffer, offset, byte_len, |bytes| {
+            bytemuck::try_cast_slice::<u8, T>(bytes)
+                .map(<[T]>::to_vec)
+                .map_err(|err| {
+                    WgMeshError::InternalError(ErrorDetail::new(format!(
+                        "readback bytes cannot be reinterpreted as target type: {err}"
+                    )))
+                })
+        })
+    }
+
     /// Byte-wise variant of [`BufferPool::readback`]; `len == 0` returns an empty `Vec`.
     ///
     /// # Errors
@@ -349,6 +401,23 @@ impl BufferPool {
         first: &wgpu::Buffer,
         first_len: usize,
         second: &wgpu::Buffer,
+        second_len: usize,
+    ) -> Result<(Vec<T>, Vec<T>)> {
+        self.readback_pair_at(first, 0, first_len, second, 0, second_len)
+    }
+
+    /// Read two same-type ranges with one staging copy, one submit, one map and one poll.
+    ///
+    /// # Errors
+    /// Same validation/mapping errors as [`BufferPool::readback`], plus `InvalidInput` when
+    /// either offset is misaligned or either range exceeds its buffer.
+    pub(crate) fn readback_pair_at<T: Pod>(
+        &mut self,
+        first: &wgpu::Buffer,
+        first_offset: u64,
+        first_len: usize,
+        second: &wgpu::Buffer,
+        second_offset: u64,
         second_len: usize,
     ) -> Result<(Vec<T>, Vec<T>)> {
         let elem_size = std::mem::size_of::<T>();
@@ -383,9 +452,15 @@ impl BufferPool {
                 "readback length {second_bytes} does not fit in u64"
             )))
         })?;
-        for (len, size, buffer, bytes) in [
-            (first_len, elem_size, first, first_bytes_u64),
-            (second_len, elem_size, second, second_bytes_u64),
+        for (len, size, buffer, bytes, offset) in [
+            (first_len, elem_size, first, first_bytes_u64, first_offset),
+            (
+                second_len,
+                elem_size,
+                second,
+                second_bytes_u64,
+                second_offset,
+            ),
         ] {
             if !bytes.is_multiple_of(ALIGNMENT) {
                 return Err(WgMeshError::InvalidInput(ErrorDetail::new(format!(
@@ -393,10 +468,19 @@ impl BufferPool {
                     len * size
                 ))));
             }
-            if bytes > buffer.size() {
+            if !offset.is_multiple_of(ALIGNMENT) || !offset.is_multiple_of(size as u64) {
                 return Err(WgMeshError::InvalidInput(ErrorDetail::new(format!(
-                    "readback length {} exceeds buffer size {}",
-                    len * size,
+                    "readback offset {offset} is not aligned to {ALIGNMENT} and element size {size}"
+                ))));
+            }
+            let end = offset.checked_add(bytes).ok_or_else(|| {
+                WgMeshError::InvalidInput(ErrorDetail::new(
+                    "readback range overflows u64".to_owned(),
+                ))
+            })?;
+            if end > buffer.size() {
+                return Err(WgMeshError::InvalidInput(ErrorDetail::new(format!(
+                    "readback range {offset}..{end} exceeds buffer size {}",
                     buffer.size()
                 ))));
             }
@@ -414,8 +498,18 @@ impl BufferPool {
         if total_u64 > self.limits.max_buffer_size {
             // A combined staging buffer would exceed the device limit even though each output
             // fits; fall back to two independent transfers to preserve single-readback limits.
-            let first = self.readback::<T>(first, first_len)?;
-            let second = self.readback::<T>(second, second_len)?;
+            let first_elems = usize::try_from(first_offset / elem_size as u64).map_err(|_| {
+                WgMeshError::LimitExceeded(ErrorDetail::new(
+                    "readback offset overflows usize".to_owned(),
+                ))
+            })?;
+            let second_elems = usize::try_from(second_offset / elem_size as u64).map_err(|_| {
+                WgMeshError::LimitExceeded(ErrorDetail::new(
+                    "readback offset overflows usize".to_owned(),
+                ))
+            })?;
+            let first = self.readback_at::<T>(first, first_elems, first_len)?;
+            let second = self.readback_at::<T>(second, second_elems, second_len)?;
             return Ok((first, second));
         }
         let total = usize::try_from(total_u64).map_err(|_| {
@@ -431,12 +525,18 @@ impl BufferPool {
                     label: Some("wgmesh-pool-readback-pair"),
                 });
             if first_bytes_u64 > 0 {
-                encoder.copy_buffer_to_buffer(first, 0, &staging, 0, first_bytes_u64);
+                encoder.copy_buffer_to_buffer(
+                    first,
+                    first_offset,
+                    &staging,
+                    0,
+                    first_bytes_u64,
+                );
             }
             if second_bytes_u64 > 0 {
                 encoder.copy_buffer_to_buffer(
                     second,
-                    0,
+                    second_offset,
                     &staging,
                     first_bytes_u64,
                     second_bytes_u64,
@@ -474,14 +574,34 @@ impl BufferPool {
         len: usize,
         decode: impl FnOnce(&[u8]) -> Result<T>,
     ) -> Result<T> {
+        self.readback_raw_at(buffer, 0, len, decode)
+    }
+
+    fn readback_raw_at<T>(
+        &mut self,
+        buffer: &wgpu::Buffer,
+        offset: u64,
+        len: usize,
+        decode: impl FnOnce(&[u8]) -> Result<T>,
+    ) -> Result<T> {
         let len_u64 = u64::try_from(len).map_err(|_| {
             WgMeshError::InvalidInput(ErrorDetail::new(format!(
                 "readback length {len} does not fit in u64"
             )))
         })?;
-        if len_u64 > buffer.size() {
+        if !offset.is_multiple_of(ALIGNMENT) {
             return Err(WgMeshError::InvalidInput(ErrorDetail::new(format!(
-                "readback length {len} exceeds buffer size {}",
+                "readback offset {offset} is not aligned to {ALIGNMENT}"
+            ))));
+        }
+        let end = offset.checked_add(len_u64).ok_or_else(|| {
+            WgMeshError::InvalidInput(ErrorDetail::new(
+                "readback range overflows u64".to_owned(),
+            ))
+        })?;
+        if end > buffer.size() {
+            return Err(WgMeshError::InvalidInput(ErrorDetail::new(format!(
+                "readback range {offset}..{end} exceeds buffer size {}",
                 buffer.size()
             ))));
         }
@@ -497,7 +617,7 @@ impl BufferPool {
                 .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                     label: Some("wgmesh-pool-readback"),
                 });
-            encoder.copy_buffer_to_buffer(buffer, 0, &staging, 0, len_u64);
+            encoder.copy_buffer_to_buffer(buffer, offset, &staging, 0, len_u64);
             submit_encoder(&self.device, &self.queue, encoder)
         };
         let result = match copy_result {

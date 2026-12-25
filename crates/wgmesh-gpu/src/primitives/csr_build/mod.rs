@@ -8,8 +8,8 @@ use bytemuck::{Pod, Zeroable};
 use wgmesh_core::ErrorDetail;
 use wgmesh_core::{Result, WgMeshError};
 
-use super::radix_sort_pairs::{RadixScratch, encode_radix_sort_pairs};
-use super::scan::{ScanParams, ScanScratch, encode_scan};
+use super::radix_sort_pairs::{RadixScratch, encode_radix_sort_pairs_in_pass};
+use super::scan::{ScanParams, ScanScratch, encode_scan_in_pass};
 use super::{validate_len, workgroup_count};
 use crate::error::{capture_gpu_errors, submit_encoder};
 use crate::{BindingSpec, BufferKind, BufferPool, GpuContext, PipelineCache};
@@ -258,40 +258,34 @@ pub fn csr_build_u32(
             label: Some("wgmesh-csr-build"),
         });
         {
-            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some("wgmesh-csr-count-pass"),
+            let mut compute = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("wgmesh-csr-build-pass"),
                 timestamp_writes: None,
             });
-            pass.set_pipeline(&count_pipeline);
-            pass.set_bind_group(0, &count_group, &[]);
-            pass.dispatch_workgroups(workgroup_count(m), 1, 1);
-        }
-        encode_scan(
-            ctx,
-            cache,
-            &mut encoder,
-            &counts_buf,
-            &offsets_buf,
-            n_rows,
-            &scan_params_buf,
-            &scan_scratch,
-        )?;
-        encode_radix_sort_pairs(
-            ctx,
-            cache,
-            &mut encoder,
-            &rows_buf,
-            &idx_buf,
-            &mut radix_scratch,
-        )?;
-        {
-            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some("wgmesh-csr-gather-pass"),
-                timestamp_writes: None,
-            });
-            pass.set_pipeline(&gather_pipeline);
-            pass.set_bind_group(0, &gather_group, &[]);
-            pass.dispatch_workgroups(workgroup_count(m), 1, 1);
+            compute.set_pipeline(&count_pipeline);
+            compute.set_bind_group(0, &count_group, &[]);
+            compute.dispatch_workgroups(workgroup_count(m), 1, 1);
+            encode_scan_in_pass(
+                ctx,
+                cache,
+                &mut compute,
+                &counts_buf,
+                &offsets_buf,
+                n_rows,
+                &scan_params_buf,
+                &scan_scratch,
+            )?;
+            encode_radix_sort_pairs_in_pass(
+                ctx,
+                cache,
+                &mut compute,
+                &rows_buf,
+                &idx_buf,
+                &mut radix_scratch,
+            )?;
+            compute.set_pipeline(&gather_pipeline);
+            compute.set_bind_group(0, &gather_group, &[]);
+            compute.dispatch_workgroups(workgroup_count(m), 1, 1);
         }
         // Offsets[0..n_rows] are written by the scan; the sentinel offsets[n_rows] = m is
         // queued before the compute submit so it completes ahead of the scan writes.

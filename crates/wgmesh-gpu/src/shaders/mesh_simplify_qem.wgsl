@@ -52,53 +52,30 @@ fn simpl_vec3_finite(value: vec3<f32>) -> bool {
     return xm_is_finite(value.x) && xm_is_finite(value.y) && xm_is_finite(value.z);
 }
 
-// The helpers below drive fixed 3-element loops with a runtime trip count
-// derived from the runtime zero word. This keeps one exact call site per
-// operation instead of duplicating the exact integer fallbacks across
-// components, which otherwise makes device shader compilation very slow.
+// The helpers below spell out every component so the exact operations remain
+// visible to the shader compiler without local arrays or dynamic indexing.
+// This keeps register pressure and code generation stable across backends.
 fn simpl_sub3(a: vec3<f32>, b: vec3<f32>, z: u32) -> vec3<f32> {
-    let av = array<f32, 3>(a.x, a.y, a.z);
-    let bv = array<f32, 3>(b.x, b.y, b.z);
-    var out = array<f32, 3>(0.0, 0.0, 0.0);
-    let count = z + 3u;
-    for (var i = 0u; i < count; i = i + 1u) {
-        out[i] = xm_sub(av[i], bv[i], z);
-    }
-    return vec3<f32>(out[0], out[1], out[2]);
+    let x = xm_sub(a.x, b.x, z);
+    let y = xm_sub(a.y, b.y, z);
+    let w = xm_sub(a.z, b.z, z);
+    return vec3<f32>(x, y, w);
 }
 
 fn simpl_cross(a: vec3<f32>, b: vec3<f32>, z: u32) -> vec3<f32> {
-    let av = array<f32, 3>(a.x, a.y, a.z);
-    let bv = array<f32, 3>(b.x, b.y, b.z);
-    var out = array<f32, 3>(0.0, 0.0, 0.0);
-    let count = z + 3u;
-    for (var i = 0u; i < count; i = i + 1u) {
-        let i1 = (i + 1u) % 3u;
-        let i2 = (i + 2u) % 3u;
-        out[i] = xm_sub(
-            xm_mul(av[i1], bv[i2], z),
-            xm_mul(av[i2], bv[i1], z),
-            z
-        );
-    }
-    return vec3<f32>(out[0], out[1], out[2]);
+    let x = xm_sub(xm_mul(a.y, b.z, z), xm_mul(a.z, b.y, z), z);
+    let y = xm_sub(xm_mul(a.z, b.x, z), xm_mul(a.x, b.z, z), z);
+    let w = xm_sub(xm_mul(a.x, b.y, z), xm_mul(a.y, b.x, z), z);
+    return vec3<f32>(x, y, w);
 }
 
 // Left-associative dot product matching CPU `a[0]*b[0] + a[1]*b[1] + a[2]*b[2]`.
 fn simpl_dot(a: vec3<f32>, b: vec3<f32>, z: u32) -> f32 {
-    let av = array<f32, 3>(a.x, a.y, a.z);
-    let bv = array<f32, 3>(b.x, b.y, b.z);
-    var acc = 0.0;
-    let count = z + 3u;
-    for (var i = 0u; i < count; i = i + 1u) {
-        let term = xm_mul(av[i], bv[i], z);
-        if (i == 0u) {
-            acc = term;
-        } else {
-            acc = xm_add(acc, term, z);
-        }
-    }
-    return acc;
+    let t0 = xm_mul(a.x, b.x, z);
+    let t1 = xm_mul(a.y, b.y, z);
+    let t2 = xm_mul(a.z, b.z, z);
+    let acc1 = xm_add(t0, t1, z);
+    return xm_add(acc1, t2, z);
 }
 
 fn simpl_norm2(a: vec3<f32>, z: u32) -> f32 {
@@ -154,17 +131,10 @@ fn simpl_incident_triangle(
         return IncidentResult(false, 0.0, 0u);
     }
     let new_e0 = simpl_sub3(nc, nb, zero);
-    let edge_vecs = array<vec3<f32>, 3>(new_e0, new_e1, new_e2);
-    var denom = 0.0;
-    let count3 = zero + 3u;
-    for (var i = 0u; i < count3; i = i + 1u) {
-        let n = simpl_norm2(edge_vecs[i], zero);
-        if (i == 0u) {
-            denom = n;
-        } else {
-            denom = xm_add(denom, n, zero);
-        }
-    }
+    let d0 = simpl_norm2(new_e0, zero);
+    let d1 = simpl_norm2(new_e1, zero);
+    let d2 = simpl_norm2(new_e2, zero);
+    var denom = xm_add(xm_add(d0, d1, zero), d2, zero);
     // Exact f32 bit pattern of `1e-12` matching the CPU reference.
     let denom_floor = bitcast<f32>(0x2b8cbcccu);
     if (simpl_lt(denom, denom_floor)) {
@@ -346,8 +316,7 @@ fn vertex_boundary_flags(@builtin(global_invocation_id) global_id: vec3<u32>) {
 }
 
 // Accumulate the mean skinny term for each edge. This is a separate dispatch
-// from `edge_cost` so each kernel's exact-arithmetic call graph stays small
-// (device shader compilers otherwise take minutes on one large kernel).
+// from `edge_cost` so each kernel's exact-arithmetic call graph stays small.
 // `edge_skinny[2 * id]` holds the averaged skinny term and
 // `edge_skinny[2 * id + 1]` holds the average count as f32 bits, or
 // `0xffffffff` when an incident triangle flipped its normal.

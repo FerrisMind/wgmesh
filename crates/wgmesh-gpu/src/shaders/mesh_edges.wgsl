@@ -39,6 +39,7 @@ struct EdgeParams {
 @group(0) @binding(12) var<storage, read> run_prefix: array<u32>;
 @group(0) @binding(13) var<storage, read_write> face2edge: array<u32>;
 @group(0) @binding(14) var<storage, read_write> edge_endpoints: array<u32>;
+@group(0) @binding(15) var<storage, read_write> counts: array<u32>;
 
 @compute @workgroup_size(64)
 fn expand_edges(@builtin(global_invocation_id) global_id: vec3<u32>) {
@@ -100,6 +101,9 @@ fn edge_finalize(@builtin(global_invocation_id) global_id: vec3<u32>) {
     let index = global_id.x;
     if (index >= params.n) {
         return;
+    }
+    if (index == 0u) {
+        counts[0u] = run_prefix[params.n - 1u];
     }
     let ordinal = run_prefix[index] - 1u;
     let slot = final_order[index];

@@ -8,7 +8,7 @@ use bytemuck::{Pod, Zeroable};
 use wgmesh_core::ErrorDetail;
 use wgmesh_core::{Result, WgMeshError};
 
-use super::scan::{ScanParams, ScanScratch, encode_scan};
+use super::scan::{ScanParams, ScanScratch, encode_scan_in_pass};
 use super::{validate_len, workgroup_count};
 use crate::error::{capture_gpu_errors, submit_encoder};
 use crate::{BindingSpec, BufferKind, BufferPool, GpuContext, PipelineCache};
@@ -131,24 +131,24 @@ pub fn compact_u32(
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
             label: Some("wgmesh-compact"),
         });
-        encode_scan(
-            ctx,
-            cache,
-            &mut encoder,
-            &flags_buf,
-            &prefix_buf,
-            n,
-            &scan_params_buf,
-            &scratch,
-        )?;
         {
-            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some("wgmesh-compact-scatter-pass"),
+            let mut compute = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("wgmesh-compact-pass"),
                 timestamp_writes: None,
             });
-            pass.set_pipeline(&scatter_pipeline);
-            pass.set_bind_group(0, &scatter_group, &[]);
-            pass.dispatch_workgroups(blocks, 1, 1);
+            encode_scan_in_pass(
+                ctx,
+                cache,
+                &mut compute,
+                &flags_buf,
+                &prefix_buf,
+                n,
+                &scan_params_buf,
+                &scratch,
+            )?;
+            compute.set_pipeline(&scatter_pipeline);
+            compute.set_bind_group(0, &scatter_group, &[]);
+            compute.dispatch_workgroups(blocks, 1, 1);
         }
         submit_encoder(device, queue, encoder)?;
         pool.readback::<u32>(&output_buf, count as usize)

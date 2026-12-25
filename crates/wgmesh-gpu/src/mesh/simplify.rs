@@ -1,8 +1,7 @@
 //! Deterministic GPU QEM mesh simplification.
 //!
 //! Mirrors the observable semantics of the CPU reference
-//! (`wgmesh-cpu::qem::simplify_cumesh_with`, following the reference
-//! arithmetic) while keeping the mesh
+//! (`wgmesh-cpu::qem::simplify_cumesh_with`) while keeping the mesh
 //! GPU-resident across threshold passes. Only per-pass scalar counts are read
 //! back to the host to drive the threshold loop; positions and faces never
 //! round-trip through the CPU during simplification.
@@ -51,7 +50,7 @@ use super::exact_math::exact_math_source;
 use super::storage::{GpuMeshData, GpuOpResult, PassStats};
 use super::wgsl::{MESH_WORKGROUP_SIZE, concatenate_sources};
 use crate::error::capture_gpu_errors;
-use crate::primitives::scan::{ScanParams, ScanScratch, encode_scan};
+use crate::primitives::scan::{ScanParams, ScanScratch, encode_scan_in_pass};
 use crate::{BindingSpec, BufferKind, BufferPool, GpuContext, PipelineCache};
 
 const QEM_WGSL: &str = include_str!("../shaders/mesh_simplify_qem.wgsl");
@@ -124,14 +123,10 @@ fn simpl_collapse_placement(
         w0 = 0.0;
         w1 = 1.0;
     }
-    let p0a = array<f32, 3>(p0.x, p0.y, p0.z);
-    let p1a = array<f32, 3>(p1.x, p1.y, p1.z);
-    var out = array<f32, 3>(0.0, 0.0, 0.0);
-    let count = z + 3u;
-    for (var i = 0u; i < count; i = i + 1u) {
-        out[i] = xm_add(xm_mul(p0a[i], w0, z), xm_mul(p1a[i], w1, z), z);
-    }
-    return vec3<f32>(out[0], out[1], out[2]);
+    let x = xm_add(xm_mul(p0.x, w0, z), xm_mul(p1.x, w1, z), z);
+    let y = xm_add(xm_mul(p0.y, w0, z), xm_mul(p1.y, w1, z), z);
+    let w = xm_add(xm_mul(p0.z, w0, z), xm_mul(p1.z, w1, z), z);
+    return vec3<f32>(x, y, w);
 }
 "#;
 
@@ -154,8 +149,6 @@ const MAX_PASSES: usize = 512;
 const MAX_THRESHOLD: f32 = 1e30;
 /// Zero-collapse streak cap before giving up (CPU safety net).
 const ZERO_STREAK_LIMIT: usize = 64;
-/// Number of scalar control slots in the host-visible counts buffer.
-const SIMPLIFY_COUNTS_LEN: usize = 16;
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Pod, Zeroable)]
@@ -277,7 +270,7 @@ fn create_group(
 fn encode_kernel(
     ctx: &GpuContext,
     cache: &mut PipelineCache,
-    encoder: &mut wgpu::CommandEncoder,
+    pass: &mut wgpu::ComputePass<'_>,
     source: &str,
     entry: &str,
     specs: &[BindingSpec],
@@ -292,15 +285,9 @@ fn encode_kernel(
     let layout = cache.bind_group_layout(specs)?;
     let pipeline = cache.compute_pipeline(source, entry, specs)?;
     let group = create_group(device, &layout, entries)?;
-    {
-        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-            label: Some("wgmesh-mesh-simplify-pass"),
-            timestamp_writes: None,
-        });
-        pass.set_pipeline(&pipeline);
-        pass.set_bind_group(0, &group, &[]);
-        pass.dispatch_workgroups(blocks, 1, 1);
-    }
+    pass.set_pipeline(&pipeline);
+    pass.set_bind_group(0, &group, &[]);
+    pass.dispatch_workgroups(blocks, 1, 1);
     passes.record(1);
     Ok(())
 }
@@ -311,7 +298,7 @@ fn encode_scan_stage(
     pool: &mut BufferPool,
     cache: &mut PipelineCache,
     local: &mut PoolKeep,
-    encoder: &mut wgpu::CommandEncoder,
+    pass: &mut wgpu::ComputePass<'_>,
     input: &wgpu::Buffer,
     output: &wgpu::Buffer,
     n: u32,
@@ -323,7 +310,7 @@ fn encode_scan_stage(
         return Ok(());
     }
     let params = local.uniform(pool, &ScanParams::new(n, inclusive))?;
-    encode_scan(ctx, cache, encoder, input, output, n, &params, scratch)?;
+    encode_scan_in_pass(ctx, cache, pass, input, output, n, &params, scratch)?;
     passes.record(3);
     Ok(())
 }
@@ -349,7 +336,6 @@ struct Work {
     face_prefix: wgpu::Buffer,
     flags: wgpu::Buffer,
     used_flags: wgpu::Buffer,
-    counts: wgpu::Buffer,
 }
 
 struct PassOutcome {
@@ -368,7 +354,6 @@ fn face_filter_encodings(
     current_faces: &wgpu::Buffer,
     flags: &wgpu::Buffer,
     face_prefix: &wgpu::Buffer,
-    counts: &wgpu::Buffer,
 ) -> Result<(u32, PassStats)> {
     let face_count = mesh.face_count();
     let vertex_count = mesh.vertex_count();
@@ -399,10 +384,14 @@ fn face_filter_encodings(
         let options = SimplifyOptions::default();
         let params = make_params(face_count, vertex_count, face_count, 0, &options, 0.0);
         let params_buf = local.uniform(pool, &params)?;
+        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+            label: Some("wgmesh-mesh-simplify-filter-pass"),
+            timestamp_writes: None,
+        });
         encode_kernel(
             ctx,
             cache,
-            &mut encoder,
+            &mut pass,
             COMPACT_WGSL,
             "face_valid_flags",
             &[
@@ -419,7 +408,7 @@ fn face_filter_encodings(
             pool,
             cache,
             &mut local,
-            &mut encoder,
+            &mut pass,
             flags,
             face_prefix,
             face_count,
@@ -430,7 +419,7 @@ fn face_filter_encodings(
         encode_kernel(
             ctx,
             cache,
-            &mut encoder,
+            &mut pass,
             COMPACT_WGSL,
             "scatter_valid_faces",
             &[
@@ -450,9 +439,9 @@ fn face_filter_encodings(
             blocks_for(face_count),
             &mut passes,
         )?;
-        encoder.copy_buffer_to_buffer(face_prefix, u64::from(face_count - 1) * 4, counts, 0, 4);
+        drop(pass);
         let _ = queue.submit([encoder.finish()]);
-        let valid = pool.readback::<u32>(counts, 1)?;
+        let valid = pool.readback_at::<u32>(face_prefix, (face_count - 1) as usize, 1)?;
         Ok((valid[0], passes))
     })();
     scan_scratch.release(pool);
@@ -512,6 +501,10 @@ fn run_simplify_pass(
             let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("wgmesh-mesh-simplify-pass"),
             });
+            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("wgmesh-mesh-simplify-compute"),
+                timestamp_writes: None,
+            });
 
             // --- edge face occurrence counts (integer atomics only) --------
             if edge_count > 0 {
@@ -527,7 +520,7 @@ fn run_simplify_pass(
                 encode_kernel(
                     ctx,
                     cache,
-                    &mut encoder,
+                    &mut pass,
                     qem_source(),
                     "clear_u32",
                     &[BindingSpec::uniform(0), BindingSpec::storage(12)],
@@ -549,7 +542,7 @@ fn run_simplify_pass(
                 encode_kernel(
                     ctx,
                     cache,
-                    &mut encoder,
+                    &mut pass,
                     qem_source(),
                     "count_edge_faces",
                     &[
@@ -580,7 +573,7 @@ fn run_simplify_pass(
             encode_kernel(
                 ctx,
                 cache,
-                &mut encoder,
+                &mut pass,
                 qem_source(),
                 "clear_u32",
                 &[BindingSpec::uniform(0), BindingSpec::storage(12)],
@@ -591,7 +584,7 @@ fn run_simplify_pass(
             encode_kernel(
                 ctx,
                 cache,
-                &mut encoder,
+                &mut pass,
                 qem_source(),
                 "vertex_boundary_flags",
                 &[
@@ -631,7 +624,7 @@ fn run_simplify_pass(
             encode_kernel(
                 ctx,
                 cache,
-                &mut encoder,
+                &mut pass,
                 qem_source(),
                 "build_face_planes",
                 &[
@@ -652,7 +645,7 @@ fn run_simplify_pass(
             encode_kernel(
                 ctx,
                 cache,
-                &mut encoder,
+                &mut pass,
                 qem_source(),
                 "normalize_face_planes",
                 &[
@@ -683,7 +676,7 @@ fn run_simplify_pass(
             encode_kernel(
                 ctx,
                 cache,
-                &mut encoder,
+                &mut pass,
                 qem_source(),
                 "vertex_quadrics",
                 &[
@@ -718,7 +711,7 @@ fn run_simplify_pass(
                 encode_kernel(
                     ctx,
                     cache,
-                    &mut encoder,
+                    &mut pass,
                     qem_source(),
                     "edge_incident",
                     &[
@@ -747,7 +740,7 @@ fn run_simplify_pass(
                 encode_kernel(
                     ctx,
                     cache,
-                    &mut encoder,
+                    &mut pass,
                     qem_source(),
                     "edge_cost",
                     &[
@@ -786,7 +779,7 @@ fn run_simplify_pass(
             encode_kernel(
                 ctx,
                 cache,
-                &mut encoder,
+                &mut pass,
                 select_source(),
                 "vertex_min_pack",
                 &[
@@ -823,7 +816,7 @@ fn run_simplify_pass(
             encode_kernel(
                 ctx,
                 cache,
-                &mut encoder,
+                &mut pass,
                 select_source(),
                 "propagate_face_min",
                 &[
@@ -831,12 +824,14 @@ fn run_simplify_pass(
                     BindingSpec::storage_read_only(3),
                     BindingSpec::storage(7),
                     BindingSpec::storage(8),
+                    BindingSpec::storage(16),
                 ],
                 &[
                     (0, &prop_buf),
                     (3, current_faces),
                     (7, &work.vertex_min_pairs),
                     (8, &work.face_propagated),
+                    (16, &work.fallback_state),
                 ],
                 blocks_for(face_count),
                 &mut passes,
@@ -853,11 +848,10 @@ fn run_simplify_pass(
                     threshold,
                 );
                 let select_buf = local.uniform(pool, &select_params)?;
-                encoder.clear_buffer(&work.fallback_state, 0, None);
                 encode_kernel(
                     ctx,
                     cache,
-                    &mut encoder,
+                    &mut pass,
                     select_source(),
                     "edge_select",
                     &[
@@ -888,7 +882,7 @@ fn run_simplify_pass(
                 encode_kernel(
                     ctx,
                     cache,
-                    &mut encoder,
+                    &mut pass,
                     select_source(),
                     "edge_fallback",
                     &[
@@ -920,7 +914,7 @@ fn run_simplify_pass(
             encode_kernel(
                 ctx,
                 cache,
-                &mut encoder,
+                &mut pass,
                 COMPACT_WGSL,
                 "clear_u32",
                 &[BindingSpec::uniform(0), BindingSpec::storage(15)],
@@ -931,7 +925,7 @@ fn run_simplify_pass(
             encode_kernel(
                 ctx,
                 cache,
-                &mut encoder,
+                &mut pass,
                 COMPACT_WGSL,
                 "clear_u32",
                 &[BindingSpec::uniform(0), BindingSpec::storage(15)],
@@ -952,7 +946,7 @@ fn run_simplify_pass(
                 encode_kernel(
                     ctx,
                     cache,
-                    &mut encoder,
+                    &mut pass,
                     select_source(),
                     "apply_collapse",
                     &[
@@ -995,7 +989,7 @@ fn run_simplify_pass(
             encode_kernel(
                 ctx,
                 cache,
-                &mut encoder,
+                &mut pass,
                 COMPACT_WGSL,
                 "vertex_keep_flags",
                 &[
@@ -1012,7 +1006,7 @@ fn run_simplify_pass(
                 pool,
                 cache,
                 &mut local,
-                &mut encoder,
+                &mut pass,
                 &work.flags,
                 &work.vertex_prefix,
                 vertex_count,
@@ -1020,18 +1014,11 @@ fn run_simplify_pass(
                 &scan_scratch,
                 &mut passes,
             )?;
-            encoder.copy_buffer_to_buffer(
-                &work.vertex_prefix,
-                u64::from(vertex_count - 1) * 4,
-                &work.counts,
-                0,
-                4,
-            );
 
             encode_kernel(
                 ctx,
                 cache,
-                &mut encoder,
+                &mut pass,
                 COMPACT_WGSL,
                 "compute_vertex_new_id",
                 &[
@@ -1054,7 +1041,7 @@ fn run_simplify_pass(
             encode_kernel(
                 ctx,
                 cache,
-                &mut encoder,
+                &mut pass,
                 COMPACT_WGSL,
                 "vertex_scatter",
                 &[
@@ -1092,7 +1079,7 @@ fn run_simplify_pass(
             encode_kernel(
                 ctx,
                 cache,
-                &mut encoder,
+                &mut pass,
                 COMPACT_WGSL,
                 "face_keep_flags",
                 &[
@@ -1115,7 +1102,7 @@ fn run_simplify_pass(
                 pool,
                 cache,
                 &mut local,
-                &mut encoder,
+                &mut pass,
                 &work.flags,
                 &work.face_prefix,
                 face_count,
@@ -1123,17 +1110,10 @@ fn run_simplify_pass(
                 &scan_scratch,
                 &mut passes,
             )?;
-            encoder.copy_buffer_to_buffer(
-                &work.face_prefix,
-                u64::from(face_count - 1) * 4,
-                &work.counts,
-                4,
-                4,
-            );
             encode_kernel(
                 ctx,
                 cache,
-                &mut encoder,
+                &mut pass,
                 COMPACT_WGSL,
                 "face_scatter",
                 &[
@@ -1154,11 +1134,19 @@ fn run_simplify_pass(
                 &mut passes,
             )?;
 
+            drop(pass);
             let _ = queue.submit([encoder.finish()]);
-            let results = pool.readback::<u32>(&work.counts, 2)?;
+            let (vertex_counts, face_counts) = pool.readback_pair_at::<u32>(
+                &work.vertex_prefix,
+                u64::from(vertex_count - 1) * 4,
+                1,
+                &work.face_prefix,
+                u64::from(face_count - 1) * 4,
+                1,
+            )?;
             Ok(PassOutcome {
-                vertex_count: results[0],
-                face_count: results[1],
+                vertex_count: vertex_counts[0],
+                face_count: face_counts[0],
                 passes,
             })
         })()
@@ -1197,13 +1185,17 @@ fn run_final_compaction(
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
             label: Some("wgmesh-mesh-simplify-final"),
         });
+        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+            label: Some("wgmesh-mesh-simplify-final-compute"),
+            timestamp_writes: None,
+        });
 
         let clear_params = make_params(vertex_count, vertex_count, face_count, 0, &options, 0.0);
         let clear_buf = local.uniform(pool, &clear_params)?;
         encode_kernel(
             ctx,
             cache,
-            &mut encoder,
+            &mut pass,
             COMPACT_WGSL,
             "clear_u32",
             &[BindingSpec::uniform(0), BindingSpec::storage(15)],
@@ -1216,7 +1208,7 @@ fn run_final_compaction(
         encode_kernel(
             ctx,
             cache,
-            &mut encoder,
+            &mut pass,
             COMPACT_WGSL,
             "mark_referenced",
             &[
@@ -1233,7 +1225,7 @@ fn run_final_compaction(
         encode_kernel(
             ctx,
             cache,
-            &mut encoder,
+            &mut pass,
             COMPACT_WGSL,
             "final_keep_flags",
             &[
@@ -1250,7 +1242,7 @@ fn run_final_compaction(
             pool,
             cache,
             &mut local,
-            &mut encoder,
+            &mut pass,
             &work.flags,
             &work.vertex_prefix,
             vertex_count,
@@ -1258,17 +1250,10 @@ fn run_final_compaction(
             &scan_scratch,
             &mut passes,
         )?;
-        encoder.copy_buffer_to_buffer(
-            &work.vertex_prefix,
-            u64::from(vertex_count - 1) * 4,
-            &work.counts,
-            0,
-            4,
-        );
         encode_kernel(
             ctx,
             cache,
-            &mut encoder,
+            &mut pass,
             COMPACT_WGSL,
             "final_new_id",
             &[
@@ -1289,7 +1274,7 @@ fn run_final_compaction(
         encode_kernel(
             ctx,
             cache,
-            &mut encoder,
+            &mut pass,
             COMPACT_WGSL,
             "final_vertex_scatter",
             &[
@@ -1314,7 +1299,7 @@ fn run_final_compaction(
         encode_kernel(
             ctx,
             cache,
-            &mut encoder,
+            &mut pass,
             COMPACT_WGSL,
             "final_face_remap",
             &[
@@ -1332,8 +1317,10 @@ fn run_final_compaction(
             blocks_for(face_count),
             &mut passes,
         )?;
+        drop(pass);
         let _ = queue.submit([encoder.finish()]);
-        let final_count = pool.readback::<u32>(&work.counts, 1)?;
+        let final_count =
+            pool.readback_at::<u32>(&work.vertex_prefix, (vertex_count - 1) as usize, 1)?;
         Ok((final_count[0], passes))
     })();
     scan_scratch.release(pool);
@@ -1398,7 +1385,6 @@ fn simplify_impl(
         let (_, flags) =
             persistent.storage(pool, u64::from(vertex_count.max(input_face_count)) * 4)?;
         let (_, face_prefix) = persistent.storage(pool, u64::from(input_face_count) * 4)?;
-        let (_, counts) = persistent.storage(pool, (SIMPLIFY_COUNTS_LEN * 4) as u64)?;
 
         let (valid_faces, mut passes) = face_filter_encodings(
             ctx,
@@ -1409,7 +1395,6 @@ fn simplify_impl(
             &current_faces,
             &flags,
             &face_prefix,
-            &counts,
         )?;
 
         if valid_faces == 0 {
@@ -1473,7 +1458,6 @@ fn simplify_impl(
             face_prefix,
             flags,
             used_flags,
-            counts,
         };
 
         let mut vertex_count_now = vertex_count;

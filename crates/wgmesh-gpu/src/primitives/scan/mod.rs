@@ -190,6 +190,32 @@ pub(crate) fn encode_scan(
     if n == 0 {
         return Ok(());
     }
+    let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+        label: Some("wgmesh-scan-pass"),
+        timestamp_writes: None,
+    });
+    encode_scan_in_pass(ctx, cache, &mut pass, input, output, n, params, scratch)
+}
+
+/// Encodes the three scan dispatches into an existing compute pass so the
+/// dependency barriers stay inline with the dispatch body.
+///
+/// # Errors
+/// Same as [`encode_scan`].
+#[allow(clippy::too_many_arguments)] // fixed signature shared by compact/csr callers
+pub(crate) fn encode_scan_in_pass(
+    ctx: &GpuContext,
+    cache: &mut PipelineCache,
+    pass: &mut wgpu::ComputePass<'_>,
+    input: &wgpu::Buffer,
+    output: &wgpu::Buffer,
+    n: u32,
+    params: &wgpu::Buffer,
+    scratch: &ScanScratch,
+) -> Result<()> {
+    if n == 0 {
+        return Ok(());
+    }
     let blocks = validate_blocks(ctx, n)?;
     let device = ctx.device()?;
 
@@ -289,33 +315,15 @@ pub(crate) fn encode_scan(
         })
     })?;
 
-    {
-        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-            label: Some("wgmesh-scan-block-pass"),
-            timestamp_writes: None,
-        });
-        pass.set_pipeline(&block_scan_pipeline);
-        pass.set_bind_group(0, &block_scan_group, &[]);
-        pass.dispatch_workgroups(blocks, 1, 1);
-    }
-    {
-        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-            label: Some("wgmesh-scan-block-sums-pass"),
-            timestamp_writes: None,
-        });
-        pass.set_pipeline(&block_sums_pipeline);
-        pass.set_bind_group(0, &block_sums_group, &[]);
-        pass.dispatch_workgroups(1, 1, 1);
-    }
-    {
-        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-            label: Some("wgmesh-scan-add-offsets-pass"),
-            timestamp_writes: None,
-        });
-        pass.set_pipeline(&add_offsets_pipeline);
-        pass.set_bind_group(0, &add_offsets_group, &[]);
-        pass.dispatch_workgroups(blocks, 1, 1);
-    }
+    pass.set_pipeline(&block_scan_pipeline);
+    pass.set_bind_group(0, &block_scan_group, &[]);
+    pass.dispatch_workgroups(blocks, 1, 1);
+    pass.set_pipeline(&block_sums_pipeline);
+    pass.set_bind_group(0, &block_sums_group, &[]);
+    pass.dispatch_workgroups(1, 1, 1);
+    pass.set_pipeline(&add_offsets_pipeline);
+    pass.set_bind_group(0, &add_offsets_group, &[]);
+    pass.dispatch_workgroups(blocks, 1, 1);
     Ok(())
 }
 

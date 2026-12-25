@@ -661,11 +661,11 @@ fn unique_chart_keys(@builtin(global_invocation_id) global_id: vec3<u32>) {
 // All floating-point operations that can affect chart costs, normals, areas,
 // barriers or tie-breaking use the shared `xm_*` exact arithmetic fragment
 // prepended by `charts::chart_source` with the runtime-loaded zero word
-// `bitcast<u32>(params.f3)` (never a literal `0u`). The wrappers below mirror
-// the reference arithmetic operation order: held multiply-add order, exact Cody-Waite
-// sin/cos, the polynomial acos sequence using the exact reciprocal-square-root approximation table model,
-// correctly rounded sqrt/division, robust finite/zero guards and segmented reduction
-// segmented-reduction summation order.
+// `bitcast<u32>(params.f3)` (never a literal `0u`). The wrappers below follow
+// the reference operation order: held multiply-add order, exact Cody-Waite
+// sin/cos, the polynomial acos sequence using the reciprocal-square-root
+// approximation model, correctly rounded sqrt/division, robust finite/zero
+// guards and segmented-reduction summation order.
 
 struct ChartsParams {
     n: u32,
@@ -760,52 +760,41 @@ fn chart_finite(value: f32) -> bool {
 
 fn chart_dot3(a: vec3<f32>, b: vec3<f32>) -> f32 {
     let z = chart_zero();
-    var acc = xm_mul(a.y, b.y, z);
-    let count = 2u + chart_zero();
-    for (var step = 0u; step < count; step = step + 1u) {
-        let ca = select(a.z, a.x, step == 0u);
-        let cb = select(b.z, b.x, step == 0u);
-        acc = xm_fma(ca, cb, acc, z);
-    }
-    return acc;
+    let acc = xm_mul(a.y, b.y, z);
+    let acc_x = xm_fma(a.x, b.x, acc, z);
+    return xm_fma(a.z, b.z, acc_x, z);
 }
 
 fn chart_norm2(value: vec3<f32>) -> f32 {
     let z = chart_zero();
-    var acc = xm_mul(value.y, value.y, z);
-    let count = 2u + chart_zero();
-    for (var step = 0u; step < count; step = step + 1u) {
-        let c = select(value.z, value.x, step == 0u);
-        acc = xm_fma(c, c, acc, z);
-    }
-    return acc;
+    let acc = xm_mul(value.y, value.y, z);
+    let acc_x = xm_fma(value.x, value.x, acc, z);
+    return xm_fma(value.z, value.z, acc_x, z);
 }
 
 fn chart_vec3_div(value: vec3<f32>, divisor: f32, z: u32) -> vec3<f32> {
-    var out = value;
-    let count = 3u + chart_zero();
-    for (var component = 0u; component < count; component = component + 1u) {
-        out[component] = xm_div(value[component], divisor, z);
-    }
-    return out;
+    return vec3<f32>(
+        xm_div(value.x, divisor, z),
+        xm_div(value.y, divisor, z),
+        xm_div(value.z, divisor, z)
+    );
 }
 
 fn chart_vec3_scale(value: vec3<f32>, scale: f32, z: u32) -> vec3<f32> {
-    var out = value;
-    let count = 3u + chart_zero();
-    for (var component = 0u; component < count; component = component + 1u) {
-        out[component] = xm_mul(value[component], scale, z);
-    }
-    return out;
+    return vec3<f32>(
+        xm_mul(value.x, scale, z),
+        xm_mul(value.y, scale, z),
+        xm_mul(value.z, scale, z)
+    );
 }
 
 fn chart_vec4_add(a: vec4<f32>, b: vec4<f32>, z: u32) -> vec4<f32> {
-    var out = a;
-    let count = 4u + chart_zero();
-    for (var component = 0u; component < count; component = component + 1u) {
-        out[component] = xm_add(a[component], b[component], z);
-    }
-    return out;
+    return vec4<f32>(
+        xm_add(a.x, b.x, z),
+        xm_add(a.y, b.y, z),
+        xm_add(a.z, b.z, z),
+        xm_add(a.w, b.w, z)
+    );
 }
 
 fn chart_length3(delta: vec3<f32>) -> f32 {
@@ -897,10 +886,11 @@ fn chart_acos_cu(value: f32) -> f32 {
 
     let z2 = xm_mul(u, u, z);
     var p = bitcast<f32>(0x3d10ecefu);
-    let poly_count = 5u + chart_zero();
-    for (var coeff = 0u; coeff < poly_count; coeff = coeff + 1u) {
-        p = xm_fma(z2, p, chart_acos_poly_coeff(coeff), z);
-    }
+    p = xm_fma(z2, p, chart_acos_poly_coeff(0u), z);
+    p = xm_fma(z2, p, chart_acos_poly_coeff(1u), z);
+    p = xm_fma(z2, p, chart_acos_poly_coeff(2u), z);
+    p = xm_fma(z2, p, chart_acos_poly_coeff(3u), z);
+    p = xm_fma(z2, p, chart_acos_poly_coeff(4u), z);
     let zp = xm_mul(z2, p, z);
     let phi = xm_fma(u, zp, u, z);
 
@@ -954,13 +944,10 @@ fn chart_sincos_poly(j: i32, r: f32, r2: f32) -> f32 {
     let odd = (j & 1i) != 0i;
     let neg = (j & 2i) != 0i;
     var p = bitcast<f32>(select(0xb94d4153u, 0x37cbac00u, odd));
-    var count = 2u;
+    p = xm_fma(r2, p, chart_sincos_poly_coeff(odd, 0u), z);
+    p = xm_fma(r2, p, chart_sincos_poly_coeff(odd, 1u), z);
     if (odd) {
-        count = 3u;
-    }
-    let poly_count = count + chart_zero();
-    for (var index = 0u; index < poly_count; index = index + 1u) {
-        p = xm_fma(r2, p, chart_sincos_poly_coeff(odd, index), z);
+        p = xm_fma(r2, p, chart_sincos_poly_coeff(odd, 2u), z);
     }
     let r3 = xm_mul(r, r2, z);
     let multiplier = select(r3, r2, odd);
@@ -981,17 +968,10 @@ fn chart_sincos_cu(x: f32) -> vec2<f32> {
     r = xm_fma(jf, bitcast<f32>(0xb3a22168u), r, z);
     r = xm_fma(jf, bitcast<f32>(0xa7c234c5u), r, z);
     let r2 = xm_mul(r, r, z);
-    var result = vec2<f32>(0.0, 0.0);
-    let part_count = 2u + chart_zero();
-    for (var part = 0u; part < part_count; part = part + 1u) {
-        let value = chart_sincos_poly(j + i32(part), r, r2);
-        if (part == 0u) {
-            result.x = value;
-        } else {
-            result.y = value;
-        }
-    }
-    return result;
+    return vec2<f32>(
+        chart_sincos_poly(j, r, r2),
+        chart_sincos_poly(j + 1i, r, r2)
+    );
 }
 
 fn chart_cub_acc(start: u32, count: u32, t: u32) -> vec4<f32> {

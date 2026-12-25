@@ -6,19 +6,21 @@
 // drivers fold or reassociate the expression and breaks portability. XORing
 // the bits with this runtime zero blocks algebraic folding/contraction on all
 // tested adapters, but it does NOT prevent flush-to-zero of subnormal inputs
-// or results. Public exact operations therefore use guarded held double-float
-// fast paths for safe normal ranges and fall back to exact integer emulation
+// or results. Public exact operations use narrow guarded fast paths: held
+// native multiply with a normal-result guard, held native add/sub with normal
+// input and result guards, truncated-split TwoProd/FastTwoSum FMA with a
+// midpoint margin, and integer-corrected sqrt/division in normal exponent
+// windows. Zero, infinity, and NaN special cases are handled directly; the
+// remaining non-normal or out-of-window cases use exact integer emulation
 // (`xm_fma_exact`, `xm_mul_exact`, `xm_add_exact`, `xm_sub_exact`,
-// `xm_sqrt_exact`, `xm_div_exact`) for subnormal, extreme, cancellation,
-// non-finite or non-normal inputs.
+// `xm_sqrt_exact`, `xm_div_exact`).
 //
 // All declarations are prefixed `xm_`/`XM_` and this fragment declares no
 // bindings or entry points, so it can be prepended to any existing shader
 // source. Exact arithmetic conventions: NaN results are the canonical quiet
 // NaN bit pattern `0x7fffffff`, signed zeros/infinities follow IEEE-754
 // round-to-nearest-even, and `xm_rsqrtf*` matches
-// `wgmesh_core::cu_math::rsqrtf` bit-for-bit (reference
-// reciprocal-square-root table model).
+// `wgmesh_core::cu_math::rsqrtf` bit-for-bit (reference approximation model).
 //
 // Exported helper groups:
 // - predicates/order: xm_is_nan, xm_is_finite, xm_is_normal, xm_is_zero,
@@ -99,7 +101,7 @@ fn xm_total_eq(a: f32, b: f32) -> bool {
 }
 
 // Exact NaN-ignoring min/max with total-order signed-zero/subnormal ordering
-// (-0 < +0), matching the reference `fminf`/`fmaxf` conventions on finite inputs.
+// (-0 < +0), matching reference `fminf`/`fmaxf` conventions on finite inputs.
 fn xm_fmin(a: f32, b: f32) -> f32 {
     if (xm_is_nan(a)) {
         return b;
@@ -141,7 +143,7 @@ fn xm_hadd(a: f32, b: f32, z: u32) -> f32 {
 }
 
 fn xm_hsub(a: f32, b: f32, z: u32) -> f32 {
-    return xm_hold(a + xm_bneg(b), z);
+    return xm_hold(a - b, z);
 }
 
 // Knuth TwoSum with held operations: returns `(s, err)` with `s + err = a + b`
@@ -156,12 +158,22 @@ fn xm_two_sum_held(a: f32, b: f32, z: u32) -> vec2<f32> {
     return vec2<f32>(s, err);
 }
 
-// Veltkamp split with held operations, valid while `a * 4097` stays normal.
+// FastTwoSum with magnitude swap: exact when operands are finite normals.
+fn xm_two_sum_fast_held(a: f32, b: f32, z: u32) -> vec2<f32> {
+    let swap = bitcast<u32>(xm_babs(a)) < bitcast<u32>(xm_babs(b));
+    let hi = select(a, b, swap);
+    let lo = select(b, a, swap);
+    let s = xm_hadd(hi, lo, z);
+    let bp = xm_hsub(s, hi, z);
+    let err = xm_hsub(lo, bp, z);
+    return vec2<f32>(s, err);
+}
+
+// Truncated mantissa split with held difference: high and low parts have at
+// most 12 significant bits each, so their pairwise products stay exact.
 fn xm_split_held(a: f32, z: u32) -> vec2<f32> {
-    let c = xm_hmul(a, 4097.0, z);
-    let t = xm_hsub(c, a, z);
-    let hi = xm_hsub(c, t, z);
-    let lo = xm_hsub(a, hi, z);
+    let hi = bitcast<f32>(bitcast<u32>(a) & 0xfffff000u);
+    let lo = xm_hold(a - hi, z);
     return vec2<f32>(hi, lo);
 }
 
@@ -273,115 +285,264 @@ fn xm_df_round_checked(sum: vec2<f32>, r: f32, max_exp_raw: u32, z: u32) -> bool
         && xm_df_magnitude_ok(diff_down, threshold);
 }
 
-// Exact f32 multiply-add. Fast path: held double-float TwoProd + DF add with
-// runtime-zero barriers and a midpoint-margin rounding check for safe normal
+// Exact f32 multiply-add. Fast path: truncated-split TwoProd, magnitude-
+// swapped FastTwoSum, then a midpoint-margin rounding check for safe normal
 // operands/results. Any subnormal, extreme, non-finite, cancellation or
 // near-midpoint case falls back to xm_fma_exact (integer, RN-even).
 fn xm_fma(a: f32, b: f32, c: f32, z: u32) -> f32 {
     let ai = bitcast<u32>(a);
     let bi = bitcast<u32>(b);
     let ci = bitcast<u32>(c);
+    if ((ai & 0x7fffffffu) > 0x7f800000u
+        || (bi & 0x7fffffffu) > 0x7f800000u
+        || (ci & 0x7fffffffu) > 0x7f800000u) {
+        return bitcast<f32>(0x7fffffffu);
+    }
+    let a_zero = (ai & 0x7fffffffu) == 0u;
+    let b_zero = (bi & 0x7fffffffu) == 0u;
+    let c_zero = (ci & 0x7fffffffu) == 0u;
+    if ((a_zero || b_zero)
+        && ((ai | bi) & 0x7f800000u) != 0x7f800000u
+        && (ci & 0x7f800000u) != 0x7f800000u) {
+        if (!c_zero) {
+            return c;
+        }
+        return bitcast<f32>(((ai ^ bi) & ci) & 0x80000000u);
+    }
+    if (c_zero && !a_zero && !b_zero) {
+        return xm_mul(a, b, z);
+    }
     let ea = (ai >> 23u) & 0xffu;
     let eb = (bi >> 23u) & 0xffu;
     let ec = (ci >> 23u) & 0xffu;
     if (ea >= 30u && ea <= 236u && eb >= 30u && eb <= 236u
         && ec >= 55u && ec <= 230u) {
-        let p = xm_hmul(a, b, z);
-        let ep = (bitcast<u32>(p) >> 23u) & 0xffu;
+        let prod = xm_two_prod_held(a, b, z);
+        let ep = (bitcast<u32>(prod.x) >> 23u) & 0xffu;
         if (ep >= 55u && ep <= 230u) {
-            let prod = xm_two_prod_held(a, b, z);
-            let sum = xm_df_add_held(prod, vec2<f32>(c, 0.0), z);
-            let r = xm_df_to_f32(sum, z);
-            let er = (bitcast<u32>(r) >> 23u) & 0xffu;
+            let head = xm_two_sum_fast_held(prod.x, c, z);
+            let tail = xm_hadd(prod.y, head.y, z);
+            let r = xm_hadd(head.x, tail, z);
+            let rb = bitcast<u32>(r);
+            let er = (rb >> 23u) & 0xffu;
             if (er >= 55u && er <= 230u) {
-                var max_exp = ec;
-                if (ep > max_exp) {
-                    max_exp = ep;
-                }
-                if (xm_df_round_checked(sum, r, max_exp, z)) {
+                let residual = xm_hadd(xm_hsub(head.x, r, z), tail, z);
+                let magnitude = xm_babs(residual);
+                let exp_adjust = select(24u, 25u, (rb & 0x7fffffu) == 0u);
+                let half_min = bitcast<f32>((er - exp_adjust) << 23u);
+                let margin = xm_hmul(half_min, 1.0e-5, z);
+                if (magnitude < xm_hsub(half_min, margin, z)) {
                     return r;
                 }
             }
         }
     }
+    let ma = ai & 0x7fffffffu;
+    let mb = bi & 0x7fffffffu;
+    let mc = ci & 0x7fffffffu;
+    let a_inf = ma == 0x7f800000u;
+    let b_inf = mb == 0x7f800000u;
+    let c_inf = mc == 0x7f800000u;
+    let product_sign = (ai ^ bi) >> 31u;
+    if (a_inf || b_inf) {
+        if ((a_inf && b_zero) || (b_inf && a_zero)) {
+            return bitcast<f32>(0x7fffffffu);
+        }
+        if (c_inf && ((ci >> 31u) != product_sign)) {
+            return bitcast<f32>(0x7fffffffu);
+        }
+        return bitcast<f32>((product_sign << 31u) | 0x7f800000u);
+    }
+    if (c_inf) {
+        return c;
+    }
+    if (a_zero || b_zero) {
+        if (c_zero) {
+            return bitcast<f32>(((product_sign & (ci >> 31u)) << 31u));
+        }
+        return c;
+    }
     return xm_fma_exact(a, b, c);
 }
 
 fn xm_mul(a: f32, b: f32, z: u32) -> f32 {
-    let ea = (bitcast<u32>(a) >> 23u) & 0xffu;
-    let eb = (bitcast<u32>(b) >> 23u) & 0xffu;
-    if (ea != 0u && ea != 0xffu && eb != 0u && eb != 0xffu) {
-        let p = xm_hmul(a, b, z);
-        let ep = (bitcast<u32>(p) >> 23u) & 0xffu;
-        if (ep != 0u && ep != 0xffu) {
-            return p;
+    let ai = bitcast<u32>(a);
+    let bi = bitcast<u32>(b);
+    let pb = bitcast<u32>(a * b) ^ z;
+    if (((pb & 0x7f800000u) - 0x00800000u) < 0x7f000000u) {
+        return bitcast<f32>(pb);
+    }
+    let ma = ai & 0x7fffffffu;
+    let mb = bi & 0x7fffffffu;
+    if (ma > 0x7f800000u || mb > 0x7f800000u) {
+        return bitcast<f32>(0x7fffffffu);
+    }
+    let a_inf = ma == 0x7f800000u;
+    let b_inf = mb == 0x7f800000u;
+    let a_zero = ma == 0u;
+    let b_zero = mb == 0u;
+    if (a_zero || b_zero) {
+        if (a_inf || b_inf) {
+            return bitcast<f32>(0x7fffffffu);
         }
+        return bitcast<f32>((ai ^ bi) & 0x80000000u);
+    }
+    if (a_inf || b_inf) {
+        return bitcast<f32>(((ai ^ bi) & 0x80000000u) | 0x7f800000u);
     }
     return xm_mul_exact(a, b);
 }
 
 fn xm_add(a: f32, b: f32, z: u32) -> f32 {
-    let ea = (bitcast<u32>(a) >> 23u) & 0xffu;
-    let eb = (bitcast<u32>(b) >> 23u) & 0xffu;
-    if (ea != 0u && ea != 0xffu && eb != 0u && eb != 0xffu) {
-        let s = xm_hadd(a, b, z);
-        let es = (bitcast<u32>(s) >> 23u) & 0xffu;
-        if (es != 0u && es != 0xffu) {
-            return s;
+    let ai = bitcast<u32>(a);
+    let bi = bitcast<u32>(b);
+    if (((ai & 0x7f800000u) - 0x00800000u) < 0x7f000000u
+        && ((bi & 0x7f800000u) - 0x00800000u) < 0x7f000000u) {
+        let sb = bitcast<u32>(a + b) ^ z;
+        if (((sb & 0x7f800000u) - 0x00800000u) < 0x7f000000u) {
+            return bitcast<f32>(sb);
         }
+        if ((ai ^ bi) == 0x80000000u) {
+            return bitcast<f32>(0u);
+        }
+    }
+    let ma = ai & 0x7fffffffu;
+    let mb = bi & 0x7fffffffu;
+    let a_zero = ma == 0u;
+    let b_zero = mb == 0u;
+    if (a_zero && b_zero) {
+        return bitcast<f32>((ai & bi) & 0x80000000u);
+    }
+    if (a_zero) {
+        if (mb > 0x7f800000u) {
+            return bitcast<f32>(0x7fffffffu);
+        }
+        return b;
+    }
+    if (b_zero) {
+        if (ma > 0x7f800000u) {
+            return bitcast<f32>(0x7fffffffu);
+        }
+        return a;
+    }
+    if (ma > 0x7f800000u || mb > 0x7f800000u) {
+        return bitcast<f32>(0x7fffffffu);
+    }
+    let a_inf = ma == 0x7f800000u;
+    let b_inf = mb == 0x7f800000u;
+    if (a_inf || b_inf) {
+        if (a_inf && b_inf && ((ai ^ bi) & 0x80000000u) != 0u) {
+            return bitcast<f32>(0x7fffffffu);
+        }
+        if (a_inf) {
+            return a;
+        }
+        return b;
     }
     return xm_add_exact(a, b);
 }
 
 fn xm_sub(a: f32, b: f32, z: u32) -> f32 {
-    let ea = (bitcast<u32>(a) >> 23u) & 0xffu;
-    let eb = (bitcast<u32>(b) >> 23u) & 0xffu;
-    if (ea != 0u && ea != 0xffu && eb != 0u && eb != 0xffu) {
-        let s = xm_hadd(a, xm_bneg(b), z);
-        let es = (bitcast<u32>(s) >> 23u) & 0xffu;
-        if (es != 0u && es != 0xffu) {
-            return s;
+    let ai = bitcast<u32>(a);
+    let bi = bitcast<u32>(b);
+    if (((ai & 0x7f800000u) - 0x00800000u) < 0x7f000000u
+        && ((bi & 0x7f800000u) - 0x00800000u) < 0x7f000000u) {
+        let sb = bitcast<u32>(a - b) ^ z;
+        if (((sb & 0x7f800000u) - 0x00800000u) < 0x7f000000u) {
+            return bitcast<f32>(sb);
         }
+        if (ai == bi) {
+            return bitcast<f32>(0u);
+        }
+    }
+    let ma = ai & 0x7fffffffu;
+    let mb = bi & 0x7fffffffu;
+    let a_zero = ma == 0u;
+    let b_zero = mb == 0u;
+    if (a_zero && b_zero) {
+        return bitcast<f32>((ai & (bi ^ 0x80000000u)) & 0x80000000u);
+    }
+    if (a_zero) {
+        if (mb > 0x7f800000u) {
+            return bitcast<f32>(0x7fffffffu);
+        }
+        return bitcast<f32>(bi ^ 0x80000000u);
+    }
+    if (b_zero) {
+        if (ma > 0x7f800000u) {
+            return bitcast<f32>(0x7fffffffu);
+        }
+        return a;
+    }
+    if (ma > 0x7f800000u || mb > 0x7f800000u) {
+        return bitcast<f32>(0x7fffffffu);
+    }
+    let a_inf = ma == 0x7f800000u;
+    let b_inf = mb == 0x7f800000u;
+    if (a_inf || b_inf) {
+        if (a_inf && b_inf) {
+            if ((ai ^ bi) == 0u) {
+                return bitcast<f32>(0x7fffffffu);
+            }
+            return a;
+        }
+        if (a_inf) {
+            return a;
+        }
+        return bitcast<f32>(bi ^ 0x80000000u);
     }
     return xm_sub_exact(a, b);
 }
 
-// Held corrected sqrt for positive finite normal inputs: scales the exponent
-// into {0, 1}, refines native sqrt with held double-float, verifies by midpoint
-// comparisons, then restores the exact power-of-two scale.
+// Corrected sqrt for positive finite normal inputs: yields a normal exponent
+// window, seeds from native sqrt, adjusts the integer mantissa with exact
+// residual checks, then restores the exact power-of-two scale. Falls back to
+// integer emulation when the seed exponent is outside the window.
 fn xm_sqrt_positive_normal_held(x: f32, z: u32) -> f32 {
     let bits = bitcast<u32>(x);
-    let e = i32((bits >> 23u) & 0xffu) - 127i;
-    let odd = e & 1i;
-    let k = (e - odd) / 2i;
-    let scale_exp = odd - e;
-    let scale_bits = u32(scale_exp + 127i) << 23u;
-    let scaled = xm_hmul(x, bitcast<f32>(scale_bits), z);
-    let scaled_df = vec2<f32>(scaled, 0.0);
-    var s = sqrt(scaled);
-    let square = xm_two_prod_held(s, s, z);
-    let residual = xm_df_sub_held(scaled_df, square, z);
-    let denom = xm_hmul(2.0, s, z);
-    s = xm_hadd(s, residual.x / denom, z);
-    for (var iter = 0u; iter < 4u; iter = iter + 1u) {
-        let up = bitcast<f32>(bitcast<u32>(s) + 1u);
-        if (xm_df_gt_held(scaled_df, xm_midpoint_sq_held(s, up, z), z)) {
-            s = up;
-            continue;
-        }
-        let down = bitcast<f32>(bitcast<u32>(s) - 1u);
-        if (xm_df_gt_held(xm_midpoint_sq_held(down, s, z), scaled_df, z)) {
-            s = down;
-            continue;
-        }
-        break;
+    let e_raw = (bits >> 23u) & 0xffu;
+    let ma = (bits & 0x7fffffu) | 0x800000u;
+    let odd = (e_raw & 1u) != 0u;
+    let k = select(24u, 23u, odd);
+    let n_bits = ((150u + k) << 23u) | (bits & 0x7fffffu);
+    let sq_bits = bitcast<u32>(sqrt(bitcast<f32>(n_bits)));
+    let sq_exp = (sq_bits >> 23u) & 0xffu;
+    if (sq_exp != 150u) {
+        return xm_sqrt_exact(x);
     }
-    let out_scale_bits = u32(k + 127i) << 23u;
-    return xm_hmul(s, bitcast<f32>(out_scale_bits), z);
+    var s = (sq_bits & 0x7fffffu) | 0x800000u;
+    var d = i32((ma << k) - s * s);
+    let inc0 = d > i32(s << 1u);
+    let inc_s0 = s;
+    s = s + select(0u, 1u, inc0);
+    d = d - select(0i, i32(inc_s0 << 1u) + 1i, inc0);
+    let inc1 = d > i32(s << 1u);
+    let inc_s1 = s;
+    s = s + select(0u, 1u, inc1);
+    d = d - select(0i, i32(inc_s1 << 1u) + 1i, inc1);
+    let dec0 = d < 0i;
+    let dec_s0 = s;
+    s = s - select(0u, 1u, dec0);
+    d = d + select(0i, i32(dec_s0 << 1u) - 1i, dec0);
+    let dec1 = d < 0i;
+    let dec_s1 = s;
+    s = s - select(0u, 1u, dec1);
+    d = d + select(0i, i32(dec_s1 << 1u) - 1i, dec1);
+    if (d < 0i || d > i32(s << 1u)) {
+        return xm_sqrt_exact(x);
+    }
+    s = s + select(0u, 1u, d > i32(s));
+    var exp_field = (i32(e_raw) + select(126i, 127i, odd)) / 2i;
+    if (s == 0x1000000u) {
+        s = 0x800000u;
+        exp_field = exp_field + 1i;
+    }
+    let out_bits = (u32(exp_field) << 23u) | (s & 0x7fffffu);
+    return bitcast<f32>(out_bits);
 }
 
-// Exact sqrt: held corrected fast path for positive finite normals, integer
-// exact fallback for subnormal/zero/negative/non-finite inputs.
+// Exact sqrt: integer-corrected fast path for positive finite normals,
+// integer exact fallback for subnormal/zero/negative/non-finite inputs.
 fn xm_sqrt(x: f32, z: u32) -> f32 {
     let bits = bitcast<u32>(x);
     let exponent = (bits >> 23u) & 0xffu;
@@ -391,73 +552,139 @@ fn xm_sqrt(x: f32, z: u32) -> f32 {
     return xm_sqrt_exact(x);
 }
 
-fn xm_div_positive_held(a: f32, b: f32, q0: f32, z: u32) -> f32 {
-    var q = q0;
-    let lhs = vec2<f32>(a, 0.0);
-    for (var iter = 0u; iter < 8u; iter = iter + 1u) {
-        let up = bitcast<f32>(bitcast<u32>(q) + 1u);
-        let up_half = xm_hmul(xm_hsub(up, q, z), 0.5, z);
-        let mid_up = xm_df_add_held(vec2<f32>(q, 0.0), vec2<f32>(up_half, 0.0), z);
-        let up_prod = xm_df_add_held(
-            xm_two_prod_held(b, mid_up.x, z),
-            vec2<f32>(xm_hmul(b, mid_up.y, z), 0.0),
-            z
-        );
-        if (xm_df_gt_held(lhs, up_prod, z)) {
-            q = up;
-            continue;
-        }
-        let down = bitcast<f32>(bitcast<u32>(q) - 1u);
-        let down_half = xm_hmul(xm_hsub(q, down, z), 0.5, z);
-        let mid_down = xm_df_sub_held(
-            vec2<f32>(q, 0.0),
-            vec2<f32>(down_half, 0.0),
-            z
-        );
-        let down_prod = xm_df_add_held(
-            xm_two_prod_held(b, mid_down.x, z),
-            vec2<f32>(xm_hmul(b, mid_down.y, z), 0.0),
-            z
-        );
-        if (xm_df_gt_held(down_prod, lhs, z)) {
-            q = down;
-            continue;
-        }
-        break;
+struct XmDivParts {
+    sign: u32,
+    mantissa: u32,
+    exponent: i32,
+};
+
+// Normalize any finite binary32 value to a 24-bit integer mantissa and scale
+// exponent, including subnormal inputs.
+fn xm_div_parts(value: f32) -> XmDivParts {
+    let bits = bitcast<u32>(value);
+    let sign = bits >> 31u;
+    let abs_bits = bits & 0x7fffffffu;
+    let exp_field = (abs_bits >> 23u) & 0xffu;
+    var mantissa = abs_bits & 0x007fffffu;
+    var exponent = -149i;
+    if (exp_field != 0u) {
+        mantissa = mantissa | 0x800000u;
+        exponent = i32(exp_field) - 150i;
     }
-    return q;
+    if (mantissa == 0u) {
+        return XmDivParts(sign, 0u, 0);
+    }
+    if ((mantissa & 0x800000u) == 0u) {
+        let shift = 23u - firstLeadingBit(mantissa);
+        mantissa = mantissa << shift;
+        exponent = exponent - i32(shift);
+    }
+    return XmDivParts(sign, mantissa, exponent);
 }
 
-// Exact division: held corrected fast path for guarded positive-normal ranges
-// (byte-for-byte parity with RN-even division), integer long-division fallback
-// for subnormal/extreme/special inputs.
+// Exact division: normalized 24-bit mantissas with a held native quotient seed
+// and fixed integer correction steps, then one RN-even rounding pass covering
+// subnormal outputs and overflow. NaN results use canonical `0x7fffffff`.
 fn xm_div(a: f32, b: f32, z: u32) -> f32 {
     let ai = bitcast<u32>(a);
     let bi = bitcast<u32>(b);
+    let sign = (ai ^ bi) >> 31u;
     let ea_raw = (ai >> 23u) & 0xffu;
     let eb_raw = (bi >> 23u) & 0xffu;
-    if (ea_raw != 0u && ea_raw != 0xffu && eb_raw != 0u && eb_raw != 0xffu) {
-        let ea = i32(ea_raw) - 127i;
-        let eb = i32(eb_raw) - 127i;
-        if (ea >= -70 && ea <= 100 && eb >= -97 && eb <= 110) {
-            let sign = (ai ^ bi) >> 31u;
-            let aa = bitcast<f32>(ai & 0x7fffffffu);
-            let bb = bitcast<f32>(bi & 0x7fffffffu);
-            let q0 = xm_hold(aa / bb, z);
-            let eq_raw = (bitcast<u32>(q0) >> 23u) & 0xffu;
-            if (eq_raw >= 30u && eq_raw <= 236u) {
-                let q = xm_div_positive_held(aa, bb, q0, z);
-                let eq = (bitcast<u32>(q) >> 23u) & 0xffu;
-                if (eq != 0u && eq != 0xffu) {
-                    if (sign != 0u) {
-                        return xm_bneg(q);
-                    }
-                    return q;
-                }
-            }
-        }
+    let fa = ai & 0x007fffffu;
+    let fb = bi & 0x007fffffu;
+    if ((ea_raw == 0xffu && fa != 0u) || (eb_raw == 0xffu && fb != 0u)) {
+        return bitcast<f32>(0x7fffffffu);
     }
-    return xm_div_exact(a, b);
+    let a_inf = ea_raw == 0xffu;
+    let b_inf = eb_raw == 0xffu;
+    let a_zero = (ai & 0x7fffffffu) == 0u;
+    let b_zero = (bi & 0x7fffffffu) == 0u;
+    if ((a_inf && b_inf) || (a_zero && b_zero)) {
+        return bitcast<f32>(0x7fffffffu);
+    }
+    let sign_mask = sign << 31u;
+    if (a_inf || b_zero) {
+        return bitcast<f32>(sign_mask | 0x7f800000u);
+    }
+    if (b_inf || a_zero) {
+        return bitcast<f32>(sign_mask);
+    }
+
+    let pa = xm_div_parts(a);
+    let pb = xm_div_parts(b);
+    let ma = pa.mantissa;
+    let mb = pb.mantissa;
+    let target_shift = select(23u, 24u, ma < mb);
+    let seed = xm_hold(f32(ma) / f32(mb), z);
+    let seed_bits = bitcast<u32>(seed);
+    let seed_exp = i32((seed_bits >> 23u) & 0xffu);
+    let seed_mant = (seed_bits & 0x007fffffu) | 0x800000u;
+    let shift = seed_exp - 150i + i32(target_shift);
+    var s = seed_mant;
+    if (shift > 0i) {
+        s = seed_mant << u32(shift);
+    } else if (shift < 0i) {
+        s = seed_mant >> u32(-shift);
+    }
+    let mb_signed = i32(mb);
+    var rem = i32((ma << target_shift) - s * mb);
+    let inc0 = rem >= mb_signed;
+    s = s + select(0u, 1u, inc0);
+    rem = rem - select(0i, mb_signed, inc0);
+    let inc1 = rem >= mb_signed;
+    s = s + select(0u, 1u, inc1);
+    rem = rem - select(0i, mb_signed, inc1);
+    let dec0 = rem < 0i;
+    s = s - select(0u, 1u, dec0);
+    rem = rem + select(0i, mb_signed, dec0);
+    let dec1 = rem < 0i;
+    s = s - select(0u, 1u, dec1);
+    rem = rem + select(0i, mb_signed, dec1);
+
+    let eq_parts = pa.exponent - pb.exponent - i32(target_shift);
+    let raw_exp = eq_parts + 150i;
+    if (raw_exp <= 0i) {
+        let k = -eq_parts - 149i;
+        if (k >= 25i) {
+            return bitcast<f32>(sign_mask);
+        }
+        let ku = u32(k);
+        let trunc = s >> ku;
+        let guard = ((s >> (ku - 1u)) & 1u) != 0u;
+        var sticky = rem != 0i;
+        if (ku > 1u) {
+            let mask = (1u << (ku - 1u)) - 1u;
+            sticky = sticky || ((s & mask) != 0u);
+        }
+        var n = trunc;
+        if (guard && (sticky || ((n & 1u) != 0u))) {
+            n = n + 1u;
+        }
+        if (n == 0u) {
+            return bitcast<f32>(sign_mask);
+        }
+        if (n >= 0x00800000u) {
+            return bitcast<f32>(sign_mask | 0x00800000u);
+        }
+        return bitcast<f32>(sign_mask | n);
+    }
+    if (raw_exp >= 255i) {
+        return bitcast<f32>(sign_mask | 0x7f800000u);
+    }
+    let twice = u32(rem) << 1u;
+    s = s + select(0u, 1u, twice > mb - (s & 1u));
+    var out_exp = raw_exp;
+    if (s == 0x1000000u) {
+        s = 0x800000u;
+        out_exp = out_exp + 1i;
+    }
+    if (out_exp >= 255i) {
+        return bitcast<f32>(sign_mask | 0x7f800000u);
+    }
+    return bitcast<f32>(
+        sign_mask | (u32(out_exp) << 23u) | (s & 0x007fffffu)
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -591,12 +818,10 @@ fn xm_unpack_finite(bits: u32) -> XmBinary32Parts {
     if (exponent != 0u) {
         return XmBinary32Parts(sign, (1u << 23u) | fraction, i32(exponent) - 150);
     }
-    var lead = 0u;
-    for (var b = 0u; b < 23u; b = b + 1u) {
-        if (((fraction >> b) & 1u) != 0u) {
-            lead = b;
-        }
+    if (fraction == 0u) {
+        return XmBinary32Parts(sign, 0u, -172);
     }
+    let lead = firstLeadingBit(fraction);
     return XmBinary32Parts(sign, fraction << (23u - lead), i32(lead) - 172);
 }
 
@@ -624,21 +849,12 @@ fn xm_signed_add(
 
 fn xm_highest_bit(lo: u32, hi: u32) -> u32 {
     if (hi != 0u) {
-        var highest = 32u;
-        for (var b = 0u; b < 32u; b = b + 1u) {
-            if (((hi >> b) & 1u) != 0u) {
-                highest = 32u + b;
-            }
-        }
-        return highest;
+        return 32u + firstLeadingBit(hi);
     }
-    var highest = 0u;
-    for (var b = 0u; b < 32u; b = b + 1u) {
-        if (((lo >> b) & 1u) != 0u) {
-            highest = b;
-        }
+    if (lo != 0u) {
+        return firstLeadingBit(lo);
     }
-    return highest;
+    return 0u;
 }
 
 // Rounds `(M + r) * 2^scale` to binary32 with round-to-nearest-even, where
@@ -653,62 +869,47 @@ fn xm_round_to_f32_bits(
     if (lo == 0u && hi == 0u) {
         return 0u;
     }
-    let mb = xm_highest_bit(lo, hi);
-    let e_unbiased = i32(mb) + scale;
-    let sign_bit = sign << 31u;
-    if (e_unbiased < -126) {
-        let sh = scale + 149;
-        if (sh >= 0) {
-            let n = lo << u32(sh);
-            return sign_bit | n;
-        }
-        let k = u32(-sh);
+    let mb = i32(xm_highest_bit(lo, hi));
+    let e_unbiased = mb + scale;
+    var q = e_unbiased - 23i;
+    if (q < -149i) {
+        q = -149i;
+    }
+    var n = 0u;
+    var guard = false;
+    var sticky = residual_sticky;
+    let sh_left = scale - q;
+    if (sh_left >= 0) {
+        n = lo << u32(sh_left);
+    } else {
+        let k = u32(-sh_left);
         let wide = vec2<u32>(lo, hi);
-        let trunc = xm_wide_shr(wide, k).x;
-        let guard = xm_wide_bit(wide, k - 1u);
-        let sticky = xm_wide_low_nonzero(wide, k - 1u) || residual_sticky;
-        var n = trunc;
-        if (guard && (sticky || ((n & 1u) != 0u))) {
-            n = n + 1u;
-        }
+        n = xm_wide_shr(wide, k).x;
+        guard = xm_wide_bit(wide, k - 1u);
+        sticky = sticky || xm_wide_low_nonzero(wide, k - 1u);
+    }
+    if (guard && (sticky || ((n & 1u) != 0u))) {
+        n = n + 1u;
+    }
+    let sign_bit = sign << 31u;
+    if (e_unbiased < -126i) {
         if (n == 0u) {
             return sign_bit;
         }
         if (n >= 0x00800000u) {
-            return sign_bit | 0x00800000u | (n & 0x007fffffu);
+            return sign_bit | 0x00800000u;
         }
         return sign_bit | n;
     }
-    var trunc = 0u;
-    var guard = false;
-    var sticky = residual_sticky;
-    if (mb > 23u) {
-        let k = mb - 23u;
-        trunc = (lo >> k) | (hi << (32u - k));
-        guard = ((lo >> (k - 1u)) & 1u) != 0u;
-        if (k > 1u) {
-            let mask = (1u << (k - 1u)) - 1u;
-            sticky = sticky || ((lo & mask) != 0u);
-        }
-    } else if (mb == 23u) {
-        trunc = lo;
-    } else {
-        let k = 23u - mb;
-        trunc = lo << k;
+    var biased = q + 150i;
+    if (n == 0x01000000u) {
+        n = n >> 1u;
+        biased = biased + 1i;
     }
-    if (guard && (sticky || ((trunc & 1u) != 0u))) {
-        trunc = trunc + 1u;
-    }
-    var exponent = e_unbiased;
-    if (trunc == 0x01000000u) {
-        trunc = trunc >> 1u;
-        exponent = exponent + 1;
-    }
-    if (exponent > 127) {
+    if (biased >= 255i) {
         return sign_bit | 0x7f800000u;
     }
-    let biased = u32(exponent + 127);
-    return sign_bit | (biased << 23u) | (trunc & 0x007fffffu);
+    return sign_bit | (u32(biased) << 23u) | (n & 0x007fffffu);
 }
 
 // Exact IEEE-754 binary32 fused multiply-add, round-to-nearest-even.
@@ -719,158 +920,147 @@ fn xm_fma_exact(a: f32, b: f32, c: f32) -> f32 {
     let ai = bitcast<u32>(a);
     let bi = bitcast<u32>(b);
     let ci = bitcast<u32>(c);
-    let sa = ai >> 31u;
-    let sb = bi >> 31u;
-    let sc = ci >> 31u;
-    let ea = (ai >> 23u) & 0xffu;
-    let eb = (bi >> 23u) & 0xffu;
-    let ec = (ci >> 23u) & 0xffu;
-    let fa = ai & 0x007fffffu;
-    let fb = bi & 0x007fffffu;
-    let fc = ci & 0x007fffffu;
-    if ((ea == 0xffu && fa != 0u)
-        || (eb == 0xffu && fb != 0u)
-        || (ec == 0xffu && fc != 0u)) {
-        return bitcast<f32>(0x7fffffffu);
-    }
-    let a_inf = ea == 0xffu;
-    let b_inf = eb == 0xffu;
-    let c_inf = ec == 0xffu;
-    let a_zero = (ai & 0x7fffffffu) == 0u;
-    let b_zero = (bi & 0x7fffffffu) == 0u;
+    let product_sign = (ai ^ bi) >> 31u;
     let c_zero = (ci & 0x7fffffffu) == 0u;
-    let product_sign = sa ^ sb;
-    if (a_inf || b_inf) {
-        if ((a_inf && b_zero) || (b_inf && a_zero)) {
-            return bitcast<f32>(0x7fffffffu);
-        }
-        if (c_inf && sc != product_sign) {
-            return bitcast<f32>(0x7fffffffu);
-        }
-        return bitcast<f32>((product_sign << 31u) | 0x7f800000u);
-    }
-    if (c_inf) {
-        return bitcast<f32>((sc << 31u) | 0x7f800000u);
-    }
-    if (a_zero || b_zero) {
-        if (c_zero) {
-            let zero_sign = product_sign & sc;
-            return bitcast<f32>(zero_sign << 31u);
-        }
-        return bitcast<f32>(ci);
-    }
     let pa = xm_unpack_finite(ai);
     let pb = xm_unpack_finite(bi);
     let product = xm_mul_wide(pa.sig, pb.sig);
-    var p_lo = product.x;
-    var p_hi = product.y;
-    var ep = pa.exp + pb.exp;
-    if ((p_hi & 0x8000u) == 0u) {
-        p_hi = (p_hi << 1u) | (p_lo >> 31u);
-        p_lo = p_lo << 1u;
-        ep = ep - 1;
+    var out_sign = product_sign;
+    var out_lo = product.x;
+    var out_hi = product.y;
+    var out_scale = pa.exp + pb.exp;
+    if ((out_hi & 0x8000u) == 0u) {
+        out_hi = (out_hi << 1u) | (out_lo >> 31u);
+        out_lo = out_lo << 1u;
+        out_scale = out_scale - 1;
     }
-    if (c_zero) {
-        return bitcast<f32>(xm_round_to_f32_bits(product_sign, p_lo, p_hi, ep, false));
-    }
-    let pc = xm_unpack_finite(ci);
-    let c_lo = (pc.sig & 0xffu) << 24u;
-    let c_hi = pc.sig >> 8u;
-    let ec48 = pc.exp - 24;
-    let delta = ep - ec48;
-    if (delta == 0) {
-        let sum = xm_signed_add(
-            product_sign,
-            vec2<u32>(p_lo, p_hi),
-            pc.sign,
-            vec2<u32>(c_lo, c_hi)
-        );
-        return bitcast<f32>(xm_round_to_f32_bits(sum.sign, sum.lo, sum.hi, ep, false));
-    }
-    if (delta == 1) {
-        let p2 = xm_wide_shl1(vec2<u32>(p_lo, p_hi));
-        let sum = xm_signed_add(product_sign, p2, pc.sign, vec2<u32>(c_lo, c_hi));
-        return bitcast<f32>(xm_round_to_f32_bits(sum.sign, sum.lo, sum.hi, ec48, false));
-    }
-    if (delta == -1) {
-        let c2 = xm_wide_shl1(vec2<u32>(c_lo, c_hi));
-        let sum = xm_signed_add(product_sign, vec2<u32>(p_lo, p_hi), pc.sign, c2);
-        return bitcast<f32>(xm_round_to_f32_bits(sum.sign, sum.lo, sum.hi, ep, false));
-    }
-    let p_higher = delta > 0;
-    let larger = select(
-        vec2<u32>(c_lo, c_hi),
-        vec2<u32>(p_lo, p_hi),
-        p_higher
-    );
-    let smaller = select(
-        vec2<u32>(p_lo, p_hi),
-        vec2<u32>(c_lo, c_hi),
-        p_higher
-    );
-    let larger_sign = select(pc.sign, product_sign, p_higher);
-    let smaller_sign = select(product_sign, pc.sign, p_higher);
-    var shift_signed = -delta;
-    if (p_higher) {
-        shift_signed = delta;
-    }
-    let shift = u32(shift_signed);
-    let shifted = xm_wide_shr_sticky(smaller, shift);
-    let s_int = vec2<u32>(shifted.x, shifted.y);
-    let frac_sticky = shifted.z != 0u;
-    var mag_lo = 0u;
-    var mag_hi = 0u;
-    if (larger_sign == smaller_sign) {
-        let magnitude = xm_wide_add(larger, s_int);
-        mag_lo = magnitude.x;
-        mag_hi = magnitude.y;
-    } else {
-        var sub = s_int;
-        if (frac_sticky) {
-            sub = xm_wide_add(sub, vec2<u32>(1u, 0u));
+    var out_sticky = false;
+    if (!c_zero) {
+        let pc = xm_unpack_finite(ci);
+        let p_vec = vec2<u32>(out_lo, out_hi);
+        let c_vec = vec2<u32>((pc.sig & 0xffu) << 24u, pc.sig >> 8u);
+        let ec48 = pc.exp - 24;
+        let delta = out_scale - ec48;
+        if (delta == 0) {
+            let sum = xm_signed_add(product_sign, p_vec, pc.sign, c_vec);
+            out_sign = sum.sign;
+            out_lo = sum.lo;
+            out_hi = sum.hi;
+        } else if (delta == 1) {
+            let p2 = xm_wide_shl1(p_vec);
+            let sum = xm_signed_add(product_sign, p2, pc.sign, c_vec);
+            out_sign = sum.sign;
+            out_lo = sum.lo;
+            out_hi = sum.hi;
+            out_scale = ec48;
+        } else if (delta == -1) {
+            let c2 = xm_wide_shl1(c_vec);
+            let sum = xm_signed_add(product_sign, p_vec, pc.sign, c2);
+            out_sign = sum.sign;
+            out_lo = sum.lo;
+            out_hi = sum.hi;
+        } else {
+            let p_higher = delta > 0;
+            let larger = select(c_vec, p_vec, p_higher);
+            let smaller = select(p_vec, c_vec, p_higher);
+            let larger_sign = select(pc.sign, product_sign, p_higher);
+            let smaller_sign = select(product_sign, pc.sign, p_higher);
+            var shift_signed = -delta;
+            if (p_higher) {
+                shift_signed = delta;
+            }
+            let shifted = xm_wide_shr_sticky(smaller, u32(shift_signed));
+            let s_int = vec2<u32>(shifted.x, shifted.y);
+            out_sticky = shifted.z != 0u;
+            out_sign = larger_sign;
+            out_scale = select(ec48, out_scale, p_higher);
+            if (larger_sign == smaller_sign) {
+                let magnitude = xm_wide_add(larger, s_int);
+                out_lo = magnitude.x;
+                out_hi = magnitude.y;
+            } else {
+                var sub = s_int;
+                if (out_sticky) {
+                    sub = xm_wide_add(sub, vec2<u32>(1u, 0u));
+                }
+                let magnitude = xm_wide_sub(larger, sub);
+                out_lo = magnitude.x;
+                out_hi = magnitude.y;
+            }
         }
-        let magnitude = xm_wide_sub(larger, sub);
-        mag_lo = magnitude.x;
-        mag_hi = magnitude.y;
     }
-    let scale = select(ec48, ep, p_higher);
     return bitcast<f32>(
-        xm_round_to_f32_bits(larger_sign, mag_lo, mag_hi, scale, frac_sticky)
+        xm_round_to_f32_bits(out_sign, out_lo, out_hi, out_scale, out_sticky)
     );
 }
 
-// Exact binary32 multiply preserving signed zeros (RN-even).
+// Exact binary32 multiply for finite nonzero inputs (RN-even).
 fn xm_mul_exact(a: f32, b: f32) -> f32 {
-    let ai = bitcast<u32>(a);
-    let bi = bitcast<u32>(b);
-    let a_zero = (ai & 0x7fffffffu) == 0u;
-    let b_zero = (bi & 0x7fffffffu) == 0u;
-    if (a_zero || b_zero) {
-        let other = select(ai, bi, a_zero);
-        if (((other >> 23u) & 0xffu) == 0xffu) {
-            return bitcast<f32>(0x7fffffffu);
+    let pa = xm_unpack_finite(bitcast<u32>(a));
+    let pb = xm_unpack_finite(bitcast<u32>(b));
+    let product = xm_mul_wide(pa.sig, pb.sig);
+    return bitcast<f32>(
+        xm_round_to_f32_bits(
+            pa.sign ^ pb.sign,
+            product.x,
+            product.y,
+            pa.exp + pb.exp,
+            false
+        )
+    );
+}
+
+fn xm_add_bits(ai: u32, bi: u32) -> f32 {
+    let pa = xm_unpack_finite(ai);
+    let pb = xm_unpack_finite(bi);
+    let a_vec = vec2<u32>((pa.sig & 0xffu) << 24u, pa.sig >> 8u);
+    let b_vec = vec2<u32>((pb.sig & 0xffu) << 24u, pb.sig >> 8u);
+    let sa = pa.exp - 24;
+    let sb = pb.exp - 24;
+    // Equal exponents still need a mantissa comparison so subtraction always
+    // aligns the smaller magnitude against the larger one.
+    let a_higher = sa > sb || (sa == sb && xm_wide_cmp(a_vec, b_vec) >= 0);
+    let larger = select(b_vec, a_vec, a_higher);
+    let smaller = select(a_vec, b_vec, a_higher);
+    let larger_sign = select(pb.sign, pa.sign, a_higher);
+    let smaller_sign = select(pa.sign, pb.sign, a_higher);
+    let delta = select(sb - sa, sa - sb, a_higher);
+    let shifted = xm_wide_shr_sticky(smaller, u32(delta));
+    let s_int = vec2<u32>(shifted.x, shifted.y);
+    let sticky = shifted.z != 0u;
+    var sum = vec2<u32>(0u, 0u);
+    if (larger_sign == smaller_sign) {
+        sum = xm_wide_add(larger, s_int);
+    } else {
+        var sub = s_int;
+        if (sticky) {
+            sub = xm_wide_add(sub, vec2<u32>(1u, 0u));
         }
-        let product_sign = (ai ^ bi) >> 31u;
-        return bitcast<f32>(product_sign << 31u);
+        sum = xm_wide_sub(larger, sub);
     }
-    return xm_fma_exact(a, b, 0.0);
+    let scale = select(sb, sa, a_higher);
+    return bitcast<f32>(
+        xm_round_to_f32_bits(larger_sign, sum.x, sum.y, scale, sticky)
+    );
 }
 
 fn xm_add_exact(a: f32, b: f32) -> f32 {
-    return xm_fma_exact(1.0, a, b);
+    return xm_add_bits(bitcast<u32>(a), bitcast<u32>(b));
 }
 
 fn xm_sub_exact(a: f32, b: f32) -> f32 {
-    let neg_b = bitcast<f32>(bitcast<u32>(b) ^ 0x80000000u);
-    return xm_fma_exact(1.0, a, neg_b);
+    return xm_add_bits(bitcast<u32>(a), bitcast<u32>(b) ^ 0x80000000u);
 }
 
 // Floor of sqrt(N) for the 64-bit `N = (hi << 32) | lo`, valid when N < 2^53.
 fn xm_isqrt64_lo(lo: u32, hi: u32) -> u32 {
     var rem = 0u;
     var root = 0u;
-    for (var i = 0u; i < 32u; i = i + 1u) {
-        let shift = 62u - 2u * i;
+    let mb = xm_highest_bit(lo, hi);
+    let pairs = (mb >> 1u) + 1u;
+    for (var j = 0u; j < pairs; j = j + 1u) {
+        let p = pairs - 1u - j;
+        let shift = 2u * p;
         var pair = 0u;
         if (shift >= 32u) {
             pair = (hi >> (shift - 32u)) & 3u;
@@ -913,12 +1103,7 @@ fn xm_sqrt_exact(x: f32) -> f32 {
         mantissa = (1u << 23u) | fraction;
         scale_exp = i32(exponent) - 150;
     } else {
-        var lead = 0u;
-        for (var b = 0u; b < 23u; b = b + 1u) {
-            if (((fraction >> b) & 1u) != 0u) {
-                lead = b;
-            }
-        }
+        let lead = firstLeadingBit(fraction);
         mantissa = fraction << (23u - lead);
         scale_exp = i32(lead) - 172;
     }
@@ -985,25 +1170,37 @@ fn xm_div_exact(a: f32, b: f32) -> f32 {
 }
 
 // ---------------------------------------------------------------------------
-// Exact reciprocal-square-root table model matching
+// Exact reciprocal-square-root approximation model matching
 // `wgmesh_core::cu_math::rsqrtf`.
 // ---------------------------------------------------------------------------
 
+// Low three-degree terms of a 3-bit by 3-bit product.
+fn xm_square15_low3(x: u32, y: u32) -> u32 {
+    let x0 = x & 1u;
+    let x1 = (x >> 1u) & 1u;
+    let x2 = (x >> 2u) & 1u;
+    let y0 = y & 1u;
+    let y1 = (y >> 1u) & 1u;
+    let y2 = (y >> 2u) & 1u;
+    return x0 * y0
+        + 2u * (x0 * y1 + x1 * y0)
+        + 4u * (x0 * y2 + x1 * y1 + x2 * y0);
+}
+
 // Truncated 15-bit squarer used by the reciprocal-square-root quadratic
-// interpolator.
+// interpolator: keeps only bit-pair products whose combined degree is at least 14.
 fn xm_square15(v: u32) -> u32 {
-    var sum = 0u;
-    for (var b = 0u; b < 15u; b = b + 1u) {
-        if (((v >> b) & 1u) != 0u) {
-            let start = 14u - b;
-            for (var m = start; m < 15u; m = m + 1u) {
-                if (((v >> m) & 1u) != 0u) {
-                    sum = sum + (1u << (b + m));
-                }
-            }
-        }
-    }
-    return sum >> 15u;
+    let low = v & 0x7fu;
+    let high = v >> 7u;
+    let a0 = low & 0x0fu;
+    let a1 = (low >> 4u) & 0x07u;
+    let b0 = high & 0x0fu;
+    let b1 = (high >> 4u) & 0x07u;
+    let low_part = a0 * b0
+        + ((xm_square15_low3(a0, b1) + xm_square15_low3(a1, b0)) << 4u);
+    let cross = low * high - low_part;
+    let high14 = high * high + (cross >> 6u);
+    return high14 >> 1u;
 }
 
 // Positive finite normal `bits` through the reciprocal-square-root

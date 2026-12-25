@@ -29,8 +29,10 @@ struct SignedDistanceParams {
 @group(0) @binding(6) var<storage, read_write> out_uvw: array<vec4<f32>>;
 
 // Per-invocation traversal stack for stab rays. Kept at module scope because a
-// function-local array inside the 64-ray loop is miscompiled on some drivers.
+// function-local array inside the 64-ray loop does not work reliably on all
+// implementations.
 var<private> signed_traversal_stack: array<u32, 64>;
+var<private> signed_traversal_entry: array<f32, 64>;
 
 const SIGNED_NORMAL_EPSILON_SQ: f32 = 1.0e-6;
 const SIGNED_STAB_RAYS: u32 = 32u;
@@ -77,7 +79,7 @@ fn signed_point_offset(point: vec3<f32>, z: u32) -> vec2<f32> {
     );
 }
 
-// Fractional part matching the reference behavior.
+// Fractional part `x - floor(x)`.
 fn signed_fract(x: f32, z: u32) -> f32 {
     return bvh_sub(x, floor(x), z);
 }
@@ -102,7 +104,7 @@ fn fibonacci_direction(index: u32, offset: vec2<f32>, z: u32) -> vec3<f32> {
     );
     let cos_sq = bvh_mul(cos_theta, cos_theta, z);
     let sin_theta_sq = xm_fmax(bvh_sub(1.0, cos_sq, z), 0.0);
-    let sin_theta = xm_sqrt(sin_theta_sq, z);
+    let sin_theta = bvh_sqrt(sin_theta_sq, z);
     let sin_phi = sin(phi);
     let cos_phi = cos(phi);
     return vec3<f32>(
@@ -130,11 +132,11 @@ fn signed_unit_normal(
     if (!bvh_finite(length_sq) || length_sq <= 0.0) {
         return SignedUnitNormal(zero, 0u);
     }
-    let length = xm_sqrt(length_sq, z);
+    let length = bvh_sqrt(length_sq, z);
     if (!bvh_finite(length) || length == 0.0) {
         return SignedUnitNormal(zero, 0u);
     }
-    let inverse = bvh_div(1.0, length, z);
+    let inverse = bvh_reciprocal(length, z);
     if (!bvh_finite(inverse)) {
         return SignedUnitNormal(zero, 0u);
     }
@@ -203,23 +205,35 @@ fn signed_normal_accumulation(
                 if (tri_index < tri_count) {
                     let tri = bvh_triangles[tri_index];
                     let face_id = tri.face.x;
-                    let normal = signed_unit_normal(
-                        tri.a.xyz, tri.b.xyz, tri.c.xyz, z
-                    );
-                    if (face_id == closest_face) {
-                        closest_seen = 1u;
-                        closest_valid = normal.valid;
-                        closest_normal = normal.normal;
+                    // Lower-bound reject: a triangle farther than the
+                    // squared epsilon band cannot contribute; the closest
+                    // normal is recovered by the table fallback when needed.
+                    let tri_aabb_dist = bvh_triangle_aabb_distance_sq(sample, tri);
+                    if (tri_aabb_dist > 2.0e-6) {
+                        k = k + 1u;
+                        continue;
                     }
                     let surface = closest_point_on_triangle(
                         sample, tri.a.xyz, tri.b.xyz, tri.c.xyz, z
                     );
-                    let dist_sq = bvh_dist_sq(sample, surface.position, z);
-                    if (dist_sq < SIGNED_NORMAL_EPSILON_SQ && normal.valid == 1u) {
-                        sum = bvh_add3(sum, normal.normal, z);
-                        count = count + 1u;
-                        if (face_id == closest_face) {
-                            closest_included = 1u;
+                    let dist_sq = surface.dist_sq;
+                    let is_closest = face_id == closest_face;
+                    if (dist_sq < SIGNED_NORMAL_EPSILON_SQ || is_closest) {
+                        let normal = signed_unit_normal(
+                            tri.a.xyz, tri.b.xyz, tri.c.xyz, z
+                        );
+                        if (is_closest) {
+                            closest_seen = 1u;
+                            closest_valid = normal.valid;
+                            closest_normal = normal.normal;
+                        }
+                        if (dist_sq < SIGNED_NORMAL_EPSILON_SQ
+                            && normal.valid == 1u) {
+                            sum = bvh_add3(sum, normal.normal, z);
+                            count = count + 1u;
+                            if (is_closest) {
+                                closest_included = 1u;
+                            }
                         }
                     }
                 }
@@ -250,7 +264,7 @@ fn signed_normal_accumulation(
 fn signed_distance_from_sq(dist_sq: f32, z: u32) -> f32 {
     var distance = 0.0;
     if (dist_sq > 0.0) {
-        distance = xm_sqrt(dist_sq, z);
+        distance = bvh_sqrt(dist_sq, z);
     }
     return distance;
 }
@@ -297,7 +311,7 @@ fn signed_watertight_value(
     var normal = vec3<f32>(0.0, 0.0, 0.0);
     var has_normal = 0u;
     if (count > 0u) {
-        let inverse = bvh_div(1.0, f32(count), z);
+        let inverse = bvh_reciprocal(f32(count), z);
         let average = bvh_scale3(sum, inverse, z);
         if (bvh_finite(average.x) && bvh_finite(average.y)
             && bvh_finite(average.z)) {
@@ -330,12 +344,22 @@ fn signed_ray_nearest_hit(
     direction: vec3<f32>,
     z: u32,
 ) -> SignedRayHit {
-    var sp = 0u;
-    signed_traversal_stack[0] = 0u;
-    sp = 1u;
-
+    let root = bvh_nodes[0];
+    if (bvh_node_is_empty(root.min, root.max, root.aux)) {
+        return SignedRayHit(SIGNED_MAX_DISTANCE, SIGNED_MISS_FACE);
+    }
+    let root_slab = ray_slab_entry(
+        origin, direction, root.min.xyz, root.max.xyz, z
+    );
     var best_t = SIGNED_MAX_DISTANCE;
     var best_face = SIGNED_MISS_FACE;
+    if (!root_slab.valid
+        || bvh_clear_above(root_slab.entry, best_t, z)) {
+        return SignedRayHit(best_t, best_face);
+    }
+    var sp = 1u;
+    signed_traversal_stack[0] = 0u;
+    signed_traversal_entry[0] = root_slab.entry;
     let tri_count = arrayLength(&bvh_triangles);
 
     loop {
@@ -344,14 +368,12 @@ fn signed_ray_nearest_hit(
         }
         sp = sp - 1u;
         let node_index = signed_traversal_stack[sp];
+        let entry = signed_traversal_entry[sp];
         let node = bvh_nodes[node_index];
         if (bvh_node_is_empty(node.min, node.max, node.aux)) {
             continue;
         }
-        let entry = ray_slab_entry(
-            origin, direction, node.min.xyz, node.max.xyz, z
-        );
-        if (entry > best_t) {
+        if (bvh_clear_above(entry, best_t, z)) {
             continue;
         }
         if (node.aux.z == 1u) {
@@ -388,21 +410,25 @@ fn signed_ray_nearest_hit(
             let right_empty = bvh_node_is_empty(
                 right_node.min, right_node.max, right_node.aux
             );
-            let left_entry = ray_slab_entry(
+            let left_slab = ray_slab_entry(
                 origin, direction, left_node.min.xyz, left_node.max.xyz, z
             );
-            let right_entry = ray_slab_entry(
+            let right_slab = ray_slab_entry(
                 origin, direction, right_node.min.xyz, right_node.max.xyz, z
             );
-            if (!right_empty && right_entry <= best_t) {
+            if (!right_empty && right_slab.valid
+                && !bvh_clear_above(right_slab.entry, best_t, z)) {
                 if (sp < BVH_MAX_STACK) {
                     signed_traversal_stack[sp] = right_index;
+                    signed_traversal_entry[sp] = right_slab.entry;
                     sp = sp + 1u;
                 }
             }
-            if (!left_empty && left_entry <= best_t) {
+            if (!left_empty && left_slab.valid
+                && !bvh_clear_above(left_slab.entry, best_t, z)) {
                 if (sp < BVH_MAX_STACK) {
                     signed_traversal_stack[sp] = left_index;
+                    signed_traversal_entry[sp] = left_slab.entry;
                     sp = sp + 1u;
                 }
             }

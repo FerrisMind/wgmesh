@@ -108,6 +108,9 @@ fn vertex_min_pack(@builtin(global_invocation_id) global_id: vec3<u32>) {
 @compute @workgroup_size(64)
 fn propagate_face_min(@builtin(global_invocation_id) global_id: vec3<u32>) {
     let face_id = global_id.x;
+    if (face_id == 0u) {
+        atomicStore(&fallback_state[0], 0u);
+    }
     if (face_id >= params.n) {
         return;
     }

@@ -262,6 +262,61 @@ pub(crate) fn encode_radix_sort_pairs(
     if scratch.n == 0 {
         return Ok(());
     }
+    let mut compute = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+        label: Some("wgmesh-radix-sort"),
+        timestamp_writes: None,
+    });
+    encode_radix_sort_pairs_in_pass(ctx, cache, &mut compute, keys_in, values_in, scratch)
+}
+
+/// Encode all four LSD passes into an existing compute pass.
+///
+/// Input `keys_in`/`values_in` are not mutated; the sorted output lands in
+/// `scratch.keys_a`/`scratch.values_a`.
+///
+/// # Errors
+/// `LimitExceeded` if the number of workgroups exceeds device limits; GPU errors mapped per
+/// [`PipelineCache`].
+pub(crate) fn encode_radix_sort_pairs_in_pass(
+    ctx: &GpuContext,
+    cache: &mut PipelineCache,
+    compute: &mut wgpu::ComputePass<'_>,
+    keys_in: &wgpu::Buffer,
+    values_in: &wgpu::Buffer,
+    scratch: &mut RadixScratch,
+) -> Result<()> {
+    let final_keys = scratch.keys_a.clone();
+    let final_values = scratch.values_a.clone();
+    encode_radix_sort_pairs_in_pass_to(
+        ctx,
+        cache,
+        compute,
+        keys_in,
+        values_in,
+        &final_keys,
+        &final_values,
+        scratch,
+    )
+}
+
+/// Encode all four LSD passes into an existing compute pass with an explicit final destination.
+///
+/// Input `keys_in`/`values_in` are not mutated; the last pass writes the sorted pairs directly
+/// into `final_keys`/`final_values`, making the caller-side copy unnecessary.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn encode_radix_sort_pairs_in_pass_to(
+    ctx: &GpuContext,
+    cache: &mut PipelineCache,
+    compute: &mut wgpu::ComputePass<'_>,
+    keys_in: &wgpu::Buffer,
+    values_in: &wgpu::Buffer,
+    final_keys: &wgpu::Buffer,
+    final_values: &wgpu::Buffer,
+    scratch: &mut RadixScratch,
+) -> Result<()> {
+    if scratch.n == 0 {
+        return Ok(());
+    }
     let blocks = validate_blocks(ctx, scratch.n)?;
     let device = ctx.device()?;
 
@@ -309,8 +364,8 @@ pub(crate) fn encode_radix_sort_pairs(
     let scatter_layout = cache.bind_group_layout(&scatter_specs)?;
     let scatter_pipeline = cache.compute_pipeline(RADIX_SCATTER_WGSL, "main", &scatter_specs)?;
 
-    for (params, pass) in scratch.params_bufs.iter().zip(0..RADIX_PASSES) {
-        let (src_keys, src_values, dst_keys, dst_values) = match pass {
+    for (params, stage) in scratch.params_bufs.iter().zip(0..RADIX_PASSES) {
+        let (src_keys, src_values, dst_keys, dst_values) = match stage {
             0 => (keys_in, values_in, &scratch.keys_b, &scratch.values_b),
             1 => (
                 &scratch.keys_b,
@@ -324,12 +379,7 @@ pub(crate) fn encode_radix_sort_pairs(
                 &scratch.keys_b,
                 &scratch.values_b,
             ),
-            _ => (
-                &scratch.keys_b,
-                &scratch.values_b,
-                &scratch.keys_a,
-                &scratch.values_a,
-            ),
+            _ => (&scratch.keys_b, &scratch.values_b, final_keys, final_values),
         };
 
         let hist_group = create_bind_group(
@@ -387,41 +437,21 @@ pub(crate) fn encode_radix_sort_pairs(
             ],
         )?;
 
-        dispatch(
-            encoder,
-            "wgmesh-radix-hist",
-            &hist_pipeline,
-            &hist_group,
-            blocks,
-        );
-        dispatch(
-            encoder,
-            "wgmesh-radix-reduce-bins",
-            &reduce_pipeline,
-            &reduce_group,
-            BIN_BLOCKS,
-        );
-        dispatch(
-            encoder,
-            "wgmesh-radix-scan-bins",
-            &scan_pipeline,
-            &scan_group,
-            1,
-        );
-        dispatch(
-            encoder,
-            "wgmesh-radix-block-prefix",
-            &prefix_pipeline,
-            &prefix_group,
-            BIN_BLOCKS,
-        );
-        dispatch(
-            encoder,
-            "wgmesh-radix-scatter",
-            &scatter_pipeline,
-            &scatter_group,
-            blocks,
-        );
+        compute.set_pipeline(&hist_pipeline);
+        compute.set_bind_group(0, &hist_group, &[]);
+        compute.dispatch_workgroups(blocks, 1, 1);
+        compute.set_pipeline(&reduce_pipeline);
+        compute.set_bind_group(0, &reduce_group, &[]);
+        compute.dispatch_workgroups(BIN_BLOCKS, 1, 1);
+        compute.set_pipeline(&scan_pipeline);
+        compute.set_bind_group(0, &scan_group, &[]);
+        compute.dispatch_workgroups(1, 1, 1);
+        compute.set_pipeline(&prefix_pipeline);
+        compute.set_bind_group(0, &prefix_group, &[]);
+        compute.dispatch_workgroups(BIN_BLOCKS, 1, 1);
+        compute.set_pipeline(&scatter_pipeline);
+        compute.set_bind_group(0, &scatter_group, &[]);
+        compute.dispatch_workgroups(blocks, 1, 1);
     }
     Ok(())
 }
@@ -478,22 +508,6 @@ fn create_bind_group(
             entries: &entries,
         })
     })
-}
-
-fn dispatch(
-    encoder: &mut wgpu::CommandEncoder,
-    label: &str,
-    pipeline: &wgpu::ComputePipeline,
-    group: &wgpu::BindGroup,
-    workgroups: u32,
-) {
-    let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-        label: Some(label),
-        timestamp_writes: None,
-    });
-    pass.set_pipeline(pipeline);
-    pass.set_bind_group(0, group, &[]);
-    pass.dispatch_workgroups(workgroups, 1, 1);
 }
 
 #[cfg(test)]

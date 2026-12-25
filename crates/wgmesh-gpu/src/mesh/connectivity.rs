@@ -29,8 +29,13 @@ use wgmesh_core::{BoundaryLoops, ComponentIds, Connectivity, Csr, Result, WgMesh
 use super::storage::PassStats;
 use super::wgsl::MESH_WORKGROUP_SIZE;
 use crate::error::{capture_gpu_errors, submit_encoder};
-use crate::primitives::radix_sort_pairs::{RadixScratch, encode_radix_sort_pairs};
-use crate::primitives::scan::{ScanParams, ScanScratch, encode_scan};
+use crate::primitives::radix_sort_pairs::{
+    RadixScratch, encode_radix_sort_pairs, encode_radix_sort_pairs_in_pass,
+    encode_radix_sort_pairs_in_pass_to,
+};
+use crate::primitives::scan::{
+    ScanParams, ScanScratch, encode_scan, encode_scan_in_pass,
+};
 use crate::{BindingSpec, BufferKind, BufferPool, GpuContext, PipelineCache};
 
 const EDGES_WGSL: &str = include_str!("../shaders/mesh_edges.wgsl");
@@ -413,10 +418,10 @@ fn create_group(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn encode_kernel(
+fn encode_kernel_in_pass(
     ctx: &GpuContext,
     cache: &mut PipelineCache,
-    encoder: &mut wgpu::CommandEncoder,
+    pass: &mut wgpu::ComputePass<'_>,
     source: &str,
     entry: &str,
     specs: &[BindingSpec],
@@ -427,16 +432,28 @@ fn encode_kernel(
     let layout = cache.bind_group_layout(specs)?;
     let pipeline = cache.compute_pipeline(source, entry, specs)?;
     let group = create_group(device, "wgmesh-mesh-kernel", &layout, entries)?;
-    {
-        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-            label: Some("wgmesh-mesh-kernel-pass"),
-            timestamp_writes: None,
-        });
-        pass.set_pipeline(&pipeline);
-        pass.set_bind_group(0, &group, &[]);
-        pass.dispatch_workgroups(blocks, 1, 1);
-    }
+    pass.set_pipeline(&pipeline);
+    pass.set_bind_group(0, &group, &[]);
+    pass.dispatch_workgroups(blocks, 1, 1);
     Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn encode_kernel(
+    ctx: &GpuContext,
+    cache: &mut PipelineCache,
+    encoder: &mut wgpu::CommandEncoder,
+    source: &str,
+    entry: &str,
+    specs: &[BindingSpec],
+    entries: &[(u32, &wgpu::Buffer)],
+    blocks: u32,
+) -> Result<()> {
+    let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+        label: Some("wgmesh-mesh-kernel-pass"),
+        timestamp_writes: None,
+    });
+    encode_kernel_in_pass(ctx, cache, &mut pass, source, entry, specs, entries, blocks)
 }
 
 fn copy_u32(
@@ -450,11 +467,11 @@ fn copy_u32(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn clear_buffer(
+fn clear_buffer_in_pass(
     ctx: &GpuContext,
     pool: &mut BufferPool,
     cache: &mut PipelineCache,
-    encoder: &mut wgpu::CommandEncoder,
+    pass: &mut wgpu::ComputePass<'_>,
     target: &wgpu::Buffer,
     len: u32,
     temps: &mut Temps,
@@ -473,10 +490,10 @@ fn clear_buffer(
             c: 0,
         },
     )?;
-    encode_kernel(
+    encode_kernel_in_pass(
         ctx,
         cache,
-        encoder,
+        pass,
         CSR_WGSL,
         "clear",
         &[BindingSpec::uniform(0), BindingSpec::storage(1)],
@@ -485,6 +502,27 @@ fn clear_buffer(
     )?;
     passes.record(1);
     Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn clear_buffer(
+    ctx: &GpuContext,
+    pool: &mut BufferPool,
+    cache: &mut PipelineCache,
+    encoder: &mut wgpu::CommandEncoder,
+    target: &wgpu::Buffer,
+    len: u32,
+    temps: &mut Temps,
+    passes: &mut PassStats,
+) -> Result<()> {
+    if len == 0 {
+        return Ok(());
+    }
+    let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+        label: Some("wgmesh-clear-pass"),
+        timestamp_writes: None,
+    });
+    clear_buffer_in_pass(ctx, pool, cache, &mut pass, target, len, temps, passes)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -517,7 +555,7 @@ fn encode_edge_lex_sort(
     ctx: &GpuContext,
     pool: &mut BufferPool,
     cache: &mut PipelineCache,
-    encoder: &mut wgpu::CommandEncoder,
+    pass: &mut wgpu::ComputePass<'_>,
     temps: &mut Temps,
     scratch: &mut RadixScratch,
     raw_min: &wgpu::Buffer,
@@ -536,7 +574,7 @@ fn encode_edge_lex_sort(
     // them via `queue.write_buffer` before the radix dispatches execute.
     {
         // Pass 1 sorts by max (low word) carrying original slot ids.
-        encode_radix_sort_pairs(ctx, cache, encoder, raw_max, slot_ids, scratch)?;
+        encode_radix_sort_pairs_in_pass(ctx, cache, pass, raw_max, slot_ids, scratch)?;
         passes.record(4 * 5);
         // Gather min keys in max-sorted order.
         let params = EdgeParams {
@@ -547,10 +585,10 @@ fn encode_edge_lex_sort(
         };
         let params_buf = temps.uniform(pool, &params)?;
         let blocks = validate_blocks(ctx, n, "edge gather")?;
-        let gather_result = encode_kernel(
+        encode_kernel_in_pass(
             ctx,
             cache,
-            encoder,
+            pass,
             EDGES_WGSL,
             "gather_by_order",
             &[
@@ -566,23 +604,29 @@ fn encode_edge_lex_sort(
                 (7, min_reordered),
             ],
             blocks,
-        );
-        let _ = params_buf;
-        gather_result?;
+        )?;
         passes.record(1);
-        // Pass 2 sorts by min (high word) carrying the max-ordered slot ids.
+        // Pass 2 sorts by min (high word) carrying the max-ordered slot ids,
+        // writing the sorted keys and final order directly to their outputs.
         let order_input = scratch.values_a.clone();
-        encode_radix_sort_pairs(ctx, cache, encoder, min_reordered, &order_input, scratch)?;
+        encode_radix_sort_pairs_in_pass_to(
+            ctx,
+            cache,
+            pass,
+            min_reordered,
+            &order_input,
+            sorted_min,
+            final_order,
+            scratch,
+        )?;
         passes.record(4 * 5);
-        // Copy sorted min keys out of scratch.keys_a into the persistent buffer.
-        encoder.copy_buffer_to_buffer(&scratch.keys_a, 0, sorted_min, 0, u64::from(n) * 4);
         // Gather sorted max keys using the final order.
         let params_buf = temps.uniform(pool, &params)?;
         let blocks = validate_blocks(ctx, n, "edge gather")?;
-        let gather_result = encode_kernel(
+        encode_kernel_in_pass(
             ctx,
             cache,
-            encoder,
+            pass,
             EDGES_WGSL,
             "gather_by_order",
             &[
@@ -594,15 +638,12 @@ fn encode_edge_lex_sort(
             &[
                 (0, &params_buf),
                 (5, raw_max),
-                (6, &scratch.values_a),
+                (6, final_order),
                 (7, sorted_max),
             ],
             blocks,
-        );
-        let _ = params_buf;
-        gather_result?;
+        )?;
         passes.record(1);
-        encoder.copy_buffer_to_buffer(&scratch.values_a, 0, final_order, 0, u64::from(n) * 4);
     }
     Ok(())
 }
@@ -672,150 +713,149 @@ fn encode_edges(
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
             label: Some("wgmesh-mesh-edges"),
         });
-        let blocks = validate_blocks(ctx, max_slots, "edge expand")?;
-        let params = temps.uniform(
-            pool,
-            &EdgeParams {
-                n: max_slots,
-                slots: max_slots,
-                _pad0: 0,
-                _pad1: 0,
-            },
-        )?;
-        encode_kernel(
-            ctx,
-            cache,
-            &mut encoder,
-            EDGES_WGSL,
-            "expand_edges",
-            &[
-                BindingSpec::uniform(0),
-                BindingSpec::storage_read_only(1),
-                BindingSpec::storage(2),
-                BindingSpec::storage(3),
-                BindingSpec::storage(4),
-            ],
-            &[
-                (0, &params),
-                (1, mesh.faces()),
-                (2, &raw_min),
-                (3, &raw_max),
-                (4, &slot_ids),
-            ],
-            blocks,
-        )?;
-        passes.record(1);
+        {
+            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("wgmesh-mesh-edges-pass"),
+                timestamp_writes: None,
+            });
+            let blocks = validate_blocks(ctx, max_slots, "edge expand")?;
+            let params = temps.uniform(
+                pool,
+                &EdgeParams {
+                    n: max_slots,
+                    slots: max_slots,
+                    _pad0: 0,
+                    _pad1: 0,
+                },
+            )?;
+            encode_kernel_in_pass(
+                ctx,
+                cache,
+                &mut pass,
+                EDGES_WGSL,
+                "expand_edges",
+                &[
+                    BindingSpec::uniform(0),
+                    BindingSpec::storage_read_only(1),
+                    BindingSpec::storage(2),
+                    BindingSpec::storage(3),
+                    BindingSpec::storage(4),
+                ],
+                &[
+                    (0, &params),
+                    (1, mesh.faces()),
+                    (2, &raw_min),
+                    (3, &raw_max),
+                    (4, &slot_ids),
+                ],
+                blocks,
+            )?;
+            passes.record(1);
 
-        encode_edge_lex_sort(
-            ctx,
-            pool,
-            cache,
-            &mut encoder,
-            &mut temps,
-            &mut radix_scratch,
-            &raw_min,
-            &raw_max,
-            &slot_ids,
-            &sorted_min,
-            &sorted_max,
-            &final_order,
-            &min_reordered,
-            max_slots,
-            &mut passes,
-        )?;
+            encode_edge_lex_sort(
+                ctx,
+                pool,
+                cache,
+                &mut pass,
+                &mut temps,
+                &mut radix_scratch,
+                &raw_min,
+                &raw_max,
+                &slot_ids,
+                &sorted_min,
+                &sorted_max,
+                &final_order,
+                &min_reordered,
+                max_slots,
+                &mut passes,
+            )?;
 
-        let blocks = validate_blocks(ctx, max_slots, "edge run flags")?;
-        let params = temps.uniform(
-            pool,
-            &EdgeParams {
-                n: max_slots,
-                slots: max_slots,
-                _pad0: 0,
-                _pad1: 0,
-            },
-        )?;
-        encode_kernel(
-            ctx,
-            cache,
-            &mut encoder,
-            EDGES_WGSL,
-            "edge_run_flags",
-            &[
-                BindingSpec::uniform(0),
-                BindingSpec::storage_read_only(8),
-                BindingSpec::storage_read_only(9),
-                BindingSpec::storage(10),
-            ],
-            &[
-                (0, &params),
-                (8, &sorted_min),
-                (9, &sorted_max),
-                (10, &run_flags),
-            ],
-            blocks,
-        )?;
-        passes.record(1);
+            let blocks = validate_blocks(ctx, max_slots, "edge run flags")?;
+            let params = temps.uniform(
+                pool,
+                &EdgeParams {
+                    n: max_slots,
+                    slots: max_slots,
+                    _pad0: 0,
+                    _pad1: 0,
+                },
+            )?;
+            encode_kernel_in_pass(
+                ctx,
+                cache,
+                &mut pass,
+                EDGES_WGSL,
+                "edge_run_flags",
+                &[
+                    BindingSpec::uniform(0),
+                    BindingSpec::storage_read_only(8),
+                    BindingSpec::storage_read_only(9),
+                    BindingSpec::storage(10),
+                ],
+                &[
+                    (0, &params),
+                    (8, &sorted_min),
+                    (9, &sorted_max),
+                    (10, &run_flags),
+                ],
+                blocks,
+            )?;
+            passes.record(1);
 
-        encode_scan_stage(
-            ctx,
-            pool,
-            cache,
-            &mut encoder,
-            &run_flags,
-            &edge_prefix,
-            max_slots,
-            true,
-            &scan_scratch,
-            &scan_params,
-            &mut passes,
-        )?;
-        copy_u32(
-            &mut encoder,
-            &edge_prefix,
-            max_slots - 1,
-            counts,
-            COUNT_EDGE_COUNT,
-        );
+            encode_scan_in_pass(
+                ctx,
+                cache,
+                &mut pass,
+                &run_flags,
+                &edge_prefix,
+                max_slots,
+                &scan_params,
+                &scan_scratch,
+            )?;
+            passes.record(3);
 
-        let blocks = validate_blocks(ctx, max_slots, "edge finalize")?;
-        let params = temps.uniform(
-            pool,
-            &EdgeParams {
-                n: max_slots,
-                slots: max_slots,
-                _pad0: 0,
-                _pad1: 0,
-            },
-        )?;
-        encode_kernel(
-            ctx,
-            cache,
-            &mut encoder,
-            EDGES_WGSL,
-            "edge_finalize",
-            &[
-                BindingSpec::uniform(0),
-                BindingSpec::storage_read_only(8),
-                BindingSpec::storage_read_only(9),
-                BindingSpec::storage(10),
-                BindingSpec::storage_read_only(11),
-                BindingSpec::storage_read_only(12),
-                BindingSpec::storage(13),
-                BindingSpec::storage(14),
-            ],
-            &[
-                (0, &params),
-                (8, &sorted_min),
-                (9, &sorted_max),
-                (10, &run_flags),
-                (11, &final_order),
-                (12, &edge_prefix),
-                (13, &face2edge),
-                (14, &edge_endpoints),
-            ],
-            blocks,
-        )?;
-        passes.record(1);
+            let blocks = validate_blocks(ctx, max_slots, "edge finalize")?;
+            let params = temps.uniform(
+                pool,
+                &EdgeParams {
+                    n: max_slots,
+                    slots: max_slots,
+                    _pad0: 0,
+                    _pad1: 0,
+                },
+            )?;
+            encode_kernel_in_pass(
+                ctx,
+                cache,
+                &mut pass,
+                EDGES_WGSL,
+                "edge_finalize",
+                &[
+                    BindingSpec::uniform(0),
+                    BindingSpec::storage_read_only(8),
+                    BindingSpec::storage_read_only(9),
+                    BindingSpec::storage(10),
+                    BindingSpec::storage_read_only(11),
+                    BindingSpec::storage_read_only(12),
+                    BindingSpec::storage(13),
+                    BindingSpec::storage(14),
+                    BindingSpec::storage(15),
+                ],
+                &[
+                    (0, &params),
+                    (8, &sorted_min),
+                    (9, &sorted_max),
+                    (10, &run_flags),
+                    (11, &final_order),
+                    (12, &edge_prefix),
+                    (13, &face2edge),
+                    (14, &edge_endpoints),
+                    (15, counts),
+                ],
+                blocks,
+            )?;
+            passes.record(1);
+        }
         submit_encoder(device, queue, encoder)?;
         Ok(())
     })();
@@ -947,105 +987,105 @@ pub(crate) fn build_vert2face(
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
             label: Some("wgmesh-mesh-vert2face"),
         });
-        let blocks = validate_blocks(ctx, max_slots, "vert slots")?;
-        let params = temps.uniform(
-            pool,
-            &MeshCsrParams {
-                n: max_slots,
-                a: 0,
-                b: 0,
-                c: 0,
-            },
-        )?;
-        encode_kernel(
-            ctx,
-            cache,
-            &mut encoder,
-            CSR_WGSL,
-            "vert_slots",
-            &[
-                BindingSpec::uniform(0),
-                BindingSpec::storage_read_only(2),
-                BindingSpec::storage(3),
-                BindingSpec::storage(4),
-            ],
-            &[
-                (0, &params),
-                (2, mesh.faces()),
-                (3, &slot_vertices),
-                (4, &slot_faces),
-            ],
-            blocks,
-        )?;
-        passes.record(1);
+        let sorted_keys = radix_scratch.keys_a.clone();
+        {
+            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("wgmesh-mesh-vert2face-pass"),
+                timestamp_writes: None,
+            });
+            let blocks = validate_blocks(ctx, max_slots, "vert slots")?;
+            let params = temps.uniform(
+                pool,
+                &MeshCsrParams {
+                    n: max_slots,
+                    a: 0,
+                    b: 0,
+                    c: 0,
+                },
+            )?;
+            encode_kernel_in_pass(
+                ctx,
+                cache,
+                &mut pass,
+                CSR_WGSL,
+                "vert_slots",
+                &[
+                    BindingSpec::uniform(0),
+                    BindingSpec::storage_read_only(2),
+                    BindingSpec::storage(3),
+                    BindingSpec::storage(4),
+                ],
+                &[
+                    (0, &params),
+                    (2, mesh.faces()),
+                    (3, &slot_vertices),
+                    (4, &slot_faces),
+                ],
+                blocks,
+            )?;
+            passes.record(1);
 
-        clear_buffer(
-            ctx,
-            pool,
-            cache,
-            &mut encoder,
-            &counts_buf,
-            vertex_count + 1,
-            &mut temps,
-            &mut passes,
-        )?;
+            clear_buffer_in_pass(
+                ctx,
+                pool,
+                cache,
+                &mut pass,
+                &counts_buf,
+                vertex_count + 1,
+                &mut temps,
+                &mut passes,
+            )?;
 
-        let blocks = validate_blocks(ctx, max_slots, "vert face count")?;
-        let params = temps.uniform(
-            pool,
-            &MeshCsrParams {
-                n: max_slots,
-                a: 0,
-                b: 0,
-                c: 0,
-            },
-        )?;
-        encode_kernel(
-            ctx,
-            cache,
-            &mut encoder,
-            CSR_WGSL,
-            "count_vert_face",
-            &[
-                BindingSpec::uniform(0),
-                BindingSpec::storage_read_only(6),
-                BindingSpec::storage(7),
-            ],
-            &[(0, &params), (6, &slot_vertices), (7, &counts_buf)],
-            blocks,
-        )?;
-        passes.record(1);
+            let blocks = validate_blocks(ctx, max_slots, "vert face count")?;
+            let params = temps.uniform(
+                pool,
+                &MeshCsrParams {
+                    n: max_slots,
+                    a: 0,
+                    b: 0,
+                    c: 0,
+                },
+            )?;
+            encode_kernel_in_pass(
+                ctx,
+                cache,
+                &mut pass,
+                CSR_WGSL,
+                "count_vert_face",
+                &[
+                    BindingSpec::uniform(0),
+                    BindingSpec::storage_read_only(6),
+                    BindingSpec::storage(7),
+                ],
+                &[(0, &params), (6, &slot_vertices), (7, &counts_buf)],
+                blocks,
+            )?;
+            passes.record(1);
 
-        encode_scan_stage(
-            ctx,
-            pool,
-            cache,
-            &mut encoder,
-            &counts_buf,
-            &offsets,
-            vertex_count + 1,
-            false,
-            &scan_scratch,
-            &scan_params,
-            &mut passes,
-        )?;
+            encode_scan_in_pass(
+                ctx,
+                cache,
+                &mut pass,
+                &counts_buf,
+                &offsets,
+                vertex_count + 1,
+                &scan_params,
+                &scan_scratch,
+            )?;
+            passes.record(3);
 
-        encode_radix_sort_pairs(
-            ctx,
-            cache,
-            &mut encoder,
-            &slot_vertices,
-            &slot_faces,
-            &mut radix_scratch,
-        )?;
-        passes.record(4 * 5);
-        encoder.copy_buffer_to_buffer(
-            &radix_scratch.values_a,
-            0,
-            &indices,
-            0,
-            u64::from(max_slots) * 4,
-        );
+            encode_radix_sort_pairs_in_pass_to(
+                ctx,
+                cache,
+                &mut pass,
+                &slot_vertices,
+                &slot_faces,
+                &sorted_keys,
+                &indices,
+                &mut radix_scratch,
+            )?;
+            passes.record(4 * 5);
+        }
         submit_encoder(device, queue, encoder)?;
         Ok(())
     })();

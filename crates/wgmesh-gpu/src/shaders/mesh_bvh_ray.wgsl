@@ -3,10 +3,10 @@
 // Concatenated after `mesh_exact_math.wgsl` and `mesh_bvh_common.wgsl`;
 // declares the module-scope `bvh_nodes`/`bvh_triangles` storage bindings read
 // by the common helpers. Two-sided Möller intersection with the shared
-// `safe_divide`/`ray_triangle_t` formulas, strict `t < 1000.0` hit cap,
+// reciprocal and `ray_triangle_t` formulas, strict `t < 1000.0` hit cap,
 // lexicographic `(t, face_id)` tie with the lower original face id winning,
-// equality-allowed child slab entries, and the explicit `direction == 0.0`
-// slab branch from `ray_slab_entry`.
+// conservative child slab pruning, and the explicit `direction == 0.0` slab
+// branch from `ray_slab_entry`.
 
 struct RayTraceParams {
     ray_count: u32,
@@ -34,20 +34,32 @@ struct RayNearestHit {
 };
 
 // Nearest hit `(t, face_id)` for an already-validated ray. Children are pushed
-// right then left (left pops first) whenever their slab entry is `<= best_t`;
-// equal-`t` ties select the lower original face id.
+// far then near so the nearer slab is visited first, while slabs are pruned
+// only when they are provably beyond `best_t`; equal-`t` ties select the lower
+// original face id, so traversal order cannot change the result.
 fn ray_nearest_hit(
     origin: vec3<f32>,
     direction: vec3<f32>,
     z: u32,
 ) -> RayNearestHit {
     var stack: array<u32, 64>;
-    var sp = 0u;
-    stack[0] = 0u;
-    sp = 1u;
-
+    var stack_entry: array<f32, 64>;
+    let root = bvh_nodes[0];
+    if (bvh_node_is_empty(root.min, root.max, root.aux)) {
+        return RayNearestHit(RAY_MAX_DISTANCE, RAY_MISS_FACE);
+    }
+    let root_slab = ray_slab_entry(
+        origin, direction, root.min.xyz, root.max.xyz, z
+    );
     var best_t = RAY_MAX_DISTANCE;
     var best_face = RAY_MISS_FACE;
+    if (!root_slab.valid
+        || bvh_clear_above(root_slab.entry, best_t, z)) {
+        return RayNearestHit(best_t, best_face);
+    }
+    var sp = 1u;
+    stack[0] = 0u;
+    stack_entry[0] = root_slab.entry;
     let tri_count = arrayLength(&bvh_triangles);
 
     loop {
@@ -56,14 +68,12 @@ fn ray_nearest_hit(
         }
         sp = sp - 1u;
         let node_index = stack[sp];
+        let entry = stack_entry[sp];
         let node = bvh_nodes[node_index];
         if (bvh_node_is_empty(node.min, node.max, node.aux)) {
             continue;
         }
-        let entry = ray_slab_entry(
-            origin, direction, node.min.xyz, node.max.xyz, z
-        );
-        if (entry > best_t) {
+        if (bvh_clear_above(entry, best_t, z)) {
             continue;
         }
         if (node.aux.z == 1u) {
@@ -100,21 +110,36 @@ fn ray_nearest_hit(
             let right_empty = bvh_node_is_empty(
                 right_node.min, right_node.max, right_node.aux
             );
-            let left_entry = ray_slab_entry(
+            let left_slab = ray_slab_entry(
                 origin, direction, left_node.min.xyz, left_node.max.xyz, z
             );
-            let right_entry = ray_slab_entry(
+            let right_slab = ray_slab_entry(
                 origin, direction, right_node.min.xyz, right_node.max.xyz, z
             );
-            if (!right_empty && right_entry <= best_t) {
-                if (sp < BVH_MAX_STACK) {
+            let left_ok = !left_empty && left_slab.valid
+                && !bvh_clear_above(left_slab.entry, best_t, z);
+            let right_ok = !right_empty && right_slab.valid
+                && !bvh_clear_above(right_slab.entry, best_t, z);
+            if (left_slab.entry <= right_slab.entry) {
+                if (right_ok && sp < BVH_MAX_STACK) {
                     stack[sp] = right_index;
+                    stack_entry[sp] = right_slab.entry;
                     sp = sp + 1u;
                 }
-            }
-            if (!left_empty && left_entry <= best_t) {
-                if (sp < BVH_MAX_STACK) {
+                if (left_ok && sp < BVH_MAX_STACK) {
                     stack[sp] = left_index;
+                    stack_entry[sp] = left_slab.entry;
+                    sp = sp + 1u;
+                }
+            } else {
+                if (left_ok && sp < BVH_MAX_STACK) {
+                    stack[sp] = left_index;
+                    stack_entry[sp] = left_slab.entry;
+                    sp = sp + 1u;
+                }
+                if (right_ok && sp < BVH_MAX_STACK) {
+                    stack[sp] = right_index;
+                    stack_entry[sp] = right_slab.entry;
                     sp = sp + 1u;
                 }
             }
