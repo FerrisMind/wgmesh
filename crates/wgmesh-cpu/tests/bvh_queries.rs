@@ -2,7 +2,7 @@
 //! queries.
 
 use wgmesh_core::WgMeshError;
-use wgmesh_cpu::bvh::{DistanceHit, MeshBvh, RayHit, SignedDistanceMode};
+use wgmesh_cpu::bvh::{DistanceHit, MeshBvh, MeshBvhTopology, RayHit, SignedDistanceMode};
 
 /// Deterministic LCG for fuzz points and rays (no external RNG dependency).
 struct Lcg(u64);
@@ -1888,5 +1888,44 @@ fn signed_modes_preserve_unsigned_metadata() {
             assert_eq!(hit.uvw, reference.uvw);
             assert_eq!(hit.distance.abs(), reference.distance);
         }
+    }
+}
+
+#[test]
+fn from_topology_matches_build() {
+    let (vertices, faces) = torus_outward(1.0, 0.35, 20, 14);
+    let topology = MeshBvhTopology::build(&vertices, &faces).expect("build topology");
+    let borrowed = MeshBvh::from_topology(&vertices, &faces, &topology);
+    let built = MeshBvh::build(&vertices, &faces).expect("build bvh");
+    let mut rng = Lcg::new(0x70b0);
+    let points: Vec<[f32; 3]> = (0..48).map(|_| rng.point(-1.8, 1.8)).collect();
+    let origins: Vec<[f32; 3]> = (0..48).map(|_| rng.point(-2.0, 2.0)).collect();
+    let directions: Vec<[f32; 3]> = (0..48).map(|_| rng.direction()).collect();
+
+    assert_eq!(
+        borrowed.closest_points(&points),
+        built.closest_points(&points)
+    );
+    assert_eq!(
+        borrowed.closest_points_within(&points, 0.5),
+        built.closest_points_within(&points, 0.5)
+    );
+    assert_eq!(
+        borrowed
+            .ray_trace(&origins, &directions)
+            .expect("borrowed ray"),
+        built.ray_trace(&origins, &directions).expect("built ray")
+    );
+    assert_eq!(
+        borrowed
+            .unsigned_distance(&points)
+            .expect("borrowed unsigned"),
+        built.unsigned_distance(&points).expect("built unsigned")
+    );
+    for mode in [SignedDistanceMode::Watertight, SignedDistanceMode::RayStab] {
+        assert_eq!(
+            borrowed.signed_distance(&points, mode).expect("borrowed"),
+            built.signed_distance(&points, mode).expect("built")
+        );
     }
 }

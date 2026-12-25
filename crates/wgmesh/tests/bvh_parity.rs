@@ -2031,3 +2031,89 @@ fn gpu_query_repeats_are_bitwise_identical_with_real_stats() {
     );
     assert_ray_bitwise_equal(&ray_first, &rebuilt, "gpu ray rebuilt bitwise");
 }
+
+#[test]
+fn cached_cpu_queries_match_fresh_and_gpu() {
+    let ctx = cpu_context();
+    let mut mesh = make_mesh(&ctx, "torus.obj");
+    let origins = [[0.3, 0.6, 2.0], [0.3, 0.6, 0.25], [5.0, 5.0, 5.0]];
+    let directions = [[0.0, 0.0, -1.0], [0.0, 0.0, -1.0], [1.0, 0.0, 0.0]];
+    let points = [[0.2, 0.6, 0.7], [2.0, 2.0, 2.0], [1.5, 0.3, 0.7]];
+
+    let ray_first = mesh
+        .ray_trace(&origins, &directions)
+        .expect("cpu ray first");
+    let ray_second = mesh
+        .ray_trace(&origins, &directions)
+        .expect("cpu ray second");
+    assert_ray_bitwise_equal(&ray_first, &ray_second, "cpu cached ray repeat");
+
+    let unsigned_options = DistanceOptions::default().with_uvw(true);
+    let unsigned_first = mesh
+        .unsigned_distance(&points, unsigned_options)
+        .expect("cpu unsigned first");
+    let unsigned_second = mesh
+        .unsigned_distance(&points, unsigned_options)
+        .expect("cpu unsigned second");
+    assert_distance_bitwise_equal(
+        &unsigned_first,
+        &unsigned_second,
+        "cpu cached unsigned repeat",
+    );
+
+    let signed_options = SignedDistanceOptions::default().with_uvw(true);
+    let signed_first = mesh
+        .signed_distance(&points, signed_options)
+        .expect("cpu signed first");
+    let signed_second = mesh
+        .signed_distance(&points, signed_options)
+        .expect("cpu signed second");
+    assert_distance_bitwise_equal(&signed_first, &signed_second, "cpu cached signed repeat");
+
+    let mut fresh = make_mesh(&ctx, "torus.obj");
+    assert_ray_bitwise_equal(
+        &ray_first,
+        &fresh
+            .ray_trace(&origins, &directions)
+            .expect("cpu fresh ray"),
+        "cpu cached vs fresh ray",
+    );
+    assert_distance_bitwise_equal(
+        &unsigned_first,
+        &fresh
+            .unsigned_distance(&points, unsigned_options)
+            .expect("cpu fresh unsigned"),
+        "cpu cached vs fresh unsigned",
+    );
+    assert_distance_bitwise_equal(
+        &signed_first,
+        &fresh
+            .signed_distance(&points, signed_options)
+            .expect("cpu fresh signed"),
+        "cpu cached vs fresh signed",
+    );
+
+    if let Some(gpu_ctx) = gpu_context() {
+        let mut gpu = make_mesh(&gpu_ctx, "torus.obj");
+        let gpu_ray = gpu.ray_trace(&origins, &directions).expect("gpu ray");
+        assert_ray_results_parity(&ray_second, &gpu_ray, "cpu cached vs gpu ray");
+        let gpu_unsigned = gpu
+            .unsigned_distance(&points, unsigned_options)
+            .expect("gpu unsigned");
+        assert_distance_results_parity(
+            &unsigned_second,
+            &gpu_unsigned,
+            "cpu cached vs gpu unsigned",
+            false,
+        );
+        let gpu_signed = gpu
+            .signed_distance(&points, signed_options)
+            .expect("gpu signed");
+        assert_distance_results_parity(
+            &signed_second,
+            &gpu_signed,
+            "cpu cached vs gpu signed",
+            true,
+        );
+    }
+}

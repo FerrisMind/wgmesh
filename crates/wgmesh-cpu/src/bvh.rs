@@ -75,8 +75,10 @@
 //!   APIs saturate an unrepresentable distance at `f32::MAX`; fallible
 //!   distance APIs reject it with [`WgMeshError::InvalidInput`].
 
+use std::borrow::Cow;
 use std::cmp::Ordering;
 
+use rayon::prelude::*;
 use wgmesh_core::Result;
 use wgmesh_core::WgMeshError;
 
@@ -172,14 +174,13 @@ struct BvhNode {
     count: u32,
 }
 
-/// Median-split triangle BVH over borrowed mesh buffers.
+/// Owned BVH topology independent of the mesh buffers.
 ///
-/// The tree stores only the node hierarchy, the triangle permutation and its
-/// bounds; vertex/face data stays in the caller's buffers (zero-copy).
+/// Builds once from the same flat buffers [`MeshBvh::build`] accepts and can
+/// be borrowed by any number of [`MeshBvh::from_topology`] queries without
+/// rebuilding the tree.
 #[derive(Debug, Clone)]
-pub struct MeshBvh<'a> {
-    vertices: &'a [f32],
-    faces: &'a [u32],
+pub struct MeshBvhTopology {
     nodes: Vec<BvhNode>,
     /// Triangle ids grouped by leaf; leaves index contiguous ranges.
     tri_order: Vec<u32>,
@@ -188,16 +189,17 @@ pub struct MeshBvh<'a> {
     max_coordinate: f32,
 }
 
-impl<'a> MeshBvh<'a> {
-    /// Build the BVH over a flat `[x, y, z, ...]` vertex buffer and `u32`
-    /// triangle indices.
+impl MeshBvhTopology {
+    /// Validates the buffers and builds the tree (same rules as
+    /// [`MeshBvh::build`]).
     ///
-    /// Matches the reference BVH construction in what it observes:
-    /// nearest-triangle ids and
-    /// barycentric coordinates.
+    /// # Errors
     ///
-    /// Errors (never panics) on malformed buffers; see the module docs.
-    pub fn build(vertices: &'a [f32], faces: &'a [u32]) -> Result<Self> {
+    /// Returns [`WgMeshError::InvalidInput`] for malformed buffers: lengths
+    /// that are not multiples of 3, empty meshes, out-of-range face indices,
+    /// non-finite vertex coordinates, or more triangles than `u32` can
+    /// address.
+    pub fn build(vertices: &[f32], faces: &[u32]) -> Result<Self> {
         if !vertices.len().is_multiple_of(3) {
             return Err(WgMeshError::invalid_input(
                 "mesh bvh vertex buffer length must be a multiple of 3",
@@ -253,12 +255,62 @@ impl<'a> MeshBvh<'a> {
         let mut nodes = Vec::with_capacity(2 * triangle_count.div_ceil(MAX_LEAF_TRIANGLES));
         build_node(&mut nodes, &mut order, 0, &centroids, vertices, faces);
         Ok(Self {
-            vertices,
-            faces,
             nodes,
             tri_order: order,
             max_coordinate,
         })
+    }
+}
+
+/// Median-split triangle BVH over borrowed mesh buffers.
+///
+/// The tree stores only the node hierarchy, the triangle permutation and its
+/// bounds; vertex/face data stays in the caller's buffers (zero-copy).
+#[derive(Debug, Clone)]
+pub struct MeshBvh<'a> {
+    vertices: &'a [f32],
+    faces: &'a [u32],
+    nodes: Cow<'a, [BvhNode]>,
+    tri_order: Cow<'a, [u32]>,
+    max_coordinate: f32,
+}
+
+impl<'a> MeshBvh<'a> {
+    /// Build the BVH over a flat `[x, y, z, ...]` vertex buffer and `u32`
+    /// triangle indices.
+    ///
+    /// Matches the reference BVH construction in what it observes:
+    /// nearest-triangle ids and
+    /// barycentric coordinates.
+    ///
+    /// Errors (never panics) on malformed buffers; see the module docs.
+    pub fn build(vertices: &'a [f32], faces: &'a [u32]) -> Result<Self> {
+        let topology = MeshBvhTopology::build(vertices, faces)?;
+        Ok(Self {
+            vertices,
+            faces,
+            nodes: Cow::Owned(topology.nodes),
+            tri_order: Cow::Owned(topology.tri_order),
+            max_coordinate: topology.max_coordinate,
+        })
+    }
+
+    /// Borrows the tree from a cached topology without rebuilding it.
+    ///
+    /// The topology must have been built from the same `vertices` and `faces`
+    /// slices; no validation or tree construction runs here.
+    pub fn from_topology(
+        vertices: &'a [f32],
+        faces: &'a [u32],
+        topology: &'a MeshBvhTopology,
+    ) -> Self {
+        Self {
+            vertices,
+            faces,
+            nodes: Cow::Borrowed(&topology.nodes),
+            tri_order: Cow::Borrowed(&topology.tri_order),
+            max_coordinate: topology.max_coordinate,
+        }
     }
 
     /// Closest point on the mesh to `point`.
@@ -299,11 +351,10 @@ impl<'a> MeshBvh<'a> {
     ///
     /// Panics when any point contains a non-finite component.
     pub fn closest_points(&self, points: &[[f32; 3]]) -> Vec<ClosestPoint> {
-        let mut stack = Vec::with_capacity(64);
         points
-            .iter()
-            .map(|&point| {
-                self.query(point, None, &mut stack)
+            .par_iter()
+            .map_init(Vec::new, |stack, &point| {
+                self.query(point, None, stack)
                     .expect("unlimited query yields a hit")
                     .into_closest_point()
             })
@@ -337,11 +388,10 @@ impl<'a> MeshBvh<'a> {
         );
         let max_distance = f64::from(max_distance);
         let cutoff_sq = max_distance * max_distance;
-        let mut stack = Vec::with_capacity(64);
         points
-            .iter()
-            .map(|&point| {
-                self.query(point, Some(cutoff_sq), &mut stack)
+            .par_iter()
+            .map_init(Vec::new, |stack, &point| {
+                self.query(point, Some(cutoff_sq), stack)
                     .map(ClosestQuery::into_closest_point)
             })
             .collect()
