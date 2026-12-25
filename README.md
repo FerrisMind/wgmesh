@@ -177,7 +177,7 @@ flags use truthy semantics: any value other than `0` or `false`
 | `WGMESH_TEST_BACKEND` | Test/benchmark backend mask: `vulkan`, `dx12`, `metal`, `primary`, or a comma-separated list (case-insensitive). Unset or blank means `wgpu::Backends::PRIMARY`. Does not affect the CLI binary. |
 | `WGMESH_TEST_ADAPTER` | Case-insensitive adapter-name substring filter. When set, exactly one adapter must match; selection fails closed instead of falling back to CPU. Blank means no filter. |
 | `WGMESH_REQUIRE_GPU` | When truthy, GPU tests fail instead of explicitly skipping when no adapter/backend is available, the device is lost, or Auto would fall back to CPU. Without it, GPU tests print an explicit skip reason. |
-| `WGMESH_REQUIRE_BUNNY` | When truthy, bunny-fixture tests fail instead of skipping when the Stanford bunny file is absent. Without it, bunny tests are opt-in/ignored with an explicit message. |
+| `WGMESH_REQUIRE_BUNNY` | When truthy, bunny-fixture tests fail instead of skipping when the Stanford bunny file is absent. Without it, bunny-fixture tests print an explicit skip reason when the file is absent; the heavy parity golden test is also `#[ignore]` and requires `--ignored`. |
 | `WGMESH_REQUIRE_CLI` | When truthy, CLI-dependent tests fail instead of skipping when the `wgmesh` binary cannot be found. The CI CPU/GPU matrix scripts export this. |
 | `WGMESH_BUNNY_PATH` | Explicit path to `bun_zipper.ply`; takes precedence over the test cache. |
 | `WGMESH_TEST_CACHE` | Test cache root; defaults to `target/test-cache`. The bunny fixture cache path is `<cache>/bunny/bun_zipper.ply`. |
@@ -291,13 +291,17 @@ target directory (`target/criterion/` by default):
 Performance regression gate: `scripts/ci/perf_gate.sh` supports `record` and
 `compare`. `record` saves a Criterion baseline (default name
 `perf-baseline`, override with `PERF_BASELINE`); `compare` runs against that
-baseline with `--baseline-lenient`. Criterion itself does not fail on
-regressions, so the script inspects every `*/change/estimates.json` under
-`${PERF_CRITERION_ROOT:-target/criterion}` and fails when both
+baseline with `--baseline-lenient` and fails if no comparison estimates are
+produced, so a missing baseline cannot pass green. Criterion itself does not
+fail on regressions, so the script inspects every `*/change/estimates.json`
+under `${PERF_CRITERION_ROOT:-${CRITERION_HOME:-target/criterion}}` and fails when both
 `.mean.point_estimate` and `.mean.confidence_interval.lower_bound` exceed
 `PERF_THRESHOLD` (default `0.10`, i.e. 10%). It prints the file, point
 estimate and lower bound, uses `jq` when available or an `awk` fallback, and
-supports a synthetic self-test through `PERF_CRITERION_ROOT`.
+supports a synthetic self-test through `PERF_CRITERION_ROOT`. Criterion's
+output root follows `CRITERION_HOME` when set; set `CRITERION_HOME` and
+`PERF_CRITERION_ROOT` to the same persistent directory to carry a baseline
+between runs.
 
 ```bash
 bash scripts/ci/perf_gate.sh record
@@ -309,7 +313,11 @@ Policy: the hosted CI `perf-report` job is **report-only**
 `perf-report`). The 10% gate runs only in `.github/workflows/perf-stable.yml`
 on a dedicated stable self-hosted runner guarded by
 `vars.WGMESH_PERF_RUNNER != ''`; it is `workflow_dispatch` only with a `mode`
-input of `record` or `compare`. Do not gate GPU benchmarks on software
+input of `record` or `compare`. The job sets `CRITERION_HOME` and
+`PERF_CRITERION_ROOT` to `${{ github.workspace }}/../wgmesh-perf-criterion` (a
+sibling of the checkout, so checkout cleaning does not remove the stored
+baseline) and sets `WGMESH_REQUIRE_GPU=1` so a missing adapter fails instead
+of silently skipping GPU benchmarks. Do not gate GPU benchmarks on software
 adapters (WARP/lavapipe); compare only compatible environments.
 
 ## Coverage
@@ -335,11 +343,19 @@ on stable.
 Threshold policy: thresholds **must be calibrated from an observed local
 `cargo llvm-cov` run** (observed baseline minus a small margin, or the spec
 target when the measured result is higher; never above measured), then
-ratcheted upward as coverage improves. Spec targets are roughly 80% overall,
-80-90% for GPU modules/shader glue and 70-80% for Rust glue/integration; 100%
-is not a goal. The first CI run may be report-only until the baseline is
-recorded; floors are not guessed. By default `cargo-llvm-cov` excludes test
-files, so the report measures production code.
+ratcheted upward as coverage improves. The checked-in floors were calibrated
+on a Windows MSVC run with Rust 1.100.0, workspace `--all-features` and
+`WGMESH_REQUIRE_GPU=1` on a hardware NVIDIA Vulkan adapter: overall measured
+92.39% (22700/24570 lines), with per-crate measurements and floors recorded
+in `scripts/ci/coverage-thresholds.txt` (measured minus a 3 percentage point
+margin). CI enforces the same floors on Ubuntu 24.04 with Mesa lavapipe;
+confirm or re-calibrate from the first CI artifact if platform coverage
+differs, then ratchet upward. Spec targets are roughly 80% overall, 80-90%
+for GPU modules/shader glue and 70-80% for Rust glue/integration; 100% is not
+a goal. The raw calibration artifacts (`cov.json`, `lcov.info`,
+`coverage-by-crate.tsv`, `gate.txt`) are retained in the external M5
+verification artifacts. By default `cargo-llvm-cov` excludes test files, so
+the report measures production code.
 
 CI runs coverage on `ubuntu-24.04` with Mesa lavapipe and
 `WGMESH_TEST_BACKEND=vulkan`, `WGMESH_TEST_ADAPTER=llvmpipe`,
@@ -371,7 +387,7 @@ Hosted GPU cells use software or virtual adapters and are labeled
 | `windows-dx12-warp` | `windows-2025` | DX12 / `Microsoft Basic Render Driver` | Hosted software/fallback | D3D12 WARP; strict gazebo |
 | `windows-vulkan-lavapipe` | `windows-2025` | Vulkan / `llvmpipe` | Hosted software/fallback | Vulkan runtime and lavapipe installed; strict gazebo |
 | `linux-lavapipe` | `ubuntu-24.04` | Vulkan / `llvmpipe` | Hosted software/fallback | Mesa lavapipe; same environment as coverage |
-| `macos-metal` | `macos-15` | Metal, no adapter filter | Hosted, fail-closed | Hosted arm64 exposes a paravirtual Metal device; Metal runtime is verified by the first CI run, and lack of an adapter fails the job (no `continue-on-error`) |
+| `macos-metal` | `macos-15` | Metal, no adapter filter | Hosted, fail-closed | Hosted arm64 is expected to expose a paravirtual Metal device, but this is unverified until the first CI run; the job fails closed (no `continue-on-error`) if no adapter is available or tests fail |
 | `hardware-windows` | `${{ vars.WGMESH_GPU_WINDOWS_RUNNER }}` | DX12 and Vulkan matrix, adapter empty | Optional self-hosted | `if: vars.WGMESH_GPU_WINDOWS_RUNNER != ''`; strict gazebo |
 | `hardware-linux` | `${{ vars.WGMESH_GPU_LINUX_RUNNER }}` | Vulkan, adapter empty | Optional self-hosted | `if: vars.WGMESH_GPU_LINUX_RUNNER != ''` |
 | `hardware-macos` | `${{ vars.WGMESH_GPU_MACOS_RUNNER }}` | Metal, adapter empty | Optional self-hosted | `if: vars.WGMESH_GPU_MACOS_RUNNER != ''` |
@@ -395,9 +411,13 @@ actions (`actions/checkout@v7`, `actions-rust-lang/setup-rust-toolchain@v2`,
 `taiki-e/install-action@v2` with `cargo-llvm-cov@0.9.4`,
 `jakoch/install-vulkan-sdk-action@v1` for runtime-only Vulkan plus lavapipe),
 use `permissions: contents: read`, bash as the default shell, job timeouts and
-`--locked` Cargo commands. GitHub-hosted runner execution and Linux/macOS
-runtime evidence are not asserted in this README; they are tracked in the
-external M5 verification artifact after the first CI run.
+`--locked` Cargo commands. Hosted compile jobs provision or verify libclang
+before xatlas-building Cargo commands: Ubuntu installs `libclang-dev`, `clang`
+and `llvm` and exports `LIBCLANG_PATH`; macOS verifies Xcode `libclang.dylib`;
+Windows locates LLVM `libclang.dll` using environment-derived paths.
+GitHub-hosted runner execution and Linux/macOS runtime evidence are not
+asserted in this README; they are tracked in the external M5 verification
+artifact after the first CI run.
 
 Gazebo xatlas chart-count policy: upstream xatlas `test.cpp` expects 333
 charts, while the pinned Windows MSVC reference toolchain has observed 332.
@@ -411,7 +431,8 @@ updated.
 
 This workspace is licensed under the **Apache License, Version 2.0**. The
 root `LICENSE` file contains the complete, unmodified standard Apache License
-2.0 text, and every crate manifest declares `license = "Apache-2.0"`.
+2.0 text, and every crate manifest inherits `license = "Apache-2.0"` from the
+workspace metadata.
 
 - All eight crates have `publish = false`; crates.io publication is deferred.
   Releases are internal-only source/artifact releases.

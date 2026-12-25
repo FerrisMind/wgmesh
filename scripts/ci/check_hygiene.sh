@@ -24,14 +24,188 @@ note_fail() {
 for src_dir in crates/*/src; do
     [ -d "$src_dir" ] || continue
     while IFS= read -r file; do
-        same_line="$(grep -nE '#\[cfg\(test\)\][[:space:]]*(pub(\([^)]*\))?[[:space:]]+)?mod[[:space:]]+[A-Za-z_][A-Za-z0-9_]*[[:space:]]*\{' "$file" || true)"
-        if [ -n "$same_line" ]; then
-            note_fail "inline #[cfg(test)] mod block in ${file}: ${same_line}"
-        fi
-        multiline="$(grep -n -E -A 1 '^[[:space:]]*#\[cfg\(test\)\][[:space:]]*$' "$file" 2>/dev/null \
-            | grep -E '^[0-9]+-[[:space:]]*(pub(\([^)]*\))?[[:space:]]+)?mod[[:space:]]+[A-Za-z_][A-Za-z0-9_]*[[:space:]]*\{' || true)"
-        if [ -n "$multiline" ]; then
-            note_fail "inline #[cfg(test)] mod block in ${file}: ${multiline}"
+        inline_hits="$(awk '
+function blanks(n,    s, i) {
+    s = ""
+    for (i = 0; i < n; i++) s = s " "
+    return s
+}
+# Blank out comments and string/char literals, preserving line breaks.
+function strip(s,    i, n, c, nxt, out, j, k, hashes) {
+    n = length(s)
+    out = ""
+    i = 1
+    while (i <= n) {
+        c = substr(s, i, 1)
+        if (block_depth > 0) {
+            if (c == "/" && i < n && substr(s, i + 1, 1) == "*") {
+                block_depth++
+                out = out "  "
+                i += 2
+            } else if (c == "*" && i < n && substr(s, i + 1, 1) == "/") {
+                block_depth--
+                out = out "  "
+                i += 2
+            } else {
+                out = out " "
+                i++
+            }
+            continue
+        }
+        if (raw_hashes >= 0) {
+            if (c == "\"") {
+                k = 1
+                while (k <= raw_hashes && substr(s, i + k, 1) == "#") k++
+                if (k > raw_hashes) {
+                    out = out blanks(raw_hashes + 1)
+                    i += raw_hashes + 1
+                    raw_hashes = -1
+                } else {
+                    out = out " "
+                    i++
+                }
+            } else {
+                out = out " "
+                i++
+            }
+            continue
+        }
+        if (in_string) {
+            if (c == "\\") {
+                out = out blanks(2)
+                i += 2
+                continue
+            }
+            if (c == "\"") in_string = 0
+            out = out " "
+            i++
+            continue
+        }
+        if (c == "/" && i < n) {
+            nxt = substr(s, i + 1, 1)
+            if (nxt == "/") {
+                out = out blanks(n - i + 1)
+                i = n + 1
+                continue
+            }
+            if (nxt == "*") {
+                block_depth = 1
+                out = out "  "
+                i += 2
+                continue
+            }
+        }
+        if (c == "\"") {
+            in_string = 1
+            out = out " "
+            i++
+            continue
+        }
+        if (c == "\047") {
+            if (i + 2 <= n && substr(s, i + 2, 1) == "\047") {
+                out = out blanks(3)
+                i += 3
+                continue
+            }
+            if (i + 1 <= n && substr(s, i + 1, 1) == "\\") {
+                j = i + 3
+                while (j <= n && j <= i + 16 && substr(s, j, 1) != "\047") j++
+                if (j <= n && substr(s, j, 1) == "\047") {
+                    out = out blanks(j - i + 1)
+                    i = j + 1
+                    continue
+                }
+            }
+        }
+        if (c == "r") {
+            k = i + 1
+            hashes = 0
+            while (k <= n && substr(s, k, 1) == "#") {
+                hashes++
+                k++
+            }
+            if (k <= n && substr(s, k, 1) == "\"") {
+                raw_hashes = hashes
+                out = out blanks(k - i + 1)
+                i = k + 1
+                continue
+            }
+        }
+        out = out c
+        i++
+    }
+    return out
+}
+function test_attribute(text,    s, toks, m, k) {
+    if (text ~ /^#\[[[:space:]]*cfg[[:space:]]*\([[:space:]]*test[[:space:]]*\)[[:space:]]*\]$/) return 1
+    if (text ~ /^#\[[[:space:]]*cfg_attr[[:space:]]*\(/) {
+        s = text
+        sub(/^[^(]*\(/, "", s)
+        sub(/\)[^)]*$/, "", s)
+        m = split(s, toks, /[^A-Za-z0-9_]+/)
+        for (k = 1; k <= m; k++) {
+            if (toks[k] == "test") return 1
+        }
+    }
+    return 0
+}
+BEGIN {
+    block_depth = 0
+    raw_hashes = -1
+    in_string = 0
+    pending = 0
+    in_attr = 0
+    attr_depth = 0
+    attr_text = ""
+}
+{
+    line = strip($0)
+    len = length(line)
+    pos = 1
+    while (pos <= len) {
+        if (in_attr) {
+            c = substr(line, pos, 1)
+            attr_text = attr_text c
+            if (c == "[") {
+                attr_depth++
+            } else if (c == "]") {
+                attr_depth--
+                if (attr_depth == 0) {
+                    if (test_attribute(attr_text)) pending = 1
+                    in_attr = 0
+                    attr_text = ""
+                }
+            }
+            pos++
+            continue
+        }
+        rest = substr(line, pos)
+        idx = index(rest, "#[")
+        if (idx == 0) {
+            seg = rest
+            pos = len + 1
+        } else {
+            seg = substr(rest, 1, idx - 1)
+            pos = pos + idx - 1
+        }
+        if (seg ~ /[^[:space:]]/) {
+            if (pending && seg ~ /^[[:space:]]*(pub([[:space:]]*\([^)]*\))?[[:space:]]+)?mod[[:space:]]+[A-Za-z_][A-Za-z0-9_]*[[:space:]]*\{/) {
+                printf "%d:%s\n", NR, $0
+            }
+            pending = 0
+        }
+        if (idx != 0) {
+            in_attr = 1
+            attr_depth = 1
+            attr_text = "#["
+            pos += 2
+        }
+    }
+    if (in_attr) attr_text = attr_text " "
+}
+' "$file")"
+        if [ -n "$inline_hits" ]; then
+            note_fail "inline #[cfg(test)] mod block in ${file}: ${inline_hits}"
         fi
 
         case "$file" in

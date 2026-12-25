@@ -30,6 +30,20 @@ jobs:
     name: perf gate (${{ inputs.mode }})
     runs-on: ${{ vars.WGMESH_PERF_RUNNER }}
     timeout-minutes: 240
+    # The Criterion baseline must survive between manual dispatches. actions/checkout
+    # runs `git clean -ffdx` (clean: true) and wipes the repo checkout directory
+    # (github.workspace), including repo-local target/criterion, but does NOT touch
+    # this sibling directory outside the checkout (the parent of github.workspace is
+    # runner.workspace; job-level env cannot use the runner context, so resolve the
+    # sibling from github.workspace). `record` writes the baseline there and
+    # `compare` reads it from the same persistent path. Criterion honors
+    # CRITERION_HOME; PERF_CRITERION_ROOT points perf_gate.sh at the identical tree.
+    env:
+      CRITERION_HOME: ${{ github.workspace }}/../wgmesh-perf-criterion
+      PERF_CRITERION_ROOT: ${{ github.workspace }}/../wgmesh-perf-criterion
+      # Dedicated perf runner must expose a real GPU adapter: fail closed instead
+      # of letting GPU benchmarks skip and gating only CPU results.
+      WGMESH_REQUIRE_GPU: "1"
     steps:
       - uses: actions/checkout@v7
       - uses: actions-rust-lang/setup-rust-toolchain@v2

@@ -7,10 +7,17 @@
 #                         PERF_THRESHOLD (default 0.10, i.e. +10 %)
 #
 # Criterion itself does not fail on a regression. This script reads every
-# */change/estimates.json under PERF_CRITERION_ROOT (default target/criterion)
-# and fails only when both the mean point estimate and the mean confidence
-# interval lower bound exceed PERF_THRESHOLD. jq is used when available
-# (stable-runner prerequisite) with a POSIX awk fallback for local runs.
+# */change/estimates.json under PERF_CRITERION_ROOT (default: CRITERION_HOME if
+# set, else target/criterion) and fails only when both the mean point estimate
+# and the mean confidence interval lower bound exceed PERF_THRESHOLD. jq is
+# used when available (stable-runner prerequisite) with a POSIX awk fallback
+# for local runs.
+#
+# In compare mode the gate fails closed: a missing baseline/comparison
+# (zero */change/estimates.json files checked) is an error, never a pass.
+# This keeps record-to-compare baseline persistence honest; point
+# PERF_CRITERION_ROOT and CRITERION_HOME at the same persistent directory so
+# Criterion writes and this script reads the same tree.
 #
 # No Python, CUDA or downloads are used; cargo commands use --locked.
 
@@ -39,7 +46,7 @@ REPO_ROOT="$(CDPATH= cd -- "$SCRIPT_DIR/../.." && pwd)"
 cd "$REPO_ROOT"
 
 baseline="${PERF_BASELINE:-perf-baseline}"
-criterion_root="${PERF_CRITERION_ROOT:-target/criterion}"
+criterion_root="${PERF_CRITERION_ROOT:-${CRITERION_HOME:-target/criterion}}"
 threshold="${PERF_THRESHOLD:-0.10}"
 
 if ! awk -v t="$threshold" 'BEGIN { exit !(t ~ /^-?[0-9]+([.][0-9]+)?([eE][+-]?[0-9]+)?$/) }'; then
@@ -182,6 +189,8 @@ if [ "$fail" -ne 0 ]; then
     exit 1
 fi
 if [ "$checked" -eq 0 ]; then
-    printf 'perf_gate: no change/estimates.json files found under %s\n' "$criterion_root" >&2
+    printf 'perf_gate: FAILED: no change/estimates.json files found under %s; no baseline comparison was performed (record the baseline first or check PERF_CRITERION_ROOT/CRITERION_HOME)\n' "$criterion_root" >&2
+    printf 'perf_gate: FAILED (0 change estimate file(s) checked)\n' >&2
+    exit 1
 fi
 printf 'perf_gate: passed (%d change estimate file(s) checked)\n' "$checked"
