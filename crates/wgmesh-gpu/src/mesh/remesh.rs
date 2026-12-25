@@ -151,7 +151,7 @@ fn acquire_scan_scratch(pool: &mut BufferPool, temps: &mut Temps, n: u32) -> Res
     Ok(scratch)
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments)] // pipeline stage helper threads context, pool, cache, temps and bindings
 fn sort_lex_tracked(
     ctx: &GpuContext,
     pool: &mut BufferPool,
@@ -198,7 +198,7 @@ fn create_group(
     })
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments)] // pipeline stage helper threads context, pool, cache, temps and bindings
 fn encode_kernel(
     ctx: &GpuContext,
     cache: &mut PipelineCache,
@@ -461,7 +461,7 @@ impl super::GpuExecutor {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments)] // pipeline stage helper threads context, pool, cache, temps and bindings
 fn run_remesh(
     ctx: &GpuContext,
     limits: &wgpu::Limits,
@@ -1442,8 +1442,8 @@ fn run_remesh(
                 )?;
                 passes.record(1);
             }
-            submit_encoder(device, queue, encoder)?;
-            poll_device_bounded(device)?;
+            let submission = submit_encoder(device, queue, encoder)?;
+            poll_device_bounded(device, Some(submission))?;
             temps.release_many(pool, &[&used_position_params]);
             if let Some(params) = triangulate_params.as_ref() {
                 temps.release_many(pool, &[params]);

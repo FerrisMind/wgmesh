@@ -23,7 +23,7 @@
 //!   real triangles skip them explicitly.
 //! - All operations are deterministic: results depend only on the input
 //!   buffers (no FxHashMap iteration order leaks into any output, and the
-//!   simplifier is the deterministic the reference QEM port in `qem`).
+//!   simplifier is the deterministic port of the reference QEM algorithm in `qem`).
 
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::collections::VecDeque;
@@ -959,7 +959,7 @@ pub fn repair_non_manifold_edges(vertices: &[f32], faces: &[u32]) -> MeshEditRes
 /// exactly like the reference: no per-component signed-volume normalization is
 /// performed, so consistently inward, open, or isolated components keep their
 /// anchor-relative winding. Use [`unify_face_orientations_outward`] for the
-/// an extension extension that also orients components outward.
+/// extension that also orients components outward.
 ///
 /// Out-of-range and repeated-index faces are dropped.
 pub fn unify_face_orientations(vertices: &[f32], faces: &[u32]) -> Vec<u32> {
@@ -1122,7 +1122,11 @@ pub fn merge_close_vertices(vertices: &[f32], faces: &[u32], epsilon: f32) -> Me
         return compact_mesh(vertices, faces);
     }
 
-    let epsilon_sq = epsilon * epsilon;
+    // Compare squared distances in f64: f32 squares overflow for large finite
+    // epsilons and underflow for small ones, which would merge points outside
+    // the documented Euclidean threshold.
+    let epsilon_f64 = f64::from(epsilon);
+    let epsilon_sq = epsilon_f64 * epsilon_f64;
     let cell_size = epsilon;
 
     // Spatial hash: cell key -> kept representative indices (insertion order).
@@ -1156,7 +1160,7 @@ pub fn merge_close_vertices(vertices: &[f32], faces: &[u32], epsilon: f32) -> Me
                         };
                         for &rep in reps {
                             let rep_point = kept[rep as usize];
-                            if dist_sq(point, rep_point) <= epsilon_sq
+                            if dist_sq_f64(point, rep_point) <= epsilon_sq
                                 && target.is_none_or(|best| rep < best)
                             {
                                 target = Some(rep);
@@ -1216,6 +1220,13 @@ fn hash_cell(point: [f32; 3], cell_size: f32) -> [i64; 3] {
 
 fn dist_sq(a: [f32; 3], b: [f32; 3]) -> f32 {
     let (dx, dy, dz) = (a[0] - b[0], a[1] - b[1], a[2] - b[2]);
+    dx * dx + dy * dy + dz * dz
+}
+
+fn dist_sq_f64(a: [f32; 3], b: [f32; 3]) -> f64 {
+    let dx = f64::from(a[0]) - f64::from(b[0]);
+    let dy = f64::from(a[1]) - f64::from(b[1]);
+    let dz = f64::from(a[2]) - f64::from(b[2]);
     dx * dx + dy * dy + dz * dz
 }
 

@@ -3,8 +3,12 @@
 use std::path::Path;
 use wgmesh::ErrorDetail;
 
-use wgmesh::io::{MeshFormat, ObjUvs, save_mesh_with_format, save_obj_with_uvs};
-use wgmesh::{MeshData, Result, UvUnwrapResult, WgMeshError};
+#[cfg(feature = "xatlas")]
+use wgmesh::UvUnwrapResult;
+use wgmesh::io::{MeshFormat, save_mesh_with_format};
+#[cfg(feature = "xatlas")]
+use wgmesh::io::{ObjUvs, save_obj_with_uvs};
+use wgmesh::{MeshData, Result, WgMeshError};
 
 use super::report::file_name;
 
@@ -54,6 +58,7 @@ pub fn write_mesh_output(path: &Path, mesh: &MeshData) -> Result<()> {
 ///
 /// Returns [`WgMeshError::InvalidInput`] naming only the file name when the
 /// extension is missing or differs from `.obj`.
+#[cfg(feature = "xatlas")]
 pub fn validate_unwrap_output_path(path: &Path) -> Result<()> {
     let is_obj = path
         .extension()
@@ -80,6 +85,7 @@ pub fn validate_unwrap_output_path(path: &Path) -> Result<()> {
 ///
 /// Returns [`WgMeshError::InvalidInput`] for a non-`.obj` extension or
 /// invalid serialization, and [`WgMeshError::IoError`] on write failures.
+#[cfg(feature = "xatlas")]
 pub fn write_unwrap_output(path: &Path, result: &UvUnwrapResult) -> Result<()> {
     validate_unwrap_output_path(path)?;
     let mesh = MeshData::new(result.vertices().to_vec(), result.faces().to_vec())?;

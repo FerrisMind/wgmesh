@@ -15,7 +15,7 @@ use super::connectivity::{build_connectivity, build_edge_adjacency, build_edges}
 use super::geometry::build_face_geometry;
 use super::storage::{GpuMeshData, GpuOpResult, PassStats, canonical_buffer_len};
 use super::wgsl::MESH_WORKGROUP_SIZE;
-use crate::error::capture_gpu_errors;
+use crate::error::{capture_gpu_errors, submit_encoder_labeled};
 use crate::primitives::radix_sort_pairs::{RadixScratch, encode_radix_sort_pairs};
 use crate::primitives::scan::{ScanParams, ScanScratch, encode_scan};
 use crate::{BindingSpec, BufferKind, BufferPool, GpuContext, PipelineCache};
@@ -142,7 +142,7 @@ fn create_group(
     })
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments)] // pipeline encode helper threads context, cache, bindings and dispatch size
 fn encode_kernel(
     ctx: &GpuContext,
     cache: &mut PipelineCache,
@@ -380,7 +380,7 @@ fn compact_with_keep(
         }
         copy_u32(&mut encoder, &vertex_prefix, vertex_count - 1, &counts, 4);
 
-        let _ = queue.submit([encoder.finish()]);
+        submit_encoder_labeled(device, queue, encoder, "cleanup compact")?;
         let raw = pool.readback::<u32>(&counts, 2)?;
         let new_face_count = raw[0];
         let new_vertex_count = raw[1];
@@ -701,7 +701,7 @@ impl super::GpuExecutor {
             )?;
             passes.record(1);
 
-            let _ = queue.submit([encoder.finish()]);
+            submit_encoder_labeled(device, queue, encoder, "cleanup duplicate faces")?;
             let compacted = compact_with_keep(
                 &ctx,
                 &mut self.pool,
@@ -796,7 +796,7 @@ impl super::GpuExecutor {
                 blocks_for(face_count),
             )?;
             passes.record(1);
-            let _ = queue.submit([encoder.finish()]);
+            submit_encoder_labeled(device, queue, encoder, "cleanup degenerate faces")?;
             let compacted = compact_with_keep(
                 &ctx,
                 &mut self.pool,
@@ -876,7 +876,7 @@ impl super::GpuExecutor {
                     &[(0, &params_buf), (1, mesh.faces()), (2, &valid_buf)],
                     blocks_for(face_count),
                 )?;
-                let _ = queue.submit([encoder.finish()]);
+                submit_encoder_labeled(device, queue, encoder, "cleanup non-manifold valid faces")?;
                 passes.record(1);
                 compact_with_keep(
                     &ctx,
@@ -953,7 +953,7 @@ impl super::GpuExecutor {
                     blocks_for(temp_face_count),
                 )?;
                 passes.record(1);
-                let _ = queue.submit([encoder.finish()]);
+                submit_encoder_labeled(device, queue, encoder, "cleanup non-manifold keep")?;
                 compact_with_keep(
                     &ctx,
                     &mut self.pool,
@@ -1040,7 +1040,12 @@ impl super::GpuExecutor {
                     &[(0, &params_buf), (1, mesh.faces()), (2, &valid_buf)],
                     blocks_for(face_count),
                 )?;
-                let _ = queue.submit([encoder.finish()]);
+                submit_encoder_labeled(
+                    device,
+                    queue,
+                    encoder,
+                    "cleanup small-components valid faces",
+                )?;
                 passes.record(1);
                 compact_with_keep(
                     &ctx,
@@ -1185,7 +1190,7 @@ impl super::GpuExecutor {
                 blocks,
             )?;
             passes.record(1);
-            let _ = queue.submit([encoder.finish()]);
+            submit_encoder_labeled(device, queue, encoder, "cleanup small-components keep")?;
             compact_with_keep(
                 &ctx,
                 &mut self.pool,

@@ -233,7 +233,7 @@ impl Connectivity {
     ///
     /// Returns [`WgMeshError::InvalidInput`] when a length, ordering or reference
     /// invariant is violated.
-    #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments)] // plain-data constructor mirrors backend CSR and component fields
     pub fn new(
         edges: Vec<[u32; 2]>,
         boundaries: Vec<u32>,
@@ -775,7 +775,7 @@ fn validate_pairs(pairs: &[[u32; 2]], limit: usize, what: &str) -> Result<()> {
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments)] // validates every connectivity field in one pass
 fn validate_connectivity_parts(
     edges: &[[u32; 2]],
     boundaries: &[u32],

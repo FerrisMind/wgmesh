@@ -8,8 +8,10 @@ use wgmesh_core::{
     Backend, ChartData, ComputeChartsOptions, Connectivity, DistanceOptions, DistanceResult,
     FillHolesOptions, Geometry, MeshData, OpStats, RayTraceResult, RemeshOptions,
     RemoveDegenerateOptions, RemoveSmallComponentsOptions, Result, SignedDistanceOptions,
-    SimplifyOptions, UvUnwrapOptions, UvUnwrapResult, WgMeshError, connectivity, geometry,
+    SimplifyOptions, WgMeshError, connectivity, geometry,
 };
+#[cfg(feature = "xatlas")]
+use wgmesh_core::{UvUnwrapOptions, UvUnwrapResult};
 use wgmesh_cpu::ops;
 use wgmesh_gpu::GpuContext;
 use wgmesh_gpu::mesh::bvh::GpuBvh;
@@ -167,10 +169,10 @@ impl Mesh {
     /// # Errors
     ///
     /// GPU readback can return [`WgMeshError::BackendUnsupported`],
-    /// [`WgMeshError::BufferMapFailed`], [`WgMeshError::LimitExceeded`] or
-    /// [`WgMeshError::InternalError`], and propagates [`MeshData::new`]
-    /// validation errors if the GPU buffers hold invalid values. CPU storage
-    /// is infallible.
+    /// [`WgMeshError::BufferMapFailed`], [`WgMeshError::External`],
+    /// [`WgMeshError::LimitExceeded`] or [`WgMeshError::InternalError`],
+    /// and propagates [`MeshData::new`] validation errors if the GPU
+    /// buffers hold invalid values. CPU storage is infallible.
     pub fn to_cpu(&self) -> Result<MeshData> {
         match &self.storage {
             MeshStorage::Cpu(data) => Ok(data.clone()),
@@ -452,7 +454,7 @@ impl Mesh {
     }
 
     /// Returns the chart partition cached by the last successful
-    /// [`Mesh::compute_charts`] or [`Mesh::uv_unwrap`] call.
+    /// [`Mesh::compute_charts`] or `Mesh::uv_unwrap` call.
     ///
     /// This accessor never computes charts implicitly. Mutating operations,
     /// [`Mesh::clear_cache`] and [`Backend::Auto`] GPU-to-CPU fallbacks clear
@@ -504,6 +506,7 @@ impl Mesh {
     /// Propagates [`WgMeshError::InvalidInput`] for invalid options, cleanup
     /// errors, chart computation errors and UV unwrap validation errors, and
     /// propagates xatlas or readback errors from the later phases.
+    #[cfg(feature = "xatlas")]
     pub fn uv_unwrap(&mut self, options: UvUnwrapOptions) -> Result<UvUnwrapResult> {
         options.validate()?;
         let started = Instant::now();

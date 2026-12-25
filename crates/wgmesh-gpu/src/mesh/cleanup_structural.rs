@@ -37,7 +37,7 @@ use super::connectivity::{GpuConnectivity, build_components, build_connectivity,
 use super::storage::PassStats;
 use super::wgsl::MESH_WORKGROUP_SIZE;
 use super::{GpuMeshData, GpuOpResult};
-use crate::error::capture_gpu_errors;
+use crate::error::{capture_gpu_errors, submit_encoder_labeled};
 use crate::primitives::scan::{ScanParams, ScanScratch, encode_scan};
 use crate::{BindingSpec, BufferKind, BufferPool, GpuContext, PipelineCache};
 
@@ -185,7 +185,7 @@ fn create_group(
     })
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments)] // pipeline encode helper threads context, cache, bindings and dispatch size
 fn encode_kernel(
     ctx: &GpuContext,
     cache: &mut PipelineCache,
@@ -313,7 +313,7 @@ fn compact_valid_faces(
         )?;
         passes.record(1);
 
-        let _ = queue.submit([encoder.finish()]);
+        submit_encoder_labeled(device, queue, encoder, "cleanup compact valid faces")?;
         let readback = temps.pool().readback::<u32>(&ctrl, 1)?;
         Ok(readback[0])
     })();
@@ -634,12 +634,12 @@ impl super::GpuExecutor {
                 )?;
                 passes.record(1);
 
-                let _ = queue.submit([encoder.finish()]);
+                submit_encoder_labeled(device, queue, encoder, "cleanup fill holes")?;
                 let ctrl_values = temps.pool().readback::<u32>(&ctrl, 2)?;
                 selected_count = ctrl_values[0];
                 fan_face_count = ctrl_values[1];
             } else {
-                let _ = queue.submit([encoder.finish()]);
+                submit_encoder_labeled(device, queue, encoder, "cleanup fill holes empty")?;
             }
 
             let output_vertices = vertex_count.checked_add(selected_count).ok_or_else(|| {
@@ -773,7 +773,7 @@ impl super::GpuExecutor {
                     pair_blocks,
                 )?;
                 passes.record(1);
-                let _ = queue.submit([encoder.finish()]);
+                submit_encoder_labeled(device, queue, encoder, "cleanup repair corner pairs")?;
             }
 
             let mut host_counts = [0u32; 16];
@@ -879,7 +879,7 @@ impl super::GpuExecutor {
                 valid_blocks,
             )?;
             passes.record(1);
-            let _ = queue.submit([encoder.finish()]);
+            submit_encoder_labeled(device, queue, encoder, "cleanup repair non-manifold")?;
             temps.untrack(&out_positions);
             temps.untrack(&out_faces);
             let out =
@@ -985,7 +985,7 @@ impl super::GpuExecutor {
                     0,
                     u64::from(valid.count) * 16,
                 );
-                let _ = queue.submit([encoder.finish()]);
+                submit_encoder_labeled(device, queue, encoder, "cleanup unify copy")?;
                 temps.untrack(&faces_out);
                 let out = GpuMeshData::from_buffers(
                     mesh.positions().clone(),
@@ -1155,7 +1155,7 @@ impl super::GpuExecutor {
                 valid_blocks,
             )?;
             passes.record(1);
-            let _ = queue.submit([encoder.finish()]);
+            submit_encoder_labeled(device, queue, encoder, "cleanup unify orientations")?;
             temps.untrack(&faces_out);
             let out = GpuMeshData::from_buffers(
                 mesh.positions().clone(),

@@ -429,8 +429,8 @@ struct ClusterMesh {
     face_ids: Vec<u32>,
 }
 
-/// Build the cluster-local mesh for one normal-cone cluster (reference
-/// the reference behavior). `local_of_welded` is scratch state shared across
+/// Build the cluster-local mesh for one normal-cone cluster, matching the
+/// reference behavior. `local_of_welded` is scratch state shared across
 /// clusters and is reset on exit.
 fn build_cluster_mesh(
     cluster: &[u32],
@@ -469,7 +469,7 @@ fn build_cluster_mesh(
 /// Per-face acceptance test matching the xatlas `AddMesh` for a
 /// positions-only triangle (no normals/UVs/ignore flags/material arrays).
 ///
-/// the reference behavior discards a face when
+/// The reference discards a face when
 /// a consecutive index repeats (`:9107-9126`), an edge has zero length
 /// (`:9118-9125`), a position is NaN (`:9127-9155`), or the triangle area
 /// `0.5 * length(cross(b-a, c-a)) <= kAreaEpsilon` (`:9166-9180`), where
@@ -1163,7 +1163,7 @@ fn validate_vertex_normal_input(
 /// (`2 * area * face_normal`) onto its three vertices and the sums are
 /// normalized. Degenerate faces contribute zero; a vertex touched only by
 /// degenerate faces gets a zero normal. Deterministic (face order
-/// summation, same as the reference trimesh/the reference accumulation).
+/// summation, matching the reference accumulation order).
 ///
 /// # Errors
 ///

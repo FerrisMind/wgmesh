@@ -7,12 +7,10 @@
 //! header for the contract and exported helper list.
 
 /// Shared `xm_`-prefixed exact arithmetic WGSL fragment.
-#[allow(dead_code)]
 pub(crate) const MESH_EXACT_MATH_WGSL: &str =
     include_str!("../shaders/fragments/mesh_exact_math.wgsl");
 
 /// Returns the shared exact arithmetic WGSL fragment source.
-#[allow(dead_code)]
 pub(crate) fn exact_math_source() -> &'static str {
     MESH_EXACT_MATH_WGSL
 }

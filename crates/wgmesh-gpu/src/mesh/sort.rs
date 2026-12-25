@@ -14,7 +14,7 @@ use wgmesh_core::{Result, WgMeshError};
 use super::dispatch::checked_blocks;
 use super::params::IndexParams;
 use super::storage::PassStats;
-use crate::error::capture_gpu_errors;
+use crate::error::{capture_gpu_errors, submit_encoder_labeled};
 use crate::primitives::radix_sort_pairs::{
     RadixScratch, encode_radix_sort_pairs, radix_sort_pairs_u32,
 };
@@ -77,7 +77,6 @@ pub fn stable_sort_pairs_lex_u32(
     Ok((sorted_keys, sorted_payload))
 }
 
-#[allow(dead_code)] // used by the lex helper (later remesh task)
 const SORT_WGSL: &str = include_str!("../shaders/mesh_bvh_sort.wgsl");
 
 /// GPU-resident stable sort result for one `u32` key and `u32` payload.
@@ -87,11 +86,11 @@ pub(crate) struct GpuSortedPairs {
     /// Payload reordered with the keys.
     pub(crate) values: wgpu::Buffer,
     /// Logical element count.
-    #[allow(dead_code)]
+    #[allow(dead_code)] // asserted by unit tests
     pub(crate) len: u32,
 }
 
-#[allow(dead_code)] // used by later composition tasks
+#[cfg(test)]
 impl GpuSortedPairs {
     /// Return both result buffers to `pool`.
     pub(crate) fn release(self, pool: &mut BufferPool) {
@@ -102,7 +101,6 @@ impl GpuSortedPairs {
 
 /// GPU-resident stable lexicographic sort result for two-word `(hi, lo)` keys
 /// and `u32` payload.
-#[allow(dead_code)] // used by the remesh task
 pub(crate) struct GpuSortedLexPairs {
     /// Sorted high key words.
     pub(crate) hi: wgpu::Buffer,
@@ -111,11 +109,11 @@ pub(crate) struct GpuSortedLexPairs {
     /// Payload reordered with the keys.
     pub(crate) payload: wgpu::Buffer,
     /// Logical element count.
-    #[allow(dead_code)]
+    #[allow(dead_code)] // asserted by unit tests
     pub(crate) len: u32,
 }
 
-#[allow(dead_code)] // used by later composition tasks
+#[cfg(test)]
 impl GpuSortedLexPairs {
     /// Return all result buffers to `pool`.
     pub(crate) fn release(self, pool: &mut BufferPool) {
@@ -141,7 +139,6 @@ fn release_tracked(pool: &mut BufferPool, tracked: Vec<(BufferKind, wgpu::Buffer
     }
 }
 
-#[allow(dead_code)] // used by the lex helper
 fn upload_uniform_tracked<T: bytemuck::Pod>(
     pool: &mut BufferPool,
     params: &T,
@@ -152,7 +149,6 @@ fn upload_uniform_tracked<T: bytemuck::Pod>(
     Ok(buffer)
 }
 
-#[allow(dead_code)] // used by the lex helper
 fn encode_sort_kernel(
     ctx: &GpuContext,
     cache: &mut PipelineCache,
@@ -251,7 +247,7 @@ pub(crate) fn stable_sort_pairs_u32_gpu(
             encode_radix_sort_pairs(ctx, cache, &mut encoder, keys_in, values_in, &mut scratch)?;
             encoder.copy_buffer_to_buffer(&scratch.keys_a, 0, &keys_out, 0, bytes);
             encoder.copy_buffer_to_buffer(&scratch.values_a, 0, &values_out, 0, bytes);
-            let _ = queue.submit([encoder.finish()]);
+            submit_encoder_labeled(device, queue, encoder, "bvh sort pairs")?;
             Ok(())
         })();
         scratch.release(pool);
@@ -304,8 +300,7 @@ pub(crate) fn stable_sort_pairs_u32_gpu(
 /// - `InvalidInput` when an input buffer is smaller than `count * 4` bytes.
 /// - `BackendUnsupported` for a CPU context.
 /// - `LimitExceeded` when workgroups or buffer sizes exceed device limits.
-#[allow(dead_code)] // used by the remesh task
-#[allow(clippy::too_many_arguments)] // mirrors the radix/scan helper style
+#[allow(clippy::too_many_arguments)] // internal pipeline helper threads context, pool, cache, bindings and stats
 pub(crate) fn stable_sort_pairs_lex_u32_gpu(
     ctx: &GpuContext,
     pool: &mut BufferPool,
@@ -417,7 +412,7 @@ pub(crate) fn stable_sort_pairs_lex_u32_gpu(
                 ],
                 blocks,
             )?;
-            let _ = queue.submit([encoder.finish()]);
+            submit_encoder_labeled(device, queue, encoder, "bvh lex sort pairs")?;
             Ok(())
         })();
         scratch.release(pool);

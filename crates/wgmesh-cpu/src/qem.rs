@@ -106,8 +106,8 @@ impl Qem {
     }
 }
 
-/// Pack `(edge id, cost)` into the same unsigned ordering key the reference uses
-/// (`float bits << 32 | edge id`). the reference does not normalize the sign of the
+/// Pack `(edge id, cost)` into the same unsigned ordering key as the reference
+/// (`float bits << 32 | edge id`). The reference does not normalize the sign of the
 /// cost before packing: a small negative QEM value sets the sign bit and thus
 /// orders above every non-negative cost (it is simply never the local minimum
 /// when any non-negative edge touches the same face). Mirror that ordering
@@ -236,7 +236,7 @@ pub(super) struct SimplifyParams {
     pub lambda_skinny: f32,
 }
 
-/// Simplify `vertices`/`faces` toward `target_faces` with the default the reference
+/// Simplify `vertices`/`faces` toward `target_faces` with the default reference
 /// QEM weights and return the final compacted mesh.
 ///
 /// The internal sweep keeps the input vertex and face numbering until the final
@@ -446,11 +446,13 @@ fn simplify_pass_with_target(
             let d = -dot(n, a);
             *plane = [n[0], n[1], n[2], d];
         } else {
-            // the reference normalizes with rsqrtf, so a zero/degenerate normal makes
-            // the vertex quadrics (and therefore incident edge costs) NaN.
-            // Those edges are rejected by the finite-cost guard below; storing
-            // NaN here reproduces that contamination for the involved face's
-            // three vertices without letting it spread elsewhere.
+            // The reference normalizes with rsqrtf, while CPU and GPU use IEEE
+            // sqrt followed by division for bit-exact cross-backend parity.
+            // Either way a zero/degenerate normal poisons the vertex quadrics
+            // (and therefore incident edge costs) with NaN; those edges are
+            // rejected by the finite-cost guard below, and storing NaN here
+            // reproduces that contamination for the face's three vertices
+            // without letting it spread elsewhere.
             *plane = [f32::NAN; 4];
         }
     });

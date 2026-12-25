@@ -35,21 +35,141 @@
 //! [`wgmesh_core::WgMeshError::InternalError`]. Multi-page rejection maps to
 //! [`wgmesh_core::WgMeshError::InvalidInput`]. No error maps to
 //! [`wgmesh_core::WgMeshError::XatlasError`]. Every error mapped from
-//! [`uvunwrap::Error`] preserves the original error as the returned
+//! `uvunwrap::Error` preserves the original error as the returned
 //! [`std::error::Error::source`].
 
 use wgmesh_core::{ErrorDetail, Result, UvUnwrapData, WgMeshError};
 
-pub use uvunwrap::{Density, MeshInput, Options, Packing};
+/// Crate-owned how-texel-density-and-page-size-are-chosen setting.
+#[derive(Clone, Copy, Debug, PartialEq)]
+#[non_exhaustive]
+pub enum Density {
+    /// The highest density at which everything fits one `page_size ×
+    /// page_size` page, cropped to the rows actually used.
+    Auto {
+        /// Page width (and maximum height) in texels.
+        page_size: u32,
+    },
+    /// A fixed texel density for consistent texel size across atlases.
+    Fixed {
+        /// Texels per world unit.
+        texels_per_unit: f32,
+        /// `None`: one page that grows to fit its content.
+        /// `Some(size)`: as many `size × size` pages as needed.
+        page_size: Option<u32>,
+    },
+}
+
+impl Default for Density {
+    fn default() -> Self {
+        Self::Auto { page_size: 1024 }
+    }
+}
+
+/// Crate-owned chart-packing algorithm setting.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum Packing {
+    /// Pack rasterized chart shapes so charts nest into concavities.
+    #[default]
+    Shape,
+    /// Pack charts into rows sorted by height.
+    Fast,
+}
+
+/// Crate-owned options for the optional `uvunwrap` backend.
+///
+/// Defaults and field meanings mirror the wrapped backend.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Options {
+    /// Maximum angle in degrees between a face normal and its chart's average
+    /// normal. Default `70`.
+    pub max_chart_angle: f32,
+    /// Maximum allowed ratio between relative UV area and relative surface
+    /// area. Default `4`.
+    pub max_area_distortion: f32,
+    /// Largest chart surface area in world units (`0`: no limit). Default `0`.
+    pub max_chart_area: f32,
+    /// Largest chart boundary length in world units (`0`: no limit).
+    /// Default `0`.
+    pub max_boundary_length: f32,
+    /// Texel density and page size. Default [`Density::Auto`] with a
+    /// 1024-texel page.
+    pub density: Density,
+    /// Empty texels around each chart. Default `2`.
+    pub padding: u32,
+    /// Allow rotating charts by multiples of 90° during packing. Default
+    /// `true`.
+    pub allow_rotation: bool,
+    /// Packing algorithm. Default [`Packing::Shape`].
+    pub packing: Packing,
+    /// Largest chart width or height in texels, excluding padding (`0`: no
+    /// limit). Default `0`.
+    pub max_chart_size: u32,
+    /// Align charts to 4×4 texel blocks. Default `false`.
+    pub block_align: bool,
+}
+
+impl Default for Options {
+    fn default() -> Self {
+        Self {
+            max_chart_angle: 70.0,
+            max_area_distortion: 4.0,
+            max_chart_area: 0.0,
+            max_boundary_length: 0.0,
+            density: Density::default(),
+            padding: 2,
+            allow_rotation: true,
+            packing: Packing::default(),
+            max_chart_size: 0,
+            block_align: false,
+        }
+    }
+}
+
+fn upstream_density(density: Density) -> uvunwrap::Density {
+    match density {
+        Density::Auto { page_size } => uvunwrap::Density::Auto { page_size },
+        Density::Fixed {
+            texels_per_unit,
+            page_size,
+        } => uvunwrap::Density::Fixed {
+            texels_per_unit,
+            page_size,
+        },
+    }
+}
+
+fn upstream_packing(packing: Packing) -> uvunwrap::Packing {
+    match packing {
+        Packing::Shape => uvunwrap::Packing::Shape,
+        Packing::Fast => uvunwrap::Packing::Fast,
+    }
+}
+
+fn upstream_options(options: Options) -> uvunwrap::Options {
+    uvunwrap::Options {
+        max_chart_angle: options.max_chart_angle,
+        max_area_distortion: options.max_area_distortion,
+        max_chart_area: options.max_chart_area,
+        max_boundary_length: options.max_boundary_length,
+        density: upstream_density(options.density),
+        padding: options.padding,
+        allow_rotation: options.allow_rotation,
+        packing: upstream_packing(options.packing),
+        max_chart_size: options.max_chart_size,
+        block_align: options.block_align,
+    }
+}
 
 /// Unwraps a single indexed triangle mesh with the optional `uvunwrap`
 /// backend.
 ///
-/// `faces` are flattened into the index list expected by
-/// [`uvunwrap::MeshInput::new`], and `uvunwrap::generate` is called with one
-/// input mesh. Output vertices are rebuilt from the input positions using
-/// `OutputVertex::xref`, so `vertices()[i] == vertices[vmapping()[i]]` and
-/// `vmapping` is always present.
+/// `faces` are flattened into the index list expected by `uvunwrap`, and
+/// `uvunwrap::generate` is called with one input mesh. Output vertices are
+/// rebuilt from the input positions using `OutputVertex::xref`, so
+/// `vertices()[i] == vertices[vmapping()[i]]` and `vmapping` is always
+/// present.
 ///
 /// # Errors
 ///
@@ -64,14 +184,15 @@ pub use uvunwrap::{Density, MeshInput, Options, Packing};
 pub fn uv_unwrap_uvunwrap(
     vertices: &[[f32; 3]],
     faces: &[[u32; 3]],
-    options: &uvunwrap::Options,
+    options: Options,
 ) -> Result<UvUnwrapData> {
     let mut flat_indices = Vec::with_capacity(faces.len().saturating_mul(3));
     for face in faces {
         flat_indices.extend_from_slice(face);
     }
-    let input = MeshInput::new(vertices, &flat_indices);
-    let atlas = uvunwrap::generate(&[input], options).map_err(map_error)?;
+    let input = uvunwrap::MeshInput::new(vertices, &flat_indices);
+    let options = upstream_options(options);
+    let atlas = uvunwrap::generate(&[input], &options).map_err(map_error)?;
     if atlas.meshes.len() != 1 {
         return Err(WgMeshError::InternalError(ErrorDetail::new(format!(
             "uvunwrap returned {} output meshes for one input mesh",

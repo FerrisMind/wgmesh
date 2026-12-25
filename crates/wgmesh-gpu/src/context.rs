@@ -6,7 +6,10 @@ use wgmesh_core::ErrorDetail;
 use tracing::debug;
 use wgmesh_core::{AdapterPreference, Backend, Result, WgMeshError};
 
-use crate::error::{map_request_adapter_error, map_request_device_error};
+use crate::error::{
+    UncapturedErrorSink, install_uncaptured_error_handler, map_request_adapter_error,
+    map_request_device_error,
+};
 
 /// Handle to a GPU device or a CPU-only execution context.
 ///
@@ -32,6 +35,7 @@ struct GpuResources {
     adapter_info: wgpu::AdapterInfo,
     limits: wgpu::Limits,
     downlevel_flags: wgpu::DownlevelFlags,
+    _error_sink: Arc<UncapturedErrorSink>,
 }
 
 impl GpuContext {
@@ -254,6 +258,7 @@ fn create_gpu_resources(
         ..Default::default()
     }))
     .map_err(map_request_device_error)?;
+    let error_sink = install_uncaptured_error_handler(&device);
 
     debug!(?adapter_info, "created wgpu context");
 
@@ -264,6 +269,7 @@ fn create_gpu_resources(
         adapter_info,
         limits: required,
         downlevel_flags,
+        _error_sink: error_sink,
     })
 }
 
@@ -309,6 +315,7 @@ fn create_filtered_gpu_resources(backends: wgpu::Backends, filter: &str) -> Resu
         ..Default::default()
     }))
     .map_err(map_request_device_error)?;
+    let error_sink = install_uncaptured_error_handler(&device);
 
     debug!(?adapter_info, "created filtered wgpu context");
 
@@ -319,6 +326,7 @@ fn create_filtered_gpu_resources(backends: wgpu::Backends, filter: &str) -> Resu
         adapter_info,
         limits: required,
         downlevel_flags,
+        _error_sink: error_sink,
     })
 }
 

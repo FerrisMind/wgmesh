@@ -7,6 +7,7 @@ license.workspace = true
 authors.workspace = true
 repository.workspace = true
 description = "WgMesh public facade: backend policy, mesh handle and caches"
+publish = false
 
 [lints]
 workspace = true
@@ -16,7 +17,7 @@ wgmesh-core.workspace = true
 wgmesh-cpu.workspace = true
 wgmesh-gpu.workspace = true
 wgmesh-io.workspace = true
-wgmesh-uv.workspace = true
+wgmesh-uv = { workspace = true, optional = true }
 
 [dev-dependencies]
 wgpu.workspace = true
@@ -26,6 +27,12 @@ ndarray-npy.workspace = true
 serde_json.workspace = true
 
 [features]
-default = []
+default = ["xatlas"]
 serde = ["wgmesh-core/serde"]
-uvunwrap = ["wgmesh-uv/uvunwrap"]
+xatlas = ["dep:wgmesh-uv", "wgmesh-uv/xatlas"]
+uvunwrap = ["dep:wgmesh-uv", "wgmesh-uv/uvunwrap"]
+
+[[example]]
+name = "uv_unwrap"
+path = "examples/uv_unwrap.rs"
+required-features = ["xatlas"]

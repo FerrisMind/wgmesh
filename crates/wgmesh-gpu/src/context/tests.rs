@@ -35,7 +35,8 @@ fn missing_limit_is_reported_by_validator() {
     match validate_adapter_limits(&required, &small) {
         Err(WgMeshError::BackendUnsupported(msg)) => {
             assert!(
-                msg.contains("max_storage_buffers_per_shader_stage"),
+                msg.message()
+                    .contains("max_storage_buffers_per_shader_stage"),
                 "unexpected message: {msg}"
             );
         }
@@ -112,7 +113,7 @@ fn adapter_name_matching_rejects_missing_and_ambiguous_filters() {
     match select_adapter_index(names, "example") {
         Err(WgMeshError::NoAdapter(message)) => {
             assert!(
-                message.contains("2 adapters"),
+                message.message().contains("2 adapters"),
                 "unexpected ambiguity message: {message}"
             );
         }

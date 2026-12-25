@@ -8,6 +8,7 @@ mod remesh;
 mod report;
 mod simplify;
 mod stubs;
+#[cfg(feature = "xatlas")]
 mod unwrap;
 
 use clap::{Args, CommandFactory, Parser, Subcommand, ValueEnum, error::ErrorKind};
@@ -145,6 +146,7 @@ pub enum Command {
     /// Remesh a mesh with narrow-band dual contouring.
     Remesh(remesh::RemeshArgs),
     /// Unwrap UVs into a packed atlas and write an OBJ with UVs.
+    #[cfg(feature = "xatlas")]
     Unwrap(unwrap::UnwrapArgs),
     /// Query distances or ray hits through the mesh BVH.
     Bvh(bvh::BvhArgs),
@@ -171,6 +173,7 @@ pub fn run(cli: Cli) -> Result<()> {
         Command::Clean(args) => clean::run(&cli.global, requested, args),
         Command::Simplify(args) => simplify::run(&cli.global, requested, args),
         Command::Remesh(args) => remesh::run(&cli.global, requested, args),
+        #[cfg(feature = "xatlas")]
         Command::Unwrap(args) => unwrap::run(&cli.global, requested, args),
         Command::Bvh(args) => bvh::run(&cli.global, requested, args),
         Command::Bench(_) => stubs::unsupported("bench"),

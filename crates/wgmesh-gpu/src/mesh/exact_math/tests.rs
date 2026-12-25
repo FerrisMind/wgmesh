@@ -26,6 +26,8 @@ struct XmProbeParams {
 @group(0) @binding(1) var<storage, read> inputs: array<u32>;
 @group(0) @binding(2) var<storage, read_write> outputs: array<u32>;
 
+var<private> xm_test_seed_bits: u32;
+
 @compute @workgroup_size(64)
 fn xm_probe(@builtin(global_invocation_id) global_id: vec3<u32>) {
     let index = global_id.x;
@@ -34,6 +36,7 @@ fn xm_probe(@builtin(global_invocation_id) global_id: vec3<u32>) {
     }
     let in_base = index * 3u;
     let out_base = index * 4u;
+    xm_test_seed_bits = inputs[in_base + 2u];
     let a = bitcast<f32>(inputs[in_base]);
     let b = bitcast<f32>(inputs[in_base + 1u]);
     let c = bitcast<f32>(inputs[in_base + 2u]);
@@ -50,6 +53,8 @@ fn xm_probe(@builtin(global_invocation_id) global_id: vec3<u32>) {
         outputs[out_base + 3u] = bitcast<u32>(xm_sqrt_exact(a));
     } else if (params.mode == 2u) {
         outputs[out_base] = bitcast<u32>(xm_div(a, b, z));
+    } else if (params.mode == 7u) {
+        outputs[out_base] = bitcast<u32>(xm_div(1.0, b, z));
     } else if (params.mode == 3u) {
         outputs[out_base] = bitcast<u32>(xm_fmin(a, b));
         outputs[out_base + 1u] = bitcast<u32>(xm_fmax(a, b));
@@ -134,6 +139,20 @@ fn probe_source() -> &'static str {
     SOURCE.get_or_init(|| format!("{}\n{}", exact_math_source(), PROBE_ENTRY))
 }
 
+fn seed_probe_source() -> &'static str {
+    static SOURCE: OnceLock<String> = OnceLock::new();
+    SOURCE.get_or_init(|| {
+        const NATIVE_SEED: &str = "let seed = xm_hold(f32(ma) / f32(mb), z);";
+        const OVERRIDE_SEED: &str = "let seed = xm_hold(bitcast<f32>(xm_test_seed_bits), z);";
+        let patched = exact_math_source().replacen(NATIVE_SEED, OVERRIDE_SEED, 1);
+        assert!(
+            patched.contains(OVERRIDE_SEED) && !patched.contains(NATIVE_SEED),
+            "seed-override probe must replace the production division seed"
+        );
+        format!("{}\n{}", patched, PROBE_ENTRY)
+    })
+}
+
 fn gpu_context() -> Option<GpuContext> {
     shared_gpu_context()
 }
@@ -142,6 +161,17 @@ fn run_probe(
     ctx: &GpuContext,
     pool: &mut BufferPool,
     cache: &mut PipelineCache,
+    mode: u32,
+    cases: &[(u32, u32, u32)],
+) -> Vec<[u32; 4]> {
+    run_probe_with_source(ctx, pool, cache, probe_source(), mode, cases)
+}
+
+fn run_probe_with_source(
+    ctx: &GpuContext,
+    pool: &mut BufferPool,
+    cache: &mut PipelineCache,
+    source: &str,
     mode: u32,
     cases: &[(u32, u32, u32)],
 ) -> Vec<[u32; 4]> {
@@ -165,7 +195,7 @@ fn run_probe(
     ];
     let layout = cache.bind_group_layout(&specs).expect("layout");
     let pipeline = cache
-        .compute_pipeline(probe_source(), "xm_probe", &specs)
+        .compute_pipeline(source, "xm_probe", &specs)
         .expect("pipeline");
     let uniform = pool.upload_uniform(&params).expect("uniform");
     let input_buffer = pool.upload(&inputs).expect("input");
@@ -881,6 +911,113 @@ fn exact_math_div_matches_reference() {
     }
     eprintln!(
         "exact_math div compared {compared} pairs on {:?}",
+        ctx.wgpu_backend()
+    );
+}
+
+fn normalized_div_parts(bits: u32) -> (u32, i32) {
+    let abs_bits = bits & 0x7fff_ffff;
+    let exp_field = (abs_bits >> 23) & 0xff;
+    let mut mantissa = abs_bits & 0x007f_ffff;
+    let mut exponent = -149i32;
+    if exp_field != 0 {
+        mantissa |= 0x0080_0000;
+        exponent = exp_field as i32 - 150;
+    }
+    if mantissa == 0 {
+        return (0, 0);
+    }
+    if (mantissa & 0x0080_0000) == 0 {
+        let top = 31 - mantissa.leading_zeros();
+        let shift = 23 - top;
+        mantissa <<= shift;
+        exponent -= shift as i32;
+    }
+    (mantissa, exponent)
+}
+
+fn division_seed_bits(a_bits: u32, b_bits: u32) -> u32 {
+    let (ma, _) = normalized_div_parts(a_bits);
+    let (mb, _) = normalized_div_parts(b_bits);
+    ((ma as f32) / (mb as f32)).to_bits()
+}
+
+fn perturbed_seed_pairs() -> Vec<(u32, u32)> {
+    let mut pairs = vec![
+        (0x3fb9_d16f, 0x3f9f_4b83),
+        (0x3f80_0000, 0x4049_0fdb),
+        (0x3f7f_ffff, 0x3f80_0000),
+        (0x0000_0001, 0x3f80_0000),
+        (0x007f_ffff, 0x0080_0000),
+        (0x3f80_0000, 0x0000_0001),
+        (0xbf80_0000, 0x4049_0fdb),
+        (0x3f80_0000, 0xbf80_0000),
+        (0x7f7f_ffff, 0x3f00_0000),
+    ];
+    let mut rng = Rng(0x6a09_e667_f3bc_c909);
+    for _ in 0..512 {
+        pairs.push((rng.bits_in_range(90, 165), rng.bits_in_range(90, 165)));
+    }
+    pairs
+}
+
+#[test]
+fn exact_math_div_validates_perturbed_native_seed() {
+    let Some(ctx) = gpu_context() else {
+        return;
+    };
+    let mut pool = BufferPool::from_context(&ctx).expect("pool");
+    let mut cache = PipelineCache::new(ctx.device().expect("device"));
+    let pairs = perturbed_seed_pairs();
+    let deltas = [-4i32, -3, -2, 2, 3, 4];
+    let one_bits = 0x3f80_0000u32;
+    let mut div_cases = Vec::with_capacity(pairs.len() * deltas.len());
+    let mut recip_cases = Vec::with_capacity(pairs.len() * deltas.len());
+    for &(a_bits, b_bits) in &pairs {
+        let div_seed = division_seed_bits(a_bits, b_bits);
+        let recip_seed = division_seed_bits(one_bits, b_bits);
+        for &delta in &deltas {
+            let offset = delta as u32;
+            div_cases.push((a_bits, b_bits, div_seed.wrapping_add(offset)));
+            recip_cases.push((one_bits, b_bits, recip_seed.wrapping_add(offset)));
+        }
+    }
+    let div_results = run_probe_with_source(
+        &ctx,
+        &mut pool,
+        &mut cache,
+        seed_probe_source(),
+        2,
+        &div_cases,
+    );
+    for (index, &(a_bits, b_bits, seed_bits)) in div_cases.iter().enumerate() {
+        let expected = div_expected_bits(to_f32(a_bits), to_f32(b_bits));
+        assert_eq!(
+            div_results[index][0], expected,
+            "perturbed xm_div(0x{a_bits:08x}, 0x{b_bits:08x}) seed=0x{seed_bits:08x} got 0x{:08x}, expected 0x{expected:08x}",
+            div_results[index][0]
+        );
+    }
+    let recip_results = run_probe_with_source(
+        &ctx,
+        &mut pool,
+        &mut cache,
+        seed_probe_source(),
+        7,
+        &recip_cases,
+    );
+    for (index, &(_, b_bits, seed_bits)) in recip_cases.iter().enumerate() {
+        let expected = div_expected_bits(to_f32(one_bits), to_f32(b_bits));
+        assert_eq!(
+            recip_results[index][0], expected,
+            "perturbed xm_div(1.0, 0x{b_bits:08x}) seed=0x{seed_bits:08x} got 0x{:08x}, expected 0x{expected:08x}",
+            recip_results[index][0]
+        );
+    }
+    eprintln!(
+        "exact_math perturbed-seed division compared {} + {} cases on {:?}",
+        div_cases.len(),
+        recip_cases.len(),
         ctx.wgpu_backend()
     );
 }

@@ -1,12 +1,11 @@
 use std::fmt;
-use std::ops::Deref;
 
 /// Diagnostic payload stored by [`WgMeshError`] variants.
 ///
 /// Each payload carries a human-readable message and, when the failure
 /// originated in an external error implementing [`std::error::Error`], the
 /// original error as a preserved [`std::error::Error::source`]. Callers can
-/// use [`ErrorDetail::message`] or deref to `str` for the message and
+/// use [`ErrorDetail::message`] or `Display` for the message and
 /// [`std::error::Error::source`] to reach and downcast the dependency error.
 #[derive(Debug)]
 pub struct ErrorDetail {
@@ -64,14 +63,6 @@ impl std::error::Error for ErrorDetail {
         self.source
             .as_deref()
             .map(|source| source as &(dyn std::error::Error + 'static))
-    }
-}
-
-impl Deref for ErrorDetail {
-    type Target = str;
-
-    fn deref(&self) -> &str {
-        &self.message
     }
 }
 

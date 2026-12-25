@@ -10,6 +10,7 @@
 //! asserted.
 
 #![forbid(unsafe_code)]
+#![cfg(feature = "xatlas")]
 
 mod parity_common;
 

@@ -21,8 +21,10 @@ use parity_common::{
 use serde_json::Value;
 use wgmesh::{
     Backend, ChartData, ChartOptions, ComputeChartsOptions, FillHolesOptions, GpuContext, Mesh,
-    OpStats, PackOptions, RemoveDegenerateOptions, UvUnwrapOptions, UvUnwrapResult,
+    OpStats, PackOptions, RemoveDegenerateOptions,
 };
+#[cfg(feature = "xatlas")]
+use wgmesh::{UvUnwrapOptions, UvUnwrapResult};
 
 const M4_GOLDENS_PATH: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
@@ -115,6 +117,7 @@ fn parse_chart_faces(value: &Value) -> Vec<u32> {
         .collect()
 }
 
+#[cfg(feature = "xatlas")]
 fn parse_uvs(value: &Value) -> Vec<[f32; 2]> {
     value
         .as_array()
@@ -221,6 +224,7 @@ fn position_diffs(actual: &[[f32; 3]], expected: &[[f32; 3]], label: &str) -> Ve
     diffs
 }
 
+#[cfg(feature = "xatlas")]
 fn uv_coord_diffs(actual: &[[f32; 2]], expected: &[[f32; 2]], label: &str) -> Vec<String> {
     let mut diffs = Vec::new();
     if actual.len() != expected.len() {
@@ -437,6 +441,7 @@ fn assert_chart_structure(charts: &ChartData, expected_faces: usize, label: &str
     }
 }
 
+#[cfg(feature = "xatlas")]
 fn assert_cpu_uv_stats(stats: &OpStats, label: &str) {
     assert_eq!(stats.backend(), Backend::Cpu, "{label}: backend");
     assert_eq!(stats.adapter_name(), None, "{label}: adapter");
@@ -444,6 +449,7 @@ fn assert_cpu_uv_stats(stats: &OpStats, label: &str) {
     assert_eq!(stats.dispatches(), 0, "{label}: dispatches");
 }
 
+#[cfg(feature = "xatlas")]
 fn assert_uv_result_valid(result: &UvUnwrapResult, label: &str) {
     let vertices = result.vertices();
     let faces = result.faces();
@@ -485,6 +491,7 @@ fn assert_uv_result_valid(result: &UvUnwrapResult, label: &str) {
     }
 }
 
+#[cfg(feature = "xatlas")]
 fn uv_result_diffs(result: &UvUnwrapResult, entry: &Value, label: &str) -> Vec<String> {
     let mut diffs = Vec::new();
     diffs.extend(position_diffs(
@@ -1864,6 +1871,7 @@ fn uv_internal_chart_partition_exact_cpu_and_gpu() {
     );
 }
 
+#[cfg(feature = "xatlas")]
 fn uv_options_for(entry: &Value) -> UvUnwrapOptions {
     let kwargs = &entry["kwargs"];
     assert_eq!(kwargs["return_vmaps"], true);
@@ -1879,6 +1887,7 @@ fn uv_options_for(entry: &Value) -> UvUnwrapOptions {
         .with_return_vmaps(true)
 }
 
+#[cfg(feature = "xatlas")]
 #[test]
 fn uv_output_exact_cpu_and_gpu() {
     let cpu = cpu_context();
@@ -1938,6 +1947,7 @@ fn uv_output_exact_cpu_and_gpu() {
     );
 }
 
+#[cfg(feature = "xatlas")]
 #[test]
 fn uv_error_entries_extension_behavior() {
     let ctx = cpu_context();
@@ -2154,26 +2164,29 @@ fn determinism_repeatable_entries_and_centroid_exception() {
         }
     }
 
-    for name in uv_ok_fixtures() {
-        let entry = fixture_uv(name);
-        let options = uv_options_for(entry);
-        let run = || {
-            let mut mesh = load_fixture_mesh(&ctx, name);
-            mesh.uv_unwrap(options).expect("uv repeat")
-        };
-        let first = run();
-        let second = run();
-        assert_eq!(
-            first.vertices(),
-            second.vertices(),
-            "{name}: uv repeat vertices"
-        );
-        assert_eq!(first.faces(), second.faces(), "{name}: uv repeat faces");
-        assert_eq!(first.uvs(), second.uvs(), "{name}: uv repeat uvs");
-        assert_eq!(
-            first.vmapping(),
-            second.vmapping(),
-            "{name}: uv repeat vmaps"
-        );
+    #[cfg(feature = "xatlas")]
+    {
+        for name in uv_ok_fixtures() {
+            let entry = fixture_uv(name);
+            let options = uv_options_for(entry);
+            let run = || {
+                let mut mesh = load_fixture_mesh(&ctx, name);
+                mesh.uv_unwrap(options).expect("uv repeat")
+            };
+            let first = run();
+            let second = run();
+            assert_eq!(
+                first.vertices(),
+                second.vertices(),
+                "{name}: uv repeat vertices"
+            );
+            assert_eq!(first.faces(), second.faces(), "{name}: uv repeat faces");
+            assert_eq!(first.uvs(), second.uvs(), "{name}: uv repeat uvs");
+            assert_eq!(
+                first.vmapping(),
+                second.vmapping(),
+                "{name}: uv repeat vmaps"
+            );
+        }
     }
 }

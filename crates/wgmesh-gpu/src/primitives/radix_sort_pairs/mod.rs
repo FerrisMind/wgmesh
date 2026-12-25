@@ -41,13 +41,6 @@ fn shift_for_pass(pass: u32) -> u32 {
     pass * 8
 }
 
-/// A pair of buffers holding `(key, value)` arrays for composed primitives (hash table, CSR).
-#[allow(dead_code)] // used by hash_table/csr primitives in later tasks
-pub(crate) struct PairBuffers {
-    pub(crate) keys: wgpu::Buffer,
-    pub(crate) values: wgpu::Buffer,
-}
-
 /// Ping-pong scratch for one radix sort; results land in `keys_a`/`values_a`.
 pub(crate) struct RadixScratch {
     pub(crate) keys_a: wgpu::Buffer,

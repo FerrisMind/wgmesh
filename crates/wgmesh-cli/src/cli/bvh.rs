@@ -33,6 +33,9 @@ use super::report::{
 /// Maximum ray distance used by the miss sentinel.
 const MAX_RAY_DISTANCE: f32 = 1000.0;
 
+/// Maximum absolute distance-query coordinate accepted by the facade.
+const MAX_QUERY_COORDINATE: f32 = 1e18;
+
 /// Absolute `f64` bound on `abs(origin) + 1000 * abs(direction)`.
 const MAX_OUTPUT_BOUND: f64 = f32::MAX as f64;
 
@@ -251,6 +254,7 @@ fn parse_query_file(path: &Path, name: &str, mode: BvhModeArg) -> Result<QuerySe
             .count();
         line_error_with_source(name, line, "invalid UTF-8", error)
     })?;
+    let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
 
     let mut set = QuerySet {
         points: Vec::new(),
@@ -274,6 +278,7 @@ fn parse_query_file(path: &Path, name: &str, mode: BvhModeArg) -> Result<QuerySe
                     ));
                 }
                 let point = parse_triple(&tokens, name, line_number, "point")?;
+                validate_distance_point(point, name, line_number)?;
                 set.points.push(point);
             }
             BvhModeArg::Ray => {
@@ -337,6 +342,20 @@ fn parse_triple(tokens: &[&str], name: &str, line: usize, label: &str) -> Result
         values[axis] = value;
     }
     Ok(values)
+}
+
+/// Validates the distance-query coordinate bound with source line context.
+fn validate_distance_point(point: [f32; 3], name: &str, line: usize) -> Result<()> {
+    if point.iter().any(|value| value.abs() > MAX_QUERY_COORDINATE) {
+        return Err(line_error(
+            name,
+            line,
+            format!(
+                "point exceeds the supported distance-query coordinate range (|coordinate| <= {MAX_QUERY_COORDINATE:e})"
+            ),
+        ));
+    }
+    Ok(())
 }
 
 /// Validates a ray direction and the D3 finite-output bound for its miss point.

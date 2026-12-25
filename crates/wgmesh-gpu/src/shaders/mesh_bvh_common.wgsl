@@ -105,115 +105,11 @@ fn bvh_dist_sq(a: vec3<f32>, b: vec3<f32>, z: u32) -> f32 {
     return bvh_dot3(d, d, z);
 }
 
-// Exact binary32 division matching the CPU RN-even result. Operands are
-// normalized to 24-bit integer mantissas; a held native quotient of those
-// mantissas (always in [0.5, 2]) seeds an integer remainder correction.
-// Four fixed correction steps absorb native rounding error, then the result is
-// rounded once at the destination precision, including subnormal outputs and
-// exponent overflow. This avoids adapter-specific full-exponent division and
-// avoids inlining the shared integer exact-math fallback at every query site.
+// Exact binary32 division matching the CPU RN-even result, delegated to the
+// shared normalized-mantissa `xm_div` helper and its validated fast path with
+// exact fallback. This wrapper keeps BVH query call sites stable.
 fn bvh_div(a: f32, b: f32, z: u32) -> f32 {
-    let ai = bitcast<u32>(a);
-    let bi = bitcast<u32>(b);
-    let sign = (ai ^ bi) >> 31u;
-    let ea_raw = (ai >> 23u) & 0xffu;
-    let eb_raw = (bi >> 23u) & 0xffu;
-    let fa = ai & 0x007fffffu;
-    let fb = bi & 0x007fffffu;
-    if ((ea_raw == 0xffu && fa != 0u)
-        || (eb_raw == 0xffu && fb != 0u)) {
-        return bitcast<f32>(0x7fffffffu);
-    }
-    let a_inf = ea_raw == 0xffu;
-    let b_inf = eb_raw == 0xffu;
-    let a_zero = (ai & 0x7fffffffu) == 0u;
-    let b_zero = (bi & 0x7fffffffu) == 0u;
-    if ((a_inf && b_inf) || (a_zero && b_zero)) {
-        return bitcast<f32>(0x7fffffffu);
-    }
-    let sign_mask = sign << 31u;
-    if (a_inf || b_zero) {
-        return bitcast<f32>(sign_mask | 0x7f800000u);
-    }
-    if (b_inf || a_zero) {
-        return bitcast<f32>(sign_mask);
-    }
-
-    let pa = bvh_slab_parts(a);
-    let pb = bvh_slab_parts(b);
-    let ma = pa.mantissa;
-    let mb = pb.mantissa;
-    let lt = ma < mb;
-    let target_shift = select(23u, 24u, lt);
-    let seed = xm_hold(f32(ma) / f32(mb), z);
-    let seed_bits = bitcast<u32>(seed);
-    let seed_exp = i32((seed_bits >> 23u) & 0xffu);
-    let seed_mant = (seed_bits & 0x007fffffu) | 0x800000u;
-    let shift = seed_exp - 150i + i32(target_shift);
-    var s = seed_mant;
-    if (shift > 0i) {
-        s = seed_mant << u32(shift);
-    } else if (shift < 0i) {
-        s = seed_mant >> u32(-shift);
-    }
-    let mb_signed = i32(mb);
-    var rem = i32((ma << target_shift) - s * mb);
-    let inc0 = rem >= mb_signed;
-    s = s + select(0u, 1u, inc0);
-    rem = rem - select(0i, mb_signed, inc0);
-    let inc1 = rem >= mb_signed;
-    s = s + select(0u, 1u, inc1);
-    rem = rem - select(0i, mb_signed, inc1);
-    let dec0 = rem < 0i;
-    s = s - select(0u, 1u, dec0);
-    rem = rem + select(0i, mb_signed, dec0);
-    let dec1 = rem < 0i;
-    s = s - select(0u, 1u, dec1);
-    rem = rem + select(0i, mb_signed, dec1);
-
-    let eq_parts = pa.exponent - pb.exponent - i32(target_shift);
-    let raw_exp = eq_parts + 150i;
-    if (raw_exp <= 0i) {
-        let k = -eq_parts - 149i;
-        if (k >= 25i) {
-            return bitcast<f32>(sign_mask);
-        }
-        let ku = u32(k);
-        let trunc = s >> ku;
-        let guard = ((s >> (ku - 1u)) & 1u) != 0u;
-        var sticky = rem != 0i;
-        if (ku > 1u) {
-            let mask = (1u << (ku - 1u)) - 1u;
-            sticky = sticky || ((s & mask) != 0u);
-        }
-        var n = trunc;
-        if (guard && (sticky || ((n & 1u) != 0u))) {
-            n = n + 1u;
-        }
-        if (n == 0u) {
-            return bitcast<f32>(sign_mask);
-        }
-        if (n >= 0x00800000u) {
-            return bitcast<f32>(sign_mask | 0x00800000u);
-        }
-        return bitcast<f32>(sign_mask | n);
-    }
-    if (raw_exp >= 255i) {
-        return bitcast<f32>(sign_mask | 0x7f800000u);
-    }
-    let twice = u32(rem) << 1u;
-    s = s + select(0u, 1u, twice > mb - (s & 1u));
-    var out_exp = raw_exp;
-    if (s == 0x1000000u) {
-        s = 0x800000u;
-        out_exp = out_exp + 1i;
-    }
-    if (out_exp >= 255i) {
-        return bitcast<f32>(sign_mask | 0x7f800000u);
-    }
-    return bitcast<f32>(
-        sign_mask | (u32(out_exp) << 23u) | (s & 0x007fffffu)
-    );
+    return xm_div(a, b, z);
 }
 
 // Correctly-rounded binary32 sqrt (RN-even, canonical NaN) using the same
@@ -320,8 +216,9 @@ fn bvh_sqrt_integer(m: u32, k: u32, e: i32, parity: i32) -> f32 {
     );
 }
 
+// Exact reciprocal through the shared division path.
 fn bvh_reciprocal(b: f32, z: u32) -> f32 {
-    return bvh_div(1.0, b, z);
+    return xm_div(1.0, b, z);
 }
 
 fn safe_reciprocal(den: f32, z: u32) -> f32 {

@@ -20,6 +20,8 @@ struct BvhProbeParams {
 @group(0) @binding(3) var<storage, read> inputs: array<u32>;
 @group(0) @binding(4) var<storage, read_write> outputs: array<u32>;
 
+var<private> xm_test_seed_bits: u32;
+
 @compute @workgroup_size(64)
 fn bvh_probe(@builtin(global_invocation_id) global_id: vec3<u32>) {
     let index = global_id.x;
@@ -66,6 +68,16 @@ fn bvh_probe(@builtin(global_invocation_id) global_id: vec3<u32>) {
     } else if (params.mode == 3u) {
         let a = bitcast<f32>(inputs[index]);
         outputs[out_base] = bitcast<u32>(bvh_sqrt(a, z));
+    } else if (params.mode == 4u) {
+        let in_base = index * 4u;
+        let a = bitcast<f32>(inputs[in_base]);
+        let b = bitcast<f32>(inputs[in_base + 1u]);
+        xm_test_seed_bits = inputs[in_base + 2u];
+        if (inputs[in_base + 3u] != 0u) {
+            outputs[out_base] = bitcast<u32>(bvh_reciprocal(b, z));
+        } else {
+            outputs[out_base] = bitcast<u32>(bvh_div(a, b, z));
+        }
     }
 }
 "#;
@@ -91,10 +103,45 @@ fn probe_source() -> &'static str {
     })
 }
 
+fn seed_probe_source() -> &'static str {
+    static SOURCE: OnceLock<String> = OnceLock::new();
+    SOURCE.get_or_init(|| {
+        const NATIVE_SEED: &str = "let seed = xm_hold(f32(ma) / f32(mb), z);";
+        const OVERRIDE_SEED: &str = "let seed = xm_hold(bitcast<f32>(xm_test_seed_bits), z);";
+        let patched = include_str!("../src/shaders/fragments/mesh_exact_math.wgsl").replacen(
+            NATIVE_SEED,
+            OVERRIDE_SEED,
+            1,
+        );
+        assert!(
+            patched.contains(OVERRIDE_SEED) && !patched.contains(NATIVE_SEED),
+            "seed-override probe must replace the production division seed"
+        );
+        format!(
+            "{}\n{}\n{}",
+            patched,
+            include_str!("../src/shaders/mesh_bvh_common.wgsl"),
+            PROBE_ENTRY
+        )
+    })
+}
+
 fn run_probe(
     ctx: &GpuContext,
     pool: &mut BufferPool,
     cache: &mut PipelineCache,
+    mode: u32,
+    inputs: &[u32],
+    stride: usize,
+) -> Vec<[u32; 4]> {
+    run_probe_with_source(ctx, pool, cache, probe_source(), mode, inputs, stride)
+}
+
+fn run_probe_with_source(
+    ctx: &GpuContext,
+    pool: &mut BufferPool,
+    cache: &mut PipelineCache,
+    source: &str,
     mode: u32,
     inputs: &[u32],
     stride: usize,
@@ -118,10 +165,10 @@ fn run_probe(
     ];
     let layout = cache.bind_group_layout(&specs).expect("layout");
     let pipeline = cache
-        .compute_pipeline(probe_source(), "bvh_probe", &specs)
+        .compute_pipeline(source, "bvh_probe", &specs)
         .expect("pipeline");
     let dummy_node = pool.upload(&[0u32; 12]).expect("dummy node");
-    let dummy_triangle = pool.upload(&[0u32; 12]).expect("dummy triangle");
+    let dummy_triangle = pool.upload(&[0u32; 16]).expect("dummy triangle");
     let uniform = pool.upload_uniform(&params).expect("uniform");
     let input_buffer = pool.upload(inputs).expect("input");
     let output_buffer = pool
@@ -428,4 +475,124 @@ fn clear_above_handles_infinities_nan_and_margins() {
     for (index, result) in results.iter().enumerate() {
         assert_eq!(result[0], cases[index].2, "clear_above case {index}");
     }
+}
+
+fn normalized_div_parts(bits: u32) -> (u32, i32) {
+    let abs_bits = bits & 0x7fff_ffff;
+    let exp_field = (abs_bits >> 23) & 0xff;
+    let mut mantissa = abs_bits & 0x007f_ffff;
+    let mut exponent = -149i32;
+    if exp_field != 0 {
+        mantissa |= 0x0080_0000;
+        exponent = exp_field as i32 - 150;
+    }
+    if mantissa == 0 {
+        return (0, 0);
+    }
+    if (mantissa & 0x0080_0000) == 0 {
+        let top = 31 - mantissa.leading_zeros();
+        let shift = 23 - top;
+        mantissa <<= shift;
+        exponent -= shift as i32;
+    }
+    (mantissa, exponent)
+}
+
+fn division_seed_bits(a_bits: u32, b_bits: u32) -> u32 {
+    let (ma, _) = normalized_div_parts(a_bits);
+    let (mb, _) = normalized_div_parts(b_bits);
+    ((ma as f32) / (mb as f32)).to_bits()
+}
+
+fn division_expected_bits(a_bits: u32, b_bits: u32) -> u32 {
+    let value = f32::from_bits(a_bits) / f32::from_bits(b_bits);
+    if value.is_nan() {
+        0x7fff_ffff
+    } else {
+        value.to_bits()
+    }
+}
+
+#[test]
+fn perturbed_division_and_reciprocal_seeds_match_reference() {
+    let Some(ctx) = gpu_context() else {
+        return;
+    };
+    let mut pool = BufferPool::from_context(&ctx).expect("pool");
+    let mut cache = PipelineCache::new(ctx.device().expect("device"));
+    let mut pairs = vec![
+        (0x3fb9_d16f, 0x3f9f_4b83),
+        (0x3f80_0000, 0x4049_0fdb),
+        (0x3f7f_ffff, 0x3f80_0000),
+        (0x0000_0001, 0x3f80_0000),
+        (0x007f_ffff, 0x0080_0000),
+        (0x3f80_0000, 0x0000_0001),
+        (0xbf80_0000, 0x4049_0fdb),
+        (0x3f80_0000, 0xbf80_0000),
+        (0x7f7f_ffff, 0x3f00_0000),
+    ];
+    let mut state = 0x6a09_e667_f3bc_c909u64;
+    let mut next = move || {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        state
+    };
+    let finite_normal = |raw: u32| {
+        let exponent = 90 + (raw % (165 - 90 + 1));
+        let sign = (raw & 1) << 31;
+        sign | (exponent << 23) | ((raw >> 1) & 0x007f_ffff)
+    };
+    for _ in 0..256 {
+        let a = finite_normal(next() as u32);
+        let b = finite_normal(next() as u32);
+        pairs.push((a, b));
+    }
+    let deltas = [-4i32, -3, -2, 2, 3, 4];
+    let mut cases = Vec::new();
+    for &(a_bits, b_bits) in &pairs {
+        let div_seed = division_seed_bits(a_bits, b_bits);
+        let recip_seed = division_seed_bits(0x3f80_0000, b_bits);
+        for &delta in &deltas {
+            let offset = delta as u32;
+            cases.push((a_bits, b_bits, div_seed.wrapping_add(offset), false));
+            cases.push((a_bits, b_bits, recip_seed.wrapping_add(offset), true));
+        }
+    }
+    let mut inputs = Vec::with_capacity(cases.len() * 4);
+    for &(a_bits, b_bits, seed_bits, reciprocal) in &cases {
+        inputs.extend_from_slice(&[a_bits, b_bits, seed_bits, u32::from(reciprocal)]);
+    }
+    let results = run_probe_with_source(
+        &ctx,
+        &mut pool,
+        &mut cache,
+        seed_probe_source(),
+        4,
+        &inputs,
+        4,
+    );
+    for (index, &(a_bits, b_bits, seed_bits, reciprocal)) in cases.iter().enumerate() {
+        let expected = if reciprocal {
+            division_expected_bits(0x3f80_0000, b_bits)
+        } else {
+            division_expected_bits(a_bits, b_bits)
+        };
+        assert_eq!(
+            results[index][0],
+            expected,
+            "{} seed=0x{seed_bits:08x} a=0x{a_bits:08x} b=0x{b_bits:08x} got 0x{:08x}, expected 0x{expected:08x}",
+            if reciprocal {
+                "bvh_reciprocal"
+            } else {
+                "bvh_div"
+            },
+            results[index][0]
+        );
+    }
+    eprintln!(
+        "bvh perturbed-seed division/reciprocal compared {} cases on {:?}",
+        cases.len(),
+        ctx.wgpu_backend()
+    );
 }

@@ -1,10 +1,10 @@
-//! Explicit unsupported stubs for commands reserved for future milestones.
+//! Explicit unsupported stub for the reserved `bench` command.
 
 use clap::Args;
 use wgmesh::ErrorDetail;
 use wgmesh::{Result, WgMeshError};
 
-/// Arguments accepted by reserved commands.
+/// Arguments accepted by the reserved `bench` command.
 ///
 /// The arguments are accepted so the command surface stays stable, but no
 /// operation runs and no output file is created.

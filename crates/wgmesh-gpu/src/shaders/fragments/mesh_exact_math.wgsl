@@ -9,11 +9,13 @@
 // or results. Public exact operations use narrow guarded fast paths: held
 // native multiply with a normal-result guard, held native add/sub with normal
 // input and result guards, truncated-split TwoProd/FastTwoSum FMA with a
-// midpoint margin, and integer-corrected sqrt/division in normal exponent
-// windows. Zero, infinity, and NaN special cases are handled directly; the
-// remaining non-normal or out-of-window cases use exact integer emulation
-// (`xm_fma_exact`, `xm_mul_exact`, `xm_add_exact`, `xm_sub_exact`,
-// `xm_sqrt_exact`, `xm_div_exact`).
+// midpoint margin, integer-corrected sqrt in a normal exponent window, and
+// normalized-mantissa division seeded by a held native quotient whose fixed
+// corrections are accepted only after validating the quotient and remainder.
+// Zero, infinity, and NaN special cases are handled directly; inputs outside a
+// fast-path guard, out-of-window results, or unvalidated corrections fall back
+// to exact integer emulation (`xm_fma_exact`, `xm_mul_exact`, `xm_add_exact`,
+// `xm_sub_exact`, `xm_sqrt_exact`, `xm_div_exact`).
 //
 // All declarations are prefixed `xm_`/`XM_` and this fragment declares no
 // bindings or entry points, so it can be prepended to any existing shader
@@ -582,9 +584,12 @@ fn xm_div_parts(value: f32) -> XmDivParts {
     return XmDivParts(sign, mantissa, exponent);
 }
 
-// Exact division: normalized 24-bit mantissas with a held native quotient seed
-// and fixed integer correction steps, then one RN-even rounding pass covering
-// subnormal outputs and overflow. NaN results use canonical `0x7fffffff`.
+// Exact division: normalizes finite nonzero operands to 24-bit integer
+// mantissas and seeds from a held native quotient of those mantissas. Two
+// increment and two decrement corrections are accepted only when the result is
+// a 24-bit quotient whose exact wide-product remainder lies in `[0, mb)`;
+// otherwise `xm_div_exact` supplies the result. One RN-even rounding pass
+// covers subnormal outputs and overflow. NaN uses canonical `0x7fffffff`.
 fn xm_div(a: f32, b: f32, z: u32) -> f32 {
     let ai = bitcast<u32>(a);
     let bi = bitcast<u32>(b);
@@ -621,6 +626,9 @@ fn xm_div(a: f32, b: f32, z: u32) -> f32 {
     let seed_exp = i32((seed_bits >> 23u) & 0xffu);
     let seed_mant = (seed_bits & 0x007fffffu) | 0x800000u;
     let shift = seed_exp - 150i + i32(target_shift);
+    if (shift < -2i || shift > 2i) {
+        return xm_div_exact(a, b);
+    }
     var s = seed_mant;
     if (shift > 0i) {
         s = seed_mant << u32(shift);
@@ -641,6 +649,21 @@ fn xm_div(a: f32, b: f32, z: u32) -> f32 {
     let dec1 = rem < 0i;
     s = s - select(0u, 1u, dec1);
     rem = rem + select(0i, mb_signed, dec1);
+
+    if (s < 0x00800000u || s >= 0x01000000u
+        || rem < 0i || rem >= mb_signed) {
+        return xm_div_exact(a, b);
+    }
+    let num_lo = ma << target_shift;
+    let num_hi = ma >> (32u - target_shift);
+    let product = xm_mul_wide(s, mb);
+    let rem_u = u32(rem);
+    let diff_lo = num_lo - rem_u;
+    let borrow = select(0u, 1u, num_lo < rem_u);
+    let diff_hi = num_hi - borrow;
+    if (product.x != diff_lo || product.y != diff_hi) {
+        return xm_div_exact(a, b);
+    }
 
     let eq_parts = pa.exponent - pb.exponent - i32(target_shift);
     let raw_exp = eq_parts + 150i;

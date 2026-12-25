@@ -8,6 +8,8 @@ use crate::test_gpu::shared_gpu_context;
 use crate::{BufferKind, BufferPool, GpuContext, PipelineCache};
 use wgmesh_core::{Backend, WgMeshError};
 
+mod ray_signed;
+
 #[test]
 fn node_and_triangle_layouts_match_wgsl_sizes() {
     assert_eq!(std::mem::size_of::<BvhNode>() as u64, BVH_NODE_BYTES);

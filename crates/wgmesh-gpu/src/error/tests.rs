@@ -54,12 +54,29 @@ fn poll_mapping_preserves_wgpu_poll_source() {
         let expected = upstream.to_string();
         let error = map_poll_error(upstream);
         assert!(
-            matches!(error, WgMeshError::BufferMapFailed(_)),
-            "{error:?}"
+            matches!(error, WgMeshError::External { .. }),
+            "poll errors are distinct from BufferMapFailed: {error:?}"
         );
-        assert!(error.to_string().contains(&expected), "{error}");
+        assert!(!matches!(error, WgMeshError::BufferMapFailed(_)));
+        assert_eq!(
+            error.to_string(),
+            format!("{}: {expected}", poll_context(&error))
+        );
         let source = std::error::Error::source(&error).expect("poll source is preserved");
         assert!(source.downcast_ref::<wgpu::PollError>().is_some());
+    }
+}
+
+fn poll_context(error: &WgMeshError) -> &'static str {
+    let message = error.to_string();
+    if message.starts_with("GPU device poll timed out: ") {
+        "GPU device poll timed out"
+    } else if message.starts_with("GPU device poll used an unknown submission index: ") {
+        "GPU device poll used an unknown submission index"
+    } else if message.starts_with("GPU device cannot wait synchronously during poll: ") {
+        "GPU device cannot wait synchronously during poll"
+    } else {
+        panic!("unexpected poll error message: {message}");
     }
 }
 
@@ -105,7 +122,7 @@ fn with_mapped_read_captures_invalid_map_usage_and_leaves_device_usable() {
         mapped_at_creation: false,
     });
 
-    let result = with_mapped_read(device, &buffer, 4, |bytes| Ok(bytes.len()));
+    let result = with_mapped_read_after(device, &buffer, 4, None, |bytes| Ok(bytes.len()));
     match result {
         Err(error @ WgMeshError::InternalError(_)) => {
             let message = error.to_string();
@@ -163,4 +180,42 @@ fn submit_encoder_captures_validation_error_from_finish_and_submit() {
         .readback::<u32>(&buffer, 1)
         .expect("readback after failed submit");
     assert_eq!(value, vec![7]);
+}
+
+#[test]
+fn uncaptured_sink_retains_first_error_and_maps_preserving_source() {
+    let sink = UncapturedErrorSink::default();
+    sink.record(wgpu::Error::Validation {
+        source: Box::new(MockDeviceError),
+        description: "first validation failure".to_owned(),
+    });
+    sink.record(wgpu::Error::OutOfMemory {
+        source: Box::new(MockDeviceError),
+    });
+    let first = sink.take().expect("first error is retained");
+    assert!(matches!(first, wgpu::Error::Validation { .. }));
+    assert!(sink.take().is_none(), "additional errors are only logged");
+
+    let mapped = map_gpu_error(first, Some("uncaptured GPU operation"));
+    assert!(
+        matches!(mapped, WgMeshError::InternalError(_)),
+        "{mapped:?}"
+    );
+    assert_eq!(
+        mapped.to_string(),
+        "internal error: uncaptured GPU operation: wgpu validation error: first validation failure"
+    );
+    let source = std::error::Error::source(&mapped).expect("wgpu error source is preserved");
+    assert!(source.downcast_ref::<wgpu::Error>().is_some());
+
+    sink.record(wgpu::Error::OutOfMemory {
+        source: Box::new(MockDeviceError),
+    });
+    let mapped_oom = map_gpu_error(sink.take().expect("oom retained"), None);
+    assert!(
+        matches!(mapped_oom, WgMeshError::LimitExceeded(_)),
+        "{mapped_oom:?}"
+    );
+    let source = std::error::Error::source(&mapped_oom).expect("wgpu error source is preserved");
+    assert!(source.downcast_ref::<wgpu::Error>().is_some());
 }

@@ -1,5 +1,33 @@
 use super::*;
 
+fn flag_enabled(value: Option<&std::ffi::OsStr>) -> bool {
+    value.is_some_and(|value| {
+        let value = value.to_string_lossy();
+        !matches!(value.to_ascii_lowercase().as_str(), "0" | "false")
+    })
+}
+
+fn require_gpu() -> bool {
+    flag_enabled(std::env::var_os("WGMESH_REQUIRE_GPU").as_deref())
+}
+
+#[test]
+fn require_gpu_flag_parsing_matches_contract() {
+    assert!(!flag_enabled(None));
+    for disabled in ["0", "false", "FALSE", "False"] {
+        assert!(
+            !flag_enabled(Some(std::ffi::OsStr::new(disabled))),
+            "{disabled}"
+        );
+    }
+    for enabled in ["1", "true", "TRUE", "yes", ""] {
+        assert!(
+            flag_enabled(Some(std::ffi::OsStr::new(enabled))),
+            "{enabled}"
+        );
+    }
+}
+
 #[test]
 fn backend_parser_maps_names_and_lists() {
     assert_eq!(
@@ -122,7 +150,7 @@ fn empty_backend_selection_preserves_request_adapter_source() {
 fn testkit_initializes_or_reports_explicit_skip() {
     match TestGpu::new(wgpu::Backends::PRIMARY) {
         Ok(gpu) => assert!(!gpu.adapter_info.name.is_empty()),
-        Err(err) if std::env::var_os("WGMESH_REQUIRE_GPU").is_some() => {
+        Err(err) if require_gpu() => {
             panic!("GPU required but initialization failed: {err}");
         }
         Err(WgMeshError::NoAdapter(reason)) => {
@@ -157,7 +185,7 @@ fn testkit_initializes_with_environment_selection_or_reports_skip() {
                 );
             }
         }
-        Err(err) if std::env::var_os("WGMESH_REQUIRE_GPU").is_some() => {
+        Err(err) if require_gpu() => {
             panic!("GPU required but selected initialization failed: {err}");
         }
         Err(

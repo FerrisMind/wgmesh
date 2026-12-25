@@ -33,9 +33,7 @@ use crate::primitives::radix_sort_pairs::{
     RadixScratch, encode_radix_sort_pairs, encode_radix_sort_pairs_in_pass,
     encode_radix_sort_pairs_in_pass_to,
 };
-use crate::primitives::scan::{
-    ScanParams, ScanScratch, encode_scan, encode_scan_in_pass,
-};
+use crate::primitives::scan::{ScanParams, ScanScratch, encode_scan, encode_scan_in_pass};
 use crate::{BindingSpec, BufferKind, BufferPool, GpuContext, PipelineCache};
 
 const EDGES_WGSL: &str = include_str!("../shaders/mesh_edges.wgsl");
@@ -417,7 +415,7 @@ fn create_group(
     })
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments)] // pipeline stage helper threads dispatch state and pooled buffers
 fn encode_kernel_in_pass(
     ctx: &GpuContext,
     cache: &mut PipelineCache,
@@ -438,7 +436,7 @@ fn encode_kernel_in_pass(
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments)] // pipeline stage helper threads dispatch state and pooled buffers
 fn encode_kernel(
     ctx: &GpuContext,
     cache: &mut PipelineCache,
@@ -466,7 +464,7 @@ fn copy_u32(
     encoder.copy_buffer_to_buffer(src, u64::from(src_index) * 4, dst, dst_index as u64 * 4, 4);
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments)] // pipeline stage helper threads dispatch state and pooled buffers
 fn clear_buffer_in_pass(
     ctx: &GpuContext,
     pool: &mut BufferPool,
@@ -504,7 +502,7 @@ fn clear_buffer_in_pass(
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments)] // pipeline stage helper threads dispatch state and pooled buffers
 fn clear_buffer(
     ctx: &GpuContext,
     pool: &mut BufferPool,
@@ -525,7 +523,7 @@ fn clear_buffer(
     clear_buffer_in_pass(ctx, pool, cache, &mut pass, target, len, temps, passes)
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments)] // pipeline stage helper threads dispatch state and pooled buffers
 fn encode_scan_stage(
     ctx: &GpuContext,
     _pool: &mut BufferPool,
@@ -550,7 +548,7 @@ fn encode_scan_stage(
 ///
 /// This helper is defined in `sort.rs` and encoded through the radix primitive;
 /// it is re-exported here as the canonical edge ordering stage.
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments)] // pipeline stage helper threads dispatch state and pooled buffers
 fn encode_edge_lex_sort(
     ctx: &GpuContext,
     pool: &mut BufferPool,
@@ -650,7 +648,7 @@ fn encode_edge_lex_sort(
 
 /// Encode the undirected edge expansion, lexicographic sort, dedup prefix and
 /// per-slot face2edge gather into `counts`.
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments)] // pipeline stage helper threads dispatch state and pooled buffers
 fn encode_edges(
     ctx: &GpuContext,
     pool: &mut BufferPool,
@@ -1722,7 +1720,7 @@ pub(crate) fn build_edge_adjacency(
 
 /// Build vertex-to-boundary CSR, vertex boundary/manifold flags and manifold
 /// boundary adjacency.
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments)] // pipeline stage helper threads dispatch state and pooled buffers
 pub(crate) fn build_vertex_adjacency(
     ctx: &GpuContext,
     pool: &mut BufferPool,
@@ -2208,7 +2206,7 @@ pub(crate) fn build_vertex_adjacency(
 /// array with at most `pair_max` pairs; its actual count lives in
 /// `counts[pair_count_slot]`. The resulting component count is written to
 /// `counts[count_slot]`.
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments)] // pipeline stage helper threads dispatch state and pooled buffers
 pub(crate) fn build_components(
     ctx: &GpuContext,
     pool: &mut BufferPool,
@@ -2439,7 +2437,7 @@ pub(crate) fn build_components(
 }
 
 /// Build deterministic boundary loops from boundary components and adjacency.
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments)] // pipeline stage helper threads dispatch state and pooled buffers
 pub(crate) fn build_boundary_loops(
     ctx: &GpuContext,
     pool: &mut BufferPool,

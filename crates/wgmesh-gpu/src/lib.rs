@@ -1,6 +1,9 @@
 //! GPU foundation for WgMesh: wgpu context, buffer pool, pipeline cache, WGSL primitives and
 //! GPU-resident mesh storage and execution scaffolding.
 //!
+//! This crate is an internal implementation detail. Use the `wgmesh` facade
+//! for the supported public API.
+//!
 //! # Example
 //!
 //! ```no_run

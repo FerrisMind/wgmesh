@@ -23,10 +23,10 @@ repository = "https://github.com/FerrisMind/wgmesh"
 wgmesh-core = { path = "crates/wgmesh-core" }
 wgmesh-gpu = { path = "crates/wgmesh-gpu" }
 wgmesh-cpu = { path = "crates/wgmesh-cpu" }
-wgmesh-uv = { path = "crates/wgmesh-uv" }
+wgmesh-uv = { path = "crates/wgmesh-uv", default-features = false }
 wgmesh-io = { path = "crates/wgmesh-io" }
 wgmesh-gpu-testkit = { path = "crates/wgmesh-gpu-testkit" }
-wgmesh = { path = "crates/wgmesh" }
+wgmesh = { path = "crates/wgmesh", default-features = false }
 
 wgpu = { version = "31.0.1", default-features = false, features = ["std", "dx12", "metal", "vulkan", "wgsl"] }
 rayon = "1.12"

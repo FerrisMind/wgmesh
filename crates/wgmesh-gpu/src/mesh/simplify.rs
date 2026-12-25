@@ -49,7 +49,7 @@ use super::connectivity::{build_edges, build_vert2face, read_counts};
 use super::exact_math::exact_math_source;
 use super::storage::{GpuMeshData, GpuOpResult, PassStats};
 use super::wgsl::{MESH_WORKGROUP_SIZE, concatenate_sources};
-use crate::error::capture_gpu_errors;
+use crate::error::{capture_gpu_errors, submit_encoder_labeled};
 use crate::primitives::scan::{ScanParams, ScanScratch, encode_scan_in_pass};
 use crate::{BindingSpec, BufferKind, BufferPool, GpuContext, PipelineCache};
 
@@ -266,7 +266,7 @@ fn create_group(
     })
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments)] // pipeline stage helper threads context, pool, cache, temps and bindings
 fn encode_kernel(
     ctx: &GpuContext,
     cache: &mut PipelineCache,
@@ -292,7 +292,7 @@ fn encode_kernel(
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments)] // pipeline stage helper threads context, pool, cache, temps and bindings
 fn encode_scan_stage(
     ctx: &GpuContext,
     pool: &mut BufferPool,
@@ -344,7 +344,7 @@ struct PassOutcome {
     passes: PassStats,
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments)] // pipeline stage helper threads context, pool, cache, temps and bindings
 fn face_filter_encodings(
     ctx: &GpuContext,
     pool: &mut BufferPool,
@@ -440,7 +440,7 @@ fn face_filter_encodings(
             &mut passes,
         )?;
         drop(pass);
-        let _ = queue.submit([encoder.finish()]);
+        submit_encoder_labeled(device, queue, encoder, "simplify face filter")?;
         let valid = pool.readback_at::<u32>(face_prefix, (face_count - 1) as usize, 1)?;
         Ok((valid[0], passes))
     })();
@@ -449,7 +449,7 @@ fn face_filter_encodings(
     result
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments)] // pipeline stage helper threads context, pool, cache, temps and bindings
 fn run_simplify_pass(
     ctx: &GpuContext,
     pool: &mut BufferPool,
@@ -1135,7 +1135,7 @@ fn run_simplify_pass(
             )?;
 
             drop(pass);
-            let _ = queue.submit([encoder.finish()]);
+            submit_encoder_labeled(device, queue, encoder, "simplify pass")?;
             let (vertex_counts, face_counts) = pool.readback_pair_at::<u32>(
                 &work.vertex_prefix,
                 u64::from(vertex_count - 1) * 4,
@@ -1156,7 +1156,7 @@ fn run_simplify_pass(
     result
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments)] // pipeline stage helper threads context, pool, cache, temps and bindings
 fn run_final_compaction(
     ctx: &GpuContext,
     pool: &mut BufferPool,
@@ -1318,7 +1318,7 @@ fn run_final_compaction(
             &mut passes,
         )?;
         drop(pass);
-        let _ = queue.submit([encoder.finish()]);
+        submit_encoder_labeled(device, queue, encoder, "simplify final compaction")?;
         let final_count =
             pool.readback_at::<u32>(&work.vertex_prefix, (vertex_count - 1) as usize, 1)?;
         Ok((final_count[0], passes))

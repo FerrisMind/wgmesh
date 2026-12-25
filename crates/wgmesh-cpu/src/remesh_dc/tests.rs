@@ -757,10 +757,10 @@ fn assert_vertex_sets_match(ours: &[f32], golden: &[f32], tolerance: f32, label:
     eprintln!("{label}: max golden/computed vertex distance {worst}");
 }
 
-/// Comparison against the reference `reference narrow-band remesh`
-/// goldens produced by OR1 (`tests/fixtures/remesh/`, see
-/// the reference behavior). Skips with a message when
-/// the fixture directory is absent; does not fail CI without the fixtures.
+/// Comparison against reference narrow-band remesh goldens produced by OR1
+/// (`tests/fixtures/remesh/`, matching the reference behavior). Skips with a
+/// message when the fixture directory is absent; does not fail CI without the
+/// fixtures.
 #[test]
 fn official_cumesh_goldens_match() {
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/remesh");

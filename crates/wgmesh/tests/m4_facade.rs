@@ -10,8 +10,12 @@ use parity_common::{
 };
 use wgmesh::{
     Backend, ChartData, ChartOptions, ComputeChartsOptions, GpuContext, Mesh, MeshData, OpStats,
-    PackOptions, RemoveDegenerateOptions, UvAtlas, UvUnwrapOptions, UvUnwrapResult, WgMeshError,
-    area_weighted_vertex_normals, uv_unwrap_robust, uv_unwrap_with_charts, welded_vertex_normals,
+    PackOptions, UvUnwrapOptions, UvUnwrapResult, WgMeshError,
+};
+#[cfg(feature = "xatlas")]
+use wgmesh::{
+    RemoveDegenerateOptions, UvAtlas, area_weighted_vertex_normals, uv_unwrap_robust,
+    uv_unwrap_with_charts, welded_vertex_normals,
 };
 
 static HEAVY_LOCK: Mutex<()> = Mutex::new(());
@@ -152,6 +156,7 @@ fn assert_chart_invariants(charts: &ChartData, expected_faces: usize, label: &st
     }
 }
 
+#[cfg(feature = "xatlas")]
 fn assert_uv_result_valid(result: &UvUnwrapResult, expect_vmaps: bool, label: &str) {
     let vertices = result.vertices();
     let faces = result.faces();
@@ -205,6 +210,7 @@ fn assert_uv_result_valid(result: &UvUnwrapResult, expect_vmaps: bool, label: &s
     }
 }
 
+#[cfg(feature = "xatlas")]
 fn assert_uv_parity(cpu: &UvUnwrapResult, gpu: &UvUnwrapResult, label: &str) {
     assert_eq!(cpu.faces(), gpu.faces(), "{label}: faces topology");
     assert_eq!(cpu.vertices(), gpu.vertices(), "{label}: vertex positions");
@@ -298,6 +304,7 @@ fn invalid_compute_options() -> Vec<ComputeChartsOptions> {
     ]
 }
 
+#[cfg(feature = "xatlas")]
 fn invalid_uv_options() -> Vec<UvUnwrapOptions> {
     let base = UvUnwrapOptions::default();
     vec![
@@ -328,6 +335,7 @@ fn degenerate_mesh_data() -> MeshData {
     }
 }
 
+#[cfg(feature = "xatlas")]
 fn huge_degenerate_faces_mesh(face_count: usize) -> MeshData {
     let positions = vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]];
     let faces = vec![[0, 0, 1]; face_count];
@@ -363,6 +371,7 @@ fn charts_types_and_mesh_methods_match_public_surface() {
     fn assert_debug<T: std::fmt::Debug>() {}
     assert_send_sync::<ChartData>();
     assert_send_sync::<UvUnwrapResult>();
+    #[cfg(feature = "xatlas")]
     assert_send_sync::<UvAtlas>();
     assert_send_sync::<ComputeChartsOptions>();
     assert_send_sync::<ChartOptions>();
@@ -370,6 +379,7 @@ fn charts_types_and_mesh_methods_match_public_surface() {
     assert_send_sync::<UvUnwrapOptions>();
     assert_debug::<ChartData>();
     assert_debug::<UvUnwrapResult>();
+    #[cfg(feature = "xatlas")]
     assert_debug::<UvAtlas>();
     assert_debug::<ComputeChartsOptions>();
     assert_debug::<UvUnwrapOptions>();
@@ -377,14 +387,17 @@ fn charts_types_and_mesh_methods_match_public_surface() {
     let _compute: for<'a> fn(&'a mut Mesh, ComputeChartsOptions) -> wgmesh::Result<OpStats> =
         Mesh::compute_charts;
     let _charts: for<'a> fn(&'a Mesh) -> wgmesh::Result<&'a ChartData> = Mesh::charts;
+    #[cfg(feature = "xatlas")]
     let _uv: for<'a> fn(&'a mut Mesh, UvUnwrapOptions) -> wgmesh::Result<UvUnwrapResult> =
         Mesh::uv_unwrap;
+    #[cfg(feature = "xatlas")]
     type UvWithChartsFn = for<'a> fn(
         &'a [[f32; 3]],
         &'a [[u32; 3]],
         &'a ChartData,
         &'a UvUnwrapOptions,
     ) -> wgmesh::Result<wgmesh::UvUnwrapData>;
+    #[cfg(feature = "xatlas")]
     let _with_charts: UvWithChartsFn = uv_unwrap_with_charts;
 
     let compute = ComputeChartsOptions::default();
@@ -423,7 +436,9 @@ fn charts_before_compute_returns_invalid_input() {
     let mesh = mesh_from_flat(&ctx, &vertices, &faces);
     match mesh.charts() {
         Err(WgMeshError::InvalidInput(message)) => assert!(
-            message.contains("compute_charts must be called before charts"),
+            message
+                .message()
+                .contains("compute_charts must be called before charts"),
             "unexpected message: {message}"
         ),
         other => panic!("expected InvalidInput, got {other:?}"),
@@ -819,6 +834,7 @@ fn auto_gpu_context_compute_charts_and_cpu_auto_context() {
     assert_chart_invariants(mesh.charts().expect("charts cached"), 12, "auto CPU");
 }
 
+#[cfg(feature = "xatlas")]
 #[test]
 fn cpu_uv_unwrap_triangle_stats_and_cached_charts() {
     let ctx = cpu_context();
@@ -843,6 +859,7 @@ fn cpu_uv_unwrap_triangle_stats_and_cached_charts() {
     assert_eq!(mesh.backend(), Backend::Cpu);
 }
 
+#[cfg(feature = "xatlas")]
 #[test]
 fn cpu_uv_unwrap_cube_structural_invariants_and_determinism() {
     let ctx = cpu_context();
@@ -872,6 +889,7 @@ fn cpu_uv_unwrap_cube_structural_invariants_and_determinism() {
     assert_eq!(result.chart_count(), repeated.chart_count());
 }
 
+#[cfg(feature = "xatlas")]
 #[test]
 fn cpu_uv_unwrap_cleans_degenerate_faces_and_compacts_vertices() {
     let ctx = cpu_context();
@@ -907,6 +925,7 @@ fn cpu_uv_unwrap_cleans_degenerate_faces_and_compacts_vertices() {
     assert_caches(&mesh, false, false);
 }
 
+#[cfg(feature = "xatlas")]
 #[test]
 fn cpu_uv_unwrap_return_vmaps_maps_cleaned_positions() {
     let ctx = cpu_context();
@@ -936,6 +955,7 @@ fn cpu_uv_unwrap_return_vmaps_maps_cleaned_positions() {
     assert_eq!(result.chart_count(), charts.chart_count());
 }
 
+#[cfg(feature = "xatlas")]
 #[test]
 fn cpu_uv_unwrap_empty_mesh_returns_empty_result() {
     let ctx = cpu_context();
@@ -972,6 +992,7 @@ fn cpu_uv_unwrap_empty_mesh_returns_empty_result() {
     assert_eq!(result.stats().dispatches(), 0);
 }
 
+#[cfg(feature = "xatlas")]
 #[test]
 fn cpu_uv_unwrap_invalid_options_leave_state_unchanged() {
     let ctx = cpu_context();
@@ -1001,6 +1022,7 @@ fn cpu_uv_unwrap_invalid_options_leave_state_unchanged() {
     }
 }
 
+#[cfg(feature = "xatlas")]
 #[test]
 fn uv_unwrap_charts_cache_survives_until_cleared_or_mutated() {
     let ctx = cpu_context();
@@ -1020,6 +1042,7 @@ fn uv_unwrap_charts_cache_survives_until_cleared_or_mutated() {
     assert!(matches!(mesh.charts(), Err(WgMeshError::InvalidInput(_))));
 }
 
+#[cfg(feature = "xatlas")]
 #[test]
 fn gpu_uv_unwrap_cube_matches_cpu_and_stats() {
     let Some(ctx) = shared_gpu_context() else {
@@ -1065,6 +1088,7 @@ fn gpu_uv_unwrap_cube_matches_cpu_and_stats() {
     assert_uv_parity(&cpu_result, &result, "cube uv_unwrap");
 }
 
+#[cfg(feature = "xatlas")]
 #[test]
 fn gpu_uv_unwrap_return_vmaps_maps_cleaned_positions() {
     let Some(ctx) = shared_gpu_context() else {
@@ -1100,6 +1124,7 @@ fn gpu_uv_unwrap_return_vmaps_maps_cleaned_positions() {
     );
 }
 
+#[cfg(feature = "xatlas")]
 #[test]
 fn gpu_uv_unwrap_empty_mesh_returns_empty_result() {
     let Some(ctx) = shared_gpu_context() else {
@@ -1124,6 +1149,7 @@ fn gpu_uv_unwrap_empty_mesh_returns_empty_result() {
     assert!(mesh.charts().expect("empty GPU charts").is_empty());
 }
 
+#[cfg(feature = "xatlas")]
 #[test]
 fn gpu_uv_unwrap_invalid_options_preserve_state() {
     let Some(ctx) = shared_gpu_context() else {
@@ -1153,6 +1179,7 @@ fn gpu_uv_unwrap_invalid_options_preserve_state() {
     }
 }
 
+#[cfg(feature = "xatlas")]
 #[test]
 fn auto_gpu_uv_unwrap_falls_back_on_cleanup_limit() {
     let _guard = HEAVY_LOCK
@@ -1202,6 +1229,7 @@ fn auto_gpu_uv_unwrap_falls_back_on_cleanup_limit() {
     assert_cpu_stats(&again, "charts after fallback");
 }
 
+#[cfg(feature = "xatlas")]
 #[test]
 fn gpu_uv_unwrap_explicit_limit_error_propagates() {
     let _guard = HEAVY_LOCK
@@ -1392,6 +1420,7 @@ fn gpu_geometry_and_connectivity_explicit_limit_errors_propagate() {
     assert_caches(&connectivity_mesh, false, false);
 }
 
+#[cfg(feature = "xatlas")]
 #[test]
 fn robust_unwrap_extension_remains_reachable_and_valid() {
     let (flat_vertices, flat_faces) = cube();
@@ -1458,10 +1487,13 @@ fn hostile_mesh_inputs_do_not_panic() {
     assert_cpu_stats(&charts_stats, "degenerate charts");
     let charts = degenerate.charts().expect("degenerate charts cached");
     assert_chart_invariants(charts, 3, "degenerate hostile");
-    let result = degenerate
-        .uv_unwrap(UvUnwrapOptions::default())
-        .expect("uv_unwrap on degenerate mesh");
-    assert_uv_result_valid(&result, false, "degenerate uv_unwrap");
+    #[cfg(feature = "xatlas")]
+    {
+        let result = degenerate
+            .uv_unwrap(UvUnwrapOptions::default())
+            .expect("uv_unwrap on degenerate mesh");
+        assert_uv_result_valid(&result, false, "degenerate uv_unwrap");
+    }
 
     let far_vertices = [
         0.0, 0.0, 0.0, 1e12, 0.0, 0.0, 0.0, 1e12, 0.0, 1e12, 1e12, 0.0,
@@ -1474,35 +1506,10 @@ fn hostile_mesh_inputs_do_not_panic() {
             assert_chart_invariants(far.charts().expect("far charts"), 2, "far hostile");
         }
         Err(WgMeshError::InvalidInput(message)) => {
-            assert!(!message.is_empty());
+            assert!(!message.message().is_empty());
             assert!(matches!(far.charts(), Err(WgMeshError::InvalidInput(_))));
         }
         Err(other) => panic!("unexpected far chart error: {other:?}"),
     }
     assert_eq!(far.backend(), Backend::Cpu);
-}
-
-#[cfg(feature = "uvunwrap")]
-#[test]
-fn uvunwrap_feature_reexports_and_triangle() {
-    use wgmesh::{Density, MeshInput, Packing, UvunwrapOptions, uv_unwrap_uvunwrap};
-
-    let _ = std::mem::size_of::<Density>();
-    let _ = Packing::Fast;
-    let vertices = [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]];
-    let faces = [[0, 1, 2]];
-    let flat = [0, 1, 2];
-    let _input = MeshInput::new(&vertices, &flat);
-    let options: UvunwrapOptions = UvunwrapOptions::default();
-    let data =
-        uv_unwrap_uvunwrap(&vertices, &faces, &options).expect("uvunwrap feature triangle unwrap");
-    assert_eq!(data.faces().len(), 1);
-    assert_eq!(data.vertices().len(), data.uvs().len());
-    assert!(data.vmapping().is_some());
-    for vertex in data.vertices() {
-        assert!(vertex.iter().all(|value| value.is_finite()));
-    }
-    for uv in data.uvs() {
-        assert!(uv.iter().all(|value| value.is_finite()));
-    }
 }

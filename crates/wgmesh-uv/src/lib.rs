@@ -1,5 +1,8 @@
 //! UV charting and atlas generation for WgMesh.
 //!
+//! This crate is an internal implementation detail. Use the `wgmesh` facade
+//! for the supported public API.
+//!
 //! # Features
 //!
 //! * `xatlas` (default): the `xatlas-rs-v2` backend, providing
@@ -25,4 +28,4 @@ pub use atlas::{UvAtlas, area_weighted_vertex_normals, uv_unwrap_robust, welded_
 #[cfg(feature = "xatlas")]
 pub use unwrap::uv_unwrap_with_charts;
 #[cfg(feature = "uvunwrap")]
-pub use uvunwrap_backend::{Density, MeshInput, Options, Packing, uv_unwrap_uvunwrap};
+pub use uvunwrap_backend::{Density, Options, Packing, uv_unwrap_uvunwrap};

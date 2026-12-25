@@ -7,10 +7,41 @@ use bytemuck::Pod;
 use wgmesh_core::{Result, WgMeshError};
 
 use crate::context::GpuContext;
-use crate::error::{capture_gpu_errors, submit_encoder, with_mapped_read};
+use crate::error::{capture_gpu_errors, submit_encoder_labeled, with_mapped_read_after};
 
 /// Minimum alignment/size unit for pooled buffers (wgpu `COPY_BUFFER_ALIGNMENT`).
-const ALIGNMENT: u64 = 4;
+///
+/// Copy offsets and lengths must be multiples of this value; buffer mapping has a separate
+/// [`MAP_ALIGNMENT`] start-offset requirement.
+const ALIGNMENT: u64 = wgpu::COPY_BUFFER_ALIGNMENT;
+/// Required alignment for the start offset of a mapped buffer range (wgpu `MAP_ALIGNMENT`).
+const MAP_ALIGNMENT: u64 = wgpu::MAP_ALIGNMENT;
+
+/// Validate a wgpu mapped-range request against mapping and copy alignment rules.
+///
+/// Mapping requires the start offset to be [`MAP_ALIGNMENT`]-aligned, the mapped length to be a
+/// multiple of [`ALIGNMENT`], and the range to lie within the buffer.
+pub(crate) fn validate_mapped_range(offset: u64, len: u64, buffer_size: u64) -> Result<()> {
+    if !offset.is_multiple_of(MAP_ALIGNMENT) {
+        return Err(WgMeshError::InvalidInput(ErrorDetail::new(format!(
+            "mapped range offset {offset} is not aligned to {MAP_ALIGNMENT}"
+        ))));
+    }
+    if !len.is_multiple_of(ALIGNMENT) {
+        return Err(WgMeshError::InvalidInput(ErrorDetail::new(format!(
+            "mapped range length {len} is not a multiple of {ALIGNMENT}"
+        ))));
+    }
+    let end = offset.checked_add(len).ok_or_else(|| {
+        WgMeshError::InvalidInput(ErrorDetail::new("mapped range overflows u64".to_owned()))
+    })?;
+    if end > buffer_size {
+        return Err(WgMeshError::InvalidInput(ErrorDetail::new(format!(
+            "mapped range {offset}..{end} exceeds buffer size {buffer_size}"
+        ))));
+    }
+    Ok(())
+}
 
 /// Maximum number of buffers kept in the free list (diagnostics/eviction bound).
 const MAX_FREE_BUFFERS: usize = 256;
@@ -292,8 +323,10 @@ impl BufferPool {
     /// - `InvalidInput` if `T` is zero-sized, `align_of::<T>() > 4`, `len * size_of::<T>()`
     ///   overflows `usize`, or the resulting byte length is not a multiple of 4 or exceeds
     ///   `buffer.size()`.
-    /// - `BufferMapFailed` if the map callback, channel wait or device poll fails/times out.
-    /// - `InternalError` if mapped bytes cannot be reinterpreted as `T`.
+    /// - `BufferMapFailed` if the map callback or channel wait fails.
+    /// - `External` if the device poll fails or times out.
+    /// - `InternalError` if a wgpu error is captured or mapped bytes cannot be reinterpreted as
+    ///   `T`.
     pub fn readback<T: Pod>(&mut self, buffer: &wgpu::Buffer, len: usize) -> Result<Vec<T>> {
         let elem_size = std::mem::size_of::<T>();
         if elem_size == 0 {
@@ -382,9 +415,10 @@ impl BufferPool {
     ///
     /// # Errors
     /// - `InvalidInput` if `len` exceeds `buffer.size()` or is not a multiple of 4.
-    /// - `LimitExceeded` per [`BufferPool::acquire`].
-    /// - `BufferMapFailed` if the map callback, channel wait or device poll fails/times out.
-    /// - `InternalError` if the mapped range cannot be read.
+    /// - `LimitExceeded` per [`BufferPool::acquire`] or when a device allocation fails.
+    /// - `BufferMapFailed` if the map callback or channel wait fails.
+    /// - `External` if the device poll fails or times out.
+    /// - `InternalError` if a wgpu error is captured or the mapped range cannot be read.
     pub fn readback_bytes(&mut self, buffer: &wgpu::Buffer, len: usize) -> Result<Vec<u8>> {
         if len == 0 {
             return Ok(Vec::new());
@@ -518,20 +552,15 @@ impl BufferPool {
             ))
         })?;
         let staging = self.acquire(BufferKind::StagingRead, total_u64)?;
-        let copy_result = {
+        let copy_result = (|| -> Result<wgpu::SubmissionIndex> {
+            validate_mapped_range(0, total_u64, staging.size())?;
             let mut encoder = self
                 .device
                 .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                     label: Some("wgmesh-pool-readback-pair"),
                 });
             if first_bytes_u64 > 0 {
-                encoder.copy_buffer_to_buffer(
-                    first,
-                    first_offset,
-                    &staging,
-                    0,
-                    first_bytes_u64,
-                );
+                encoder.copy_buffer_to_buffer(first, first_offset, &staging, 0, first_bytes_u64);
             }
             if second_bytes_u64 > 0 {
                 encoder.copy_buffer_to_buffer(
@@ -542,26 +571,37 @@ impl BufferPool {
                     second_bytes_u64,
                 );
             }
-            submit_encoder(&self.device, &self.queue, encoder)
-        };
+            submit_encoder_labeled(
+                &self.device,
+                &self.queue,
+                encoder,
+                "buffer pool paired readback",
+            )
+        })();
         let result = match copy_result {
-            Ok(()) => with_mapped_read(&self.device, &staging, total_u64, |bytes| {
-                let first = bytemuck::try_cast_slice::<u8, T>(&bytes[..first_bytes])
-                    .map(<[T]>::to_vec)
-                    .map_err(|err| {
-                        WgMeshError::InternalError(ErrorDetail::new(format!(
-                            "readback bytes cannot be reinterpreted as target type: {err}"
-                        )))
-                    })?;
-                let second = bytemuck::try_cast_slice::<u8, T>(&bytes[first_bytes..total])
-                    .map(<[T]>::to_vec)
-                    .map_err(|err| {
-                        WgMeshError::InternalError(ErrorDetail::new(format!(
-                            "readback bytes cannot be reinterpreted as target type: {err}"
-                        )))
-                    })?;
-                Ok((first, second))
-            }),
+            Ok(submission) => with_mapped_read_after(
+                &self.device,
+                &staging,
+                total_u64,
+                Some(submission),
+                |bytes| {
+                    let first = bytemuck::try_cast_slice::<u8, T>(&bytes[..first_bytes])
+                        .map(<[T]>::to_vec)
+                        .map_err(|err| {
+                            WgMeshError::InternalError(ErrorDetail::new(format!(
+                                "readback bytes cannot be reinterpreted as target type: {err}"
+                            )))
+                        })?;
+                    let second = bytemuck::try_cast_slice::<u8, T>(&bytes[first_bytes..total])
+                        .map(<[T]>::to_vec)
+                        .map_err(|err| {
+                            WgMeshError::InternalError(ErrorDetail::new(format!(
+                                "readback bytes cannot be reinterpreted as target type: {err}"
+                            )))
+                        })?;
+                    Ok((first, second))
+                },
+            ),
             Err(err) => Err(err),
         };
         self.release(BufferKind::StagingRead, staging);
@@ -595,9 +635,7 @@ impl BufferPool {
             ))));
         }
         let end = offset.checked_add(len_u64).ok_or_else(|| {
-            WgMeshError::InvalidInput(ErrorDetail::new(
-                "readback range overflows u64".to_owned(),
-            ))
+            WgMeshError::InvalidInput(ErrorDetail::new("readback range overflows u64".to_owned()))
         })?;
         if end > buffer.size() {
             return Err(WgMeshError::InvalidInput(ErrorDetail::new(format!(
@@ -611,21 +649,26 @@ impl BufferPool {
             ))));
         }
         let staging = self.acquire(BufferKind::StagingRead, len_u64)?;
-        let copy_result = {
+        let copy_result = (|| -> Result<wgpu::SubmissionIndex> {
+            // The staging buffer is always mapped from offset 0; wgpu requires that start offset
+            // to be MAP_ALIGNMENT-aligned and the mapped length to be COPY_BUFFER_ALIGNMENT-aligned.
+            validate_mapped_range(0, len_u64, staging.size())?;
             let mut encoder = self
                 .device
                 .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                     label: Some("wgmesh-pool-readback"),
                 });
             encoder.copy_buffer_to_buffer(buffer, offset, &staging, 0, len_u64);
-            submit_encoder(&self.device, &self.queue, encoder)
-        };
+            submit_encoder_labeled(&self.device, &self.queue, encoder, "buffer pool readback")
+        })();
         let result = match copy_result {
-            Ok(()) => with_mapped_read(&self.device, &staging, len_u64, decode),
+            Ok(submission) => {
+                with_mapped_read_after(&self.device, &staging, len_u64, Some(submission), decode)
+            }
             Err(err) => Err(err),
         };
-        // `with_mapped_read` always unmaps before returning, so the staging buffer is safe to
-        // return to the pool on every path.
+        // `with_mapped_read_after` always unmaps before returning, so the staging buffer is safe
+        // to return to the pool on every path.
         self.release(BufferKind::StagingRead, staging);
         result
     }

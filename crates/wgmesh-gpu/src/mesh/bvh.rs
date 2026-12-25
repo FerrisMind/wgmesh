@@ -47,8 +47,7 @@
 //! normal exists (reference BVH divides by zero), and the deterministic point-bit hash
 //! lattice offset instead of PCG32.
 
-use std::sync::mpsc;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 use wgmesh_core::ErrorDetail;
 
 use bytemuck::{Pod, Zeroable};
@@ -62,10 +61,7 @@ use super::exact_math::exact_math_source;
 use super::sort::stable_sort_pairs_u32_gpu;
 use super::storage::{GpuMeshData, PassStats, validate_storage_buffer_len};
 use super::wgsl::concatenate_sources;
-use crate::error::{
-    capture_gpu_errors, map_buffer_async_error, map_map_callback_wait_error, map_map_range_error,
-    map_poll_error,
-};
+use crate::error::{capture_gpu_errors, submit_encoder_labeled, with_mapped_read_after};
 use crate::{BindingSpec, BufferKind, BufferPool, GpuContext, PipelineCache};
 
 const COMMON_WGSL: &str = include_str!("../shaders/mesh_bvh_common.wgsl");
@@ -92,10 +88,10 @@ pub const BVH_TRIANGLE_BYTES: u64 = 64;
 const MAX_LEAF_SLOTS: u32 = 1 << 28;
 
 /// Canonical empty-AABB sentinel minimum.
-#[allow(dead_code)] // asserted by unit tests and shared with later BVH tasks
+#[allow(dead_code)] // asserted by unit tests
 pub(crate) const EMPTY_NODE_MIN: [f32; 4] = [f32::INFINITY, f32::INFINITY, f32::INFINITY, 0.0];
 /// Canonical empty-AABB sentinel maximum.
-#[allow(dead_code)] // asserted by unit tests and shared with later BVH tasks
+#[allow(dead_code)] // asserted by unit tests
 pub(crate) const EMPTY_NODE_MAX: [f32; 4] =
     [f32::NEG_INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY, 0.0];
 
@@ -446,7 +442,7 @@ impl GpuBvh {
                 1,
             )?;
             stats.record(1);
-            let _ = queue.submit([encoder.finish()]);
+            submit_encoder_labeled(device, queue, encoder, "bvh build aabb")?;
             let raw = pool.readback::<[f32; 4]>(&aabb_out, 2)?;
             let aabb = [
                 [raw[0][0], raw[0][1], raw[0][2]],
@@ -528,7 +524,7 @@ impl GpuBvh {
                 face_blocks,
             )?;
             stats.record(1);
-            let _ = queue.submit([encoder.finish()]);
+            submit_encoder_labeled(device, queue, encoder, "bvh build bounds and morton")?;
 
             let sorted = stable_sort_pairs_u32_gpu(
                 ctx, &mut pool, &mut cache, &keys, &ids, face_count, &mut stats,
@@ -614,7 +610,7 @@ impl GpuBvh {
                 )?;
                 stats.record(1);
             }
-            let _ = queue.submit([encoder.finish()]);
+            submit_encoder_labeled(device, queue, encoder, "bvh build nodes")?;
             Ok(aabb)
         })();
 
@@ -794,7 +790,7 @@ impl GpuBvh {
                 pass.set_bind_group(0, &group, &[]);
                 pass.dispatch_workgroups(blocks, 1, 1);
             }
-            let _ = queue.submit([encoder.finish()]);
+            submit_encoder_labeled(device, queue, encoder, "bvh unsigned distance query")?;
 
             let raw = readback_combined(
                 &mut self.pool,
@@ -961,7 +957,7 @@ impl GpuBvh {
                 pass.set_bind_group(0, &group, &[]);
                 pass.dispatch_workgroups(blocks, 1, 1);
             }
-            let _ = queue.submit([encoder.finish()]);
+            submit_encoder_labeled(device, queue, encoder, "bvh ray trace query")?;
 
             let raw = readback_combined(
                 &mut self.pool,
@@ -1117,7 +1113,7 @@ impl GpuBvh {
                 pass.set_bind_group(0, &group, &[]);
                 pass.dispatch_workgroups(blocks, 1, 1);
             }
-            let _ = queue.submit([encoder.finish()]);
+            submit_encoder_labeled(device, queue, encoder, "bvh signed distance query")?;
 
             let raw = readback_combined(
                 &mut self.pool,
@@ -1238,7 +1234,7 @@ fn acquire_query_buffer(
     Ok(buffer)
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments)] // pipeline encode helper threads context, cache, bindings and dispatch size
 fn encode_build_kernel(
     ctx: &GpuContext,
     cache: &mut PipelineCache,
@@ -1294,30 +1290,13 @@ fn readback_combined(
             }
             offset += *len;
         }
-        let _ = queue.submit([encoder.finish()]);
-        let (tx, rx) = mpsc::sync_channel::<std::result::Result<(), wgpu::BufferAsyncError>>(1);
-        staging
-            .slice(0..total)
-            .map_async(wgpu::MapMode::Read, move |res| {
-                let _ = tx.send(res);
-            });
-        device
-            .poll(wgpu::PollType::wait_indefinitely())
-            .map_err(map_poll_error)?;
-        match rx.recv_timeout(Duration::from_secs(30)) {
-            Ok(Ok(())) => {}
-            Ok(Err(err)) => return Err(map_buffer_async_error(err)),
-            Err(err) => return Err(map_map_callback_wait_error(err)),
-        }
-        let view = staging
-            .slice(0..total)
-            .get_mapped_range()
-            .map_err(map_map_range_error)?;
-        let bytes = view[..total as usize].to_vec();
-        drop(view);
-        Ok(bytes)
+        let submission = submit_encoder_labeled(device, queue, encoder, "bvh query readback")?;
+        with_mapped_read_after(device, &staging, total, Some(submission), |bytes| {
+            Ok(bytes[..total as usize].to_vec())
+        })
     })();
-    staging.unmap();
+    // `with_mapped_read_after` unmaps on every success/error path, so the staging buffer is
+    // always safe to return to the pool here.
     pool.release(BufferKind::StagingRead, staging);
     result
 }
@@ -1359,7 +1338,5 @@ fn decode_vec4_xyz(bytes: &[u8]) -> Vec<[f32; 3]> {
     decode_uvw_triples(bytes)
 }
 
-#[cfg(test)]
-mod ray_signed_tests;
 #[cfg(test)]
 mod tests;

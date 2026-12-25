@@ -544,6 +544,51 @@ fn bvh_malformed_query_lines_exit_one_with_line_number() {
 }
 
 #[test]
+fn bvh_utf8_bom_query_file_is_accepted() {
+    let temp = TempDir::new("bvh-bom");
+    let query = temp.write_query("bom.txt", "\u{feff}0 0 0\n");
+    let output = run(&[
+        "bvh",
+        &fixture("cube.obj"),
+        "--query",
+        &query,
+        "--mode",
+        "unsigned",
+        "--backend",
+        "cpu",
+        "--json",
+    ]);
+    assert!(output.status.success(), "stderr: {}", stderr(&output));
+    let report = parse_json(&output);
+    let queries = report["queries"].as_array().expect("queries array");
+    assert_eq!(queries.len(), 1);
+    assert_close(&queries[0]["distance"], 1.0);
+}
+
+#[test]
+fn bvh_out_of_range_distance_point_reports_line_number() {
+    let temp = TempDir::new("bvh-point-range");
+    let query = temp.write_query("range.txt", "0 0 0\n1e20 0 0\n");
+    for mode in ["unsigned", "signed"] {
+        let output = run(&[
+            "bvh",
+            &fixture("cube.obj"),
+            "--query",
+            &query,
+            "--mode",
+            mode,
+            "--backend",
+            "cpu",
+        ]);
+        assert_sanitized_error(
+            &output,
+            &temp,
+            &["range.txt", "line 2", "distance-query coordinate range"],
+        );
+    }
+}
+
+#[test]
 fn bvh_non_finite_query_values_exit_one_with_line_number() {
     let temp = TempDir::new("bvh-non-finite");
     let cases = [

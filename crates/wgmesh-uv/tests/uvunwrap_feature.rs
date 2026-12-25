@@ -3,7 +3,7 @@
 use std::error::Error as _;
 
 use wgmesh_core::{UvUnwrapData, WgMeshError};
-use wgmesh_uv::{Density, MeshInput, Options, Packing, uv_unwrap_uvunwrap};
+use wgmesh_uv::{Density, Options, Packing, uv_unwrap_uvunwrap};
 
 fn assert_preserves_uvunwrap_source(error: &WgMeshError) -> &uvunwrap::Error {
     error
@@ -65,7 +65,7 @@ fn assert_valid_mapping(input: &[[f32; 3]], input_faces: &[[u32; 3]], data: &UvU
 #[test]
 fn square_produces_valid_uv_unwrap_data() {
     let (vertices, faces) = square();
-    let data = uv_unwrap_uvunwrap(&vertices, &faces, &Options::default())
+    let data = uv_unwrap_uvunwrap(&vertices, &faces, Options::default())
         .expect("square unwrap should succeed");
     assert_valid_mapping(&vertices, &faces, &data);
     assert_eq!(data.faces().len(), 2);
@@ -75,7 +75,7 @@ fn square_produces_valid_uv_unwrap_data() {
 #[test]
 fn tetrahedron_produces_valid_uv_unwrap_data() {
     let (vertices, faces) = tetrahedron();
-    let data = uv_unwrap_uvunwrap(&vertices, &faces, &Options::default())
+    let data = uv_unwrap_uvunwrap(&vertices, &faces, Options::default())
         .expect("tetrahedron unwrap should succeed");
     assert_valid_mapping(&vertices, &faces, &data);
     assert_eq!(data.faces().len(), 4);
@@ -85,13 +85,13 @@ fn tetrahedron_produces_valid_uv_unwrap_data() {
 fn repeated_calls_are_identical() {
     let (vertices, faces) = square();
     let options = Options::default();
-    let first = uv_unwrap_uvunwrap(&vertices, &faces, &options).expect("first call");
-    let second = uv_unwrap_uvunwrap(&vertices, &faces, &options).expect("second call");
+    let first = uv_unwrap_uvunwrap(&vertices, &faces, options).expect("first call");
+    let second = uv_unwrap_uvunwrap(&vertices, &faces, options).expect("second call");
     assert_eq!(first, second);
 
     let (vertices, faces) = tetrahedron();
-    let first = uv_unwrap_uvunwrap(&vertices, &faces, &options).expect("first tetra call");
-    let second = uv_unwrap_uvunwrap(&vertices, &faces, &options).expect("second tetra call");
+    let first = uv_unwrap_uvunwrap(&vertices, &faces, options).expect("first tetra call");
+    let second = uv_unwrap_uvunwrap(&vertices, &faces, options).expect("second tetra call");
     assert_eq!(first.vertices(), second.vertices());
     assert_eq!(first.faces(), second.faces());
     assert_eq!(first.uvs(), second.uvs());
@@ -105,7 +105,7 @@ fn repeated_calls_are_identical() {
 fn invalid_input_and_options_map_to_invalid_input() {
     let (vertices, faces) = square();
     let bad_indices = vec![[0, 1, 9]];
-    let error = uv_unwrap_uvunwrap(&vertices, &bad_indices, &Options::default())
+    let error = uv_unwrap_uvunwrap(&vertices, &bad_indices, Options::default())
         .expect_err("out-of-range index must fail");
     assert!(matches!(error, WgMeshError::InvalidInput(_)), "{error:?}");
     assert!(matches!(
@@ -115,7 +115,7 @@ fn invalid_input_and_options_map_to_invalid_input() {
 
     let mut bad_vertices = vertices.clone();
     bad_vertices[1] = [f32::NAN, 0.0, 0.0];
-    let error = uv_unwrap_uvunwrap(&bad_vertices, &faces, &Options::default())
+    let error = uv_unwrap_uvunwrap(&bad_vertices, &faces, Options::default())
         .expect_err("non-finite position must fail");
     assert!(matches!(error, WgMeshError::InvalidInput(_)), "{error:?}");
     assert!(matches!(
@@ -128,7 +128,7 @@ fn invalid_input_and_options_map_to_invalid_input() {
         ..Options::default()
     };
     let error =
-        uv_unwrap_uvunwrap(&vertices, &faces, &bad_options).expect_err("invalid option must fail");
+        uv_unwrap_uvunwrap(&vertices, &faces, bad_options).expect_err("invalid option must fail");
     assert!(matches!(error, WgMeshError::InvalidInput(_)), "{error:?}");
     assert!(matches!(
         assert_preserves_uvunwrap_source(&error),
@@ -139,7 +139,7 @@ fn invalid_input_and_options_map_to_invalid_input() {
         density: Density::Auto { page_size: 0 },
         ..Options::default()
     };
-    let error = uv_unwrap_uvunwrap(&vertices, &faces, &bad_page_options)
+    let error = uv_unwrap_uvunwrap(&vertices, &faces, bad_page_options)
         .expect_err("invalid page size must fail");
     assert!(matches!(error, WgMeshError::InvalidInput(_)), "{error:?}");
     assert!(matches!(
@@ -150,7 +150,7 @@ fn invalid_input_and_options_map_to_invalid_input() {
 
 #[test]
 fn empty_single_mesh_returns_ok_empty() {
-    let data = uv_unwrap_uvunwrap(&[], &[], &Options::default())
+    let data = uv_unwrap_uvunwrap(&[], &[], Options::default())
         .expect("empty input is valid for uvunwrap");
     assert!(data.vertices().is_empty());
     assert!(data.faces().is_empty());
@@ -190,19 +190,25 @@ fn multi_page_output_is_rejected() {
     for face in &faces {
         flat_indices.extend_from_slice(face);
     }
-    let input = MeshInput::new(&vertices, &flat_indices);
-    let atlas = uvunwrap::generate(&[input], &options).expect("fixture must unwrap");
+    let input = uvunwrap::MeshInput::new(&vertices, &flat_indices);
+    let upstream_options = uvunwrap::Options {
+        density: uvunwrap::Density::Auto { page_size: 8 },
+        padding: 0,
+        packing: uvunwrap::Packing::Fast,
+        ..uvunwrap::Options::default()
+    };
+    let atlas = uvunwrap::generate(&[input], &upstream_options).expect("fixture must unwrap");
     assert!(
         atlas.page_count > 1,
         "fixture page_count = {}, expected multi-page",
         atlas.page_count
     );
 
-    let error = uv_unwrap_uvunwrap(&vertices, &faces, &options)
+    let error = uv_unwrap_uvunwrap(&vertices, &faces, options)
         .expect_err("multi-page output must be rejected");
     match error {
         WgMeshError::InvalidInput(message) => {
-            assert!(message.contains("single-page"), "{message}");
+            assert!(message.message().contains("single-page"), "{message}");
         }
         other => panic!("expected InvalidInput, got {other:?}"),
     }

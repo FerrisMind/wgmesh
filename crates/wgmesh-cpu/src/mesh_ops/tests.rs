@@ -1123,6 +1123,40 @@ fn merge_close_vertices_survives_huge_finite_coordinates() {
 }
 
 #[test]
+fn merge_close_vertices_handles_extreme_and_small_epsilon_thresholds() {
+    let far: Vec<f32> = [
+        [-0.9e20_f32, -0.9e20, -0.9e20],
+        [0.9e20_f32, 0.9e20, 0.9e20],
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    let result = merge_close_vertices(&far, &[], 1.0e20);
+    assert_eq!(result.vertex_remap, vec![0, 1], "f32 square overflowed");
+
+    let near: Vec<f32> = [[0.0_f32, 0.0, 0.0], [0.5e20, 0.5e20, 0.5e20]]
+        .into_iter()
+        .flatten()
+        .collect();
+    let result = merge_close_vertices(&near, &[], 1.0e20);
+    assert_eq!(result.vertex_remap, vec![0], "point within epsilon");
+
+    let tiny_far: Vec<f32> = [[0.0_f32, 0.0, 0.0], [1.0e-29, 0.0, 0.0]]
+        .into_iter()
+        .flatten()
+        .collect();
+    let result = merge_close_vertices(&tiny_far, &[], 1.0e-30);
+    assert_eq!(result.vertex_remap, vec![0, 1], "f32 square underflowed");
+
+    let tiny_near: Vec<f32> = [[0.0_f32, 0.0, 0.0], [5.0e-31, 0.0, 0.0]]
+        .into_iter()
+        .flatten()
+        .collect();
+    let result = merge_close_vertices(&tiny_near, &[], 1.0e-30);
+    assert_eq!(result.vertex_remap, vec![0], "point within epsilon");
+}
+
+#[test]
 fn fill_holes_nan_threshold_fills_nothing() {
     let vertices = [0.0f32, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0];
     let faces = [0u32, 1, 2];

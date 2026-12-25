@@ -21,7 +21,7 @@ use super::connectivity::{GpuCsr, build_vert2face};
 use super::exact_math::exact_math_source;
 use super::storage::PassStats;
 use super::wgsl::{MESH_WORKGROUP_SIZE, concatenate_sources};
-use crate::error::capture_gpu_errors;
+use crate::error::{capture_gpu_errors, submit_encoder_labeled};
 use crate::{BindingSpec, BufferKind, BufferPool, GpuContext, PipelineCache};
 
 const GEOMETRY_WGSL: &str = include_str!("../shaders/mesh_geometry.wgsl");
@@ -42,9 +42,7 @@ struct MeshGeometryParams {
 }
 
 /// GPU-resident face geometry: raw crosses, areas and unit normals.
-#[allow(dead_code)]
 pub(crate) struct GpuFaceGeometry {
-    pub(crate) face_count: u32,
     /// `[f32; 4]` raw face crosses (`xyz`, fourth component zero).
     pub(crate) crosses: wgpu::Buffer,
     /// One `f32` area per face.
@@ -55,7 +53,6 @@ pub(crate) struct GpuFaceGeometry {
 }
 
 /// GPU-resident full geometry result.
-#[allow(dead_code)]
 pub(crate) struct GpuGeometry {
     pub(crate) face: GpuFaceGeometry,
     pub(crate) vertex_count: u32,
@@ -65,6 +62,7 @@ pub(crate) struct GpuGeometry {
     /// lack a valid direction, and raw (unnormalized) first incident face
     /// crosses otherwise.
     pub(crate) vertex_normals: wgpu::Buffer,
+    #[allow(dead_code)] // asserted by geometry tests
     pub(crate) passes: PassStats,
 }
 
@@ -124,7 +122,7 @@ fn create_group(
     })
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments)] // pipeline encode helper threads context, cache, bindings and dispatch size
 fn encode_kernel(
     ctx: &GpuContext,
     cache: &mut PipelineCache,
@@ -163,7 +161,6 @@ fn build_face_geometry_inner(
     if face_count == 0 {
         return Ok((
             GpuFaceGeometry {
-                face_count: 0,
                 crosses: zero_vec4_buffer(pool)?,
                 areas: zero_f32_buffer(pool)?,
                 normals: zero_vec4_buffer(pool)?,
@@ -186,15 +183,36 @@ fn build_face_geometry_inner(
     let device = ctx.device()?;
     let queue = ctx.queue()?;
     let crosses = pool.acquire(BufferKind::Storage, u64::from(face_count) * 16)?;
-    let areas = pool.acquire(BufferKind::Storage, u64::from(face_count) * 4)?;
-    let normals = pool.acquire(BufferKind::Storage, u64::from(face_count) * 16)?;
+    let areas = match pool.acquire(BufferKind::Storage, u64::from(face_count) * 4) {
+        Ok(buffer) => buffer,
+        Err(err) => {
+            pool.release(BufferKind::Storage, crosses);
+            return Err(err);
+        }
+    };
+    let normals = match pool.acquire(BufferKind::Storage, u64::from(face_count) * 16) {
+        Ok(buffer) => buffer,
+        Err(err) => {
+            pool.release(BufferKind::Storage, crosses);
+            pool.release(BufferKind::Storage, areas);
+            return Err(err);
+        }
+    };
     let params = MeshGeometryParams {
         vertex_count,
         face_count,
         zero: 0.0,
         _pad1: 0,
     };
-    let params_buf = pool.upload_uniform(&params)?;
+    let params_buf = match pool.upload_uniform(&params) {
+        Ok(buffer) => buffer,
+        Err(err) => {
+            pool.release(BufferKind::Storage, crosses);
+            pool.release(BufferKind::Storage, areas);
+            pool.release(BufferKind::Storage, normals);
+            return Err(err);
+        }
+    };
     let specs = [
         BindingSpec::uniform(0),
         BindingSpec::storage_read_only(1),
@@ -223,16 +241,20 @@ fn build_face_geometry_inner(
             ],
             blocks,
         )?;
-        let _ = queue.submit([encoder.finish()]);
+        submit_encoder_labeled(device, queue, encoder, "geometry face")?;
         Ok(())
     })();
     pool.release(BufferKind::Uniform, params_buf);
-    result?;
+    if let Err(err) = result {
+        pool.release(BufferKind::Storage, crosses);
+        pool.release(BufferKind::Storage, areas);
+        pool.release(BufferKind::Storage, normals);
+        return Err(err);
+    }
     let mut passes = PassStats::new();
     passes.record(1);
     Ok((
         GpuFaceGeometry {
-            face_count,
             crosses,
             areas,
             normals,
@@ -301,14 +323,31 @@ pub(crate) fn build_vertex_normals(
         None
     };
     let faces_binding = dummy_faces.as_ref().unwrap_or_else(|| mesh.faces());
-    let vertex_normals = pool.acquire(BufferKind::Storage, u64::from(vertex_count) * 16)?;
+    let vertex_normals = match pool.acquire(BufferKind::Storage, u64::from(vertex_count) * 16) {
+        Ok(buffer) => buffer,
+        Err(err) => {
+            if let Some(dummy) = dummy_faces {
+                pool.release(BufferKind::Storage, dummy);
+            }
+            return Err(err);
+        }
+    };
     let params = MeshGeometryParams {
         vertex_count,
         face_count,
         zero: 0.0,
         _pad1: 0,
     };
-    let params_buf = pool.upload_uniform(&params)?;
+    let params_buf = match pool.upload_uniform(&params) {
+        Ok(buffer) => buffer,
+        Err(err) => {
+            if let Some(dummy) = dummy_faces {
+                pool.release(BufferKind::Storage, dummy);
+            }
+            pool.release(BufferKind::Storage, vertex_normals);
+            return Err(err);
+        }
+    };
     let specs = [
         BindingSpec::uniform(0),
         BindingSpec::storage_read_only(1),
@@ -337,14 +376,17 @@ pub(crate) fn build_vertex_normals(
             ],
             blocks,
         )?;
-        let _ = queue.submit([encoder.finish()]);
+        submit_encoder_labeled(device, queue, encoder, "geometry vertex normals")?;
         Ok(())
     })();
     pool.release(BufferKind::Uniform, params_buf);
     if let Some(dummy) = dummy_faces {
         pool.release(BufferKind::Storage, dummy);
     }
-    result?;
+    if let Err(err) = result {
+        pool.release(BufferKind::Storage, vertex_normals);
+        return Err(err);
+    }
     let mut passes = PassStats::new();
     passes.record(1);
     Ok((vertex_normals, passes))
@@ -370,7 +412,6 @@ pub(crate) fn build_geometry(
     if vertex_count == 0 && face_count == 0 {
         return Ok(GpuGeometry {
             face: GpuFaceGeometry {
-                face_count: 0,
                 crosses: zero_vec4_buffer(pool)?,
                 areas: zero_f32_buffer(pool)?,
                 normals: zero_vec4_buffer(pool)?,
@@ -382,9 +423,27 @@ pub(crate) fn build_geometry(
         });
     }
     let face = build_face_geometry(ctx, pool, cache, mesh)?;
-    let vert2face = build_vert2face(ctx, pool, cache, mesh)?;
+    let vert2face = match build_vert2face(ctx, pool, cache, mesh) {
+        Ok(vert2face) => vert2face,
+        Err(err) => {
+            release_face_buffers(pool, &face);
+            return Err(err);
+        }
+    };
     let (vertex_normals, vertex_passes) =
-        build_vertex_normals(ctx, pool, cache, mesh, &vert2face.csr)?;
+        match build_vertex_normals(ctx, pool, cache, mesh, &vert2face.csr) {
+            Ok(result) => result,
+            Err(err) => {
+                pool.release(BufferKind::Storage, vert2face.csr.offsets);
+                pool.release(BufferKind::Storage, vert2face.csr.indices);
+                release_face_buffers(pool, &face);
+                return Err(err);
+            }
+        };
+    // The intermediate vert2face CSR is not part of GpuGeometry; return it to the pool now that
+    // vertex normals are submitted.
+    pool.release(BufferKind::Storage, vert2face.csr.offsets);
+    pool.release(BufferKind::Storage, vert2face.csr.indices);
     let mut passes = PassStats::new();
     passes
         .merge(face.passes)
@@ -396,6 +455,17 @@ pub(crate) fn build_geometry(
         vertex_normals,
         passes,
     })
+}
+
+fn release_face_buffers(pool: &mut BufferPool, face: &GpuFaceGeometry) {
+    pool.release(BufferKind::Storage, face.crosses.clone());
+    pool.release(BufferKind::Storage, face.areas.clone());
+    pool.release(BufferKind::Storage, face.normals.clone());
+}
+
+fn release_gpu_geometry(pool: &mut BufferPool, gpu: &GpuGeometry) {
+    release_face_buffers(pool, &gpu.face);
+    pool.release(BufferKind::Storage, gpu.vertex_normals.clone());
 }
 
 fn decode_vec3(values: &[[f32; 4]]) -> Vec<[f32; 3]> {
@@ -442,7 +512,9 @@ impl super::GpuExecutor {
             return Geometry::new(Vec::new(), Vec::new(), Vec::new());
         }
         let gpu = build_geometry(&ctx, &mut self.pool, &mut self.cache, mesh)?;
-        read_geometry(&mut self.pool, &gpu, mesh.face_count())
+        let result = read_geometry(&mut self.pool, &gpu, mesh.face_count());
+        release_gpu_geometry(&mut self.pool, &gpu);
+        result
     }
 }
 

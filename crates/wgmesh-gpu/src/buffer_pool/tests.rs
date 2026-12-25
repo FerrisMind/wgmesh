@@ -46,3 +46,26 @@ fn size_limit_checks_use_kind_limits() {
         assert!(check_size(kind, 256, &limits).is_ok());
     }
 }
+
+#[test]
+fn mapped_range_validation_enforces_map_and_copy_alignment() {
+    assert_eq!(ALIGNMENT, 4);
+    assert_eq!(MAP_ALIGNMENT, 8);
+
+    assert!(validate_mapped_range(0, 4, 4).is_ok());
+    assert!(validate_mapped_range(8, 8, 16).is_ok());
+
+    for (offset, len, size, label) in [
+        (4, 4, 8, "map start offset"),
+        (0, 2, 4, "mapped length"),
+        (0, 12, 8, "range end"),
+        (u64::MAX - 7, 8, u64::MAX, "overflow"),
+    ] {
+        let error = validate_mapped_range(offset, len, size)
+            .expect_err("invalid mapped range must be rejected");
+        assert!(
+            matches!(error, WgMeshError::InvalidInput(_)),
+            "{label}: {error:?}"
+        );
+    }
+}

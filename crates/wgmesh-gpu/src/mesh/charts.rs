@@ -15,8 +15,7 @@
 //! are ascending face ids, manifold pairs are ascending edge ids, and face
 //! geometry/areas/normals are in face order.
 
-use std::sync::{OnceLock, mpsc};
-use std::time::Duration;
+use std::sync::OnceLock;
 use wgmesh_core::ErrorDetail;
 
 use bytemuck::{Pod, Zeroable};
@@ -29,10 +28,7 @@ use super::geometry::build_face_geometry;
 use super::sort::{stable_sort_pairs_lex_u32_gpu, stable_sort_pairs_u32_gpu};
 use super::storage::{GpuMeshData, PassStats, validate_staging_buffer_len};
 use super::wgsl::concatenate_sources;
-use crate::error::{
-    capture_gpu_errors, map_buffer_async_error, map_map_callback_wait_error, map_map_range_error,
-    map_poll_error,
-};
+use crate::error::{capture_gpu_errors, submit_encoder_labeled, with_mapped_read_after};
 use crate::primitives::scan::{ScanParams, ScanScratch, encode_scan};
 use crate::{BindingSpec, BufferKind, BufferPool, GpuContext, PipelineCache};
 
@@ -225,7 +221,7 @@ fn create_group(
     })
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments)] // pipeline stage helper threads context, pool, cache, temps and bindings
 fn launch_chart(
     ctx: &GpuContext,
     pool: &mut BufferPool,
@@ -268,12 +264,12 @@ fn launch_chart(
         pass.set_bind_group(0, &group, &[]);
         pass.dispatch_workgroups(blocks, 1, 1);
     }
-    let _ = queue.submit([encoder.finish()]);
+    submit_encoder_labeled(device, queue, encoder, "charts launch chart")?;
     passes.record(1);
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments)] // pipeline stage helper threads context, pool, cache, temps and bindings
 fn launch_scan(
     ctx: &GpuContext,
     pool: &mut BufferPool,
@@ -309,12 +305,12 @@ fn launch_scan(
         &params_buf,
         &scratch,
     )?;
-    let _ = queue.submit([encoder.finish()]);
+    submit_encoder_labeled(device, queue, encoder, "charts launch scan")?;
     passes.record(3);
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments)] // pipeline stage helper threads context, pool, cache, temps and bindings
 fn sort_u32_tracked(
     ctx: &GpuContext,
     pool: &mut BufferPool,
@@ -333,7 +329,7 @@ fn sort_u32_tracked(
     Ok((keys, values))
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments)] // pipeline stage helper threads context, pool, cache, temps and bindings
 fn sort_lex_tracked(
     ctx: &GpuContext,
     pool: &mut BufferPool,
@@ -375,7 +371,7 @@ fn copy_scalar_to_control(
         slot as u64 * 4,
         4,
     );
-    let _ = queue.submit([encoder.finish()]);
+    submit_encoder_labeled(device, queue, encoder, "charts copy scalar control")?;
     Ok(())
 }
 
@@ -434,45 +430,28 @@ fn read_bulk_u32(
                 encoder.copy_buffer_to_buffer(buffer, 0, &staging, offset, bytes);
             }
         }
-        let _ = queue.submit([encoder.finish()]);
-        let (tx, rx) = mpsc::sync_channel::<std::result::Result<(), wgpu::BufferAsyncError>>(1);
-        staging
-            .slice(0..total_bytes)
-            .map_async(wgpu::MapMode::Read, move |res| {
-                let _ = tx.send(res);
-            });
-        device
-            .poll(wgpu::PollType::wait_indefinitely())
-            .map_err(map_poll_error)?;
-        match rx.recv_timeout(Duration::from_secs(30)) {
-            Ok(Ok(())) => {}
-            Ok(Err(err)) => return Err(map_buffer_async_error(err)),
-            Err(err) => return Err(map_map_callback_wait_error(err)),
-        }
-        let view = staging
-            .slice(0..total_bytes)
-            .get_mapped_range()
-            .map_err(map_map_range_error)?;
-        let bytes = view[..total_bytes as usize].to_vec();
-        drop(view);
-        staging.unmap();
-        let mut outputs = Vec::with_capacity(parts.len());
-        for &(offset, len, byte_len) in &offsets {
-            let start = usize::try_from(offset).map_err(|_| {
-                WgMeshError::InternalError(ErrorDetail::new(
-                    "readback offset exceeds address space".to_owned(),
-                ))
-            })?;
-            let end = start + byte_len as usize;
-            let mut values = Vec::with_capacity(len);
-            let (chunks, _) = bytes[start..end].as_chunks::<4>();
-            for chunk in chunks {
-                values.push(u32::from_ne_bytes(*chunk));
+        let submission = submit_encoder_labeled(device, queue, encoder, "charts bulk readback")?;
+        with_mapped_read_after(device, &staging, total_bytes, Some(submission), |bytes| {
+            let mut outputs = Vec::with_capacity(parts.len());
+            for &(offset, len, byte_len) in &offsets {
+                let start = usize::try_from(offset).map_err(|_| {
+                    WgMeshError::InternalError(ErrorDetail::new(
+                        "readback offset exceeds address space".to_owned(),
+                    ))
+                })?;
+                let end = start + byte_len as usize;
+                let mut values = Vec::with_capacity(len);
+                let (chunks, _) = bytes[start..end].as_chunks::<4>();
+                for chunk in chunks {
+                    values.push(u32::from_ne_bytes(*chunk));
+                }
+                outputs.push(values);
             }
-            outputs.push(values);
-        }
-        Ok(outputs)
+            Ok(outputs)
+        })
     })();
+    // `with_mapped_read_after` unmaps on every success/error path, so the staging buffer is
+    // always safe to return to the pool here.
     pool.release(BufferKind::StagingRead, staging);
     result
 }
@@ -532,7 +511,7 @@ impl super::GpuExecutor {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments)] // pipeline stage helper threads context, pool, cache, temps and bindings
 fn run_charts(
     ctx: &GpuContext,
     pool: &mut BufferPool,

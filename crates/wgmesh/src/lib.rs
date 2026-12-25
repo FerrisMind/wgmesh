@@ -8,15 +8,14 @@
 //!
 //! # Cargo features
 //!
+//! - `xatlas` (default) enables the xatlas UV backend from `wgmesh-uv`,
+//!   including `UvAtlas`, the vertex-normal helpers, `uv_unwrap_with_charts`,
+//!   `uv_unwrap_robust` and `Mesh::uv_unwrap`.
 //! - `serde` enables serialization/deserialization for the core value types
 //!   that support it (currently [`MeshData`]).
-//! - `uvunwrap` is an experimental optional feature that re-exports the
-//!   dependency `uvunwrap` 0.3 integration
-//!   (`Density`, `MeshInput`, `UvunwrapOptions`, `Packing` and
-//!   `uv_unwrap_uvunwrap`). These types are owned by the pre-1.0 dependency
-//!   crate and are not covered by facade API stability guarantees; the
-//!   deterministic [`uv_unwrap_robust`] and [`uv_unwrap_with_charts`] paths
-//!   remain available without the feature.
+//! - `uvunwrap` enables the crate-owned `uvunwrap` backend wrappers
+//!   (`Density`, `UvunwrapOptions`, `Packing` and `uv_unwrap_uvunwrap`).
+//!   It does not require the xatlas backend.
 //!
 //! # Examples
 //! ```
@@ -52,7 +51,8 @@ pub use wgmesh_gpu::GpuContext;
 /// Mesh file I/O for OBJ, PLY and STL, re-exported from `wgmesh-io`.
 pub use wgmesh_io as io;
 #[cfg(feature = "uvunwrap")]
-pub use wgmesh_uv::{Density, MeshInput, Options as UvunwrapOptions, Packing, uv_unwrap_uvunwrap};
+pub use wgmesh_uv::{Density, Options as UvunwrapOptions, Packing, uv_unwrap_uvunwrap};
+#[cfg(feature = "xatlas")]
 pub use wgmesh_uv::{
     UvAtlas, area_weighted_vertex_normals, uv_unwrap_robust, uv_unwrap_with_charts,
     welded_vertex_normals,

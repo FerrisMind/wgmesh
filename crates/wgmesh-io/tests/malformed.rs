@@ -138,7 +138,7 @@ fn obj_rejects_fourth_face_corner_before_parsing_it() {
     match result {
         Err(WgMeshError::InvalidInput(message)) => {
             assert!(
-                message.contains("triangles"),
+                message.message().contains("triangles"),
                 "unexpected message: {message}"
             );
         }

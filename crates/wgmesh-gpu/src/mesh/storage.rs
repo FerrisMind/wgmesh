@@ -10,7 +10,7 @@ use wgmesh_core::{ErrorDetail, MeshData, Result, WgMeshError};
 
 use super::wgsl::{FACE_COMPONENTS, VERTEX_COMPONENTS};
 use crate::GpuContext;
-use crate::error::{capture_gpu_errors, submit_encoder, with_mapped_read};
+use crate::error::{capture_gpu_errors, submit_encoder_labeled, with_mapped_read_after};
 
 /// Bytes per canonical GPU vertex (`[f32; 4]`).
 const VERTEX_BYTES_USIZE: usize = VERTEX_COMPONENTS as usize * 4;
@@ -92,7 +92,7 @@ pub(crate) fn validate_staging_buffer_len(bytes: u64, limits: &wgpu::Limits) -> 
 ///
 /// Returns [`WgMeshError::InvalidInput`] when either buffer is smaller than the
 /// required `count * 16` bytes (or the minimal 4 bytes for an empty count).
-#[allow(dead_code)] // used by GPU mesh pipelines in later tasks
+#[allow(dead_code)] // used by GPU mesh pipelines
 pub(crate) fn validate_buffer_lengths(
     vertex_count: u32,
     face_count: u32,
@@ -248,7 +248,6 @@ impl GpuMeshData {
     ///
     /// Returns [`WgMeshError::InvalidInput`] when either buffer is smaller than
     /// required for its logical count.
-    #[allow(dead_code)] // used by GPU mesh pipelines in later tasks
     pub(crate) fn from_buffers(
         positions: wgpu::Buffer,
         faces: wgpu::Buffer,
@@ -278,7 +277,8 @@ impl GpuMeshData {
     /// # Errors
     ///
     /// - `BackendUnsupported` when `ctx` is a CPU context.
-    /// - `BufferMapFailed` when device polling times out/fails or buffer mapping fails.
+    /// - `BufferMapFailed` when buffer mapping or the map callback wait fails.
+    /// - `External` when device polling times out or fails.
     /// - `LimitExceeded` when staging allocation runs out of memory.
     /// - `InternalError` when wgpu rejects the copy (including buffers created
     ///   on another device) or mapped bytes cannot be read.
@@ -316,9 +316,9 @@ impl GpuMeshData {
             }
             (staging, encoder)
         })?;
-        submit_encoder(device, queue, encoder)?;
+        let submission = submit_encoder_labeled(device, queue, encoder, "mesh readback")?;
 
-        with_mapped_read(device, &staging, total_bytes, |bytes| {
+        with_mapped_read_after(device, &staging, total_bytes, Some(submission), |bytes| {
             let vertex_len = usize::try_from(vertex_bytes).map_err(|_| {
                 WgMeshError::LimitExceeded(ErrorDetail::new(
                     "vertex readback byte length overflows usize",

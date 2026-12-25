@@ -1028,7 +1028,14 @@ pub fn gpu_context() -> Option<GpuContext> {
 
 fn create_gpu_context() -> Option<GpuContext> {
     match create_selected_gpu_context(Backend::Gpu(AdapterPreference::Auto)) {
-        Ok(ctx) => Some(ctx),
+        Ok(ctx) if ctx.supports_compute() => Some(ctx),
+        Ok(_) if require_flag("WGMESH_REQUIRE_GPU") => {
+            panic!("GPU required but no compute-capable adapter is available");
+        }
+        Ok(_) => {
+            eprintln!("skipping GPU test: no compute-capable adapter");
+            None
+        }
         Err(err) if require_flag("WGMESH_REQUIRE_GPU") => {
             panic!("GPU required but context creation failed: {err}");
         }

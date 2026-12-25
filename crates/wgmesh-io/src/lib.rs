@@ -1,5 +1,8 @@
 //! Mesh file I/O for WgMesh.
 //!
+//! This crate is an internal implementation detail. Use the `wgmesh` facade
+//! for the supported public API.
+//!
 //! This crate parses and writes Wavefront OBJ, Stanford PLY and STL meshes.
 //! All readers validate their output through [`wgmesh_core::MeshData`] and
 //! report malformed content as [`wgmesh_core::WgMeshError::InvalidInput`].
@@ -204,14 +207,16 @@ fn unique_backup_sibling(parent: &Path, target_name: &std::ffi::OsStr) -> io::Re
     ))
 }
 
-/// Writes `bytes` to a unique sibling temporary file, then atomically
-/// replaces `path` with it.
+/// Writes `bytes` to a unique sibling temporary file, then replaces `path`
+/// with it.
 ///
 /// A failed write or rename removes the temporary file and leaves any
-/// existing target untouched. On Windows, where rename cannot replace an
-/// existing file, the existing target is moved to a unique backup sibling
-/// first and restored if installing the new file fails. On Unix the rename is
-/// atomic and replaces the target directly.
+/// existing target untouched. On Unix the rename is atomic and replaces the
+/// target directly. On Windows, where rename cannot replace an existing file,
+/// the existing target is moved to a unique backup sibling first and restored
+/// if installing the new file fails. This fallback is safe against ordinary
+/// errors but is not crash-atomic: an abrupt termination between those two
+/// renames leaves the previous output only at the hidden backup sibling.
 fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
     let name = file_name(path);
     let target_name = path.file_name().ok_or_else(|| {
@@ -281,8 +286,13 @@ fn replace_after_rename_failure(
     fs::rename(path, &backup).map_err(|error| with_file_name(WgMeshError::IoError(error), name))?;
     match fs::rename(temp_path, path) {
         Ok(()) => {
-            fs::remove_file(&backup)
-                .map_err(|error| with_file_name(WgMeshError::IoError(error), name))?;
+            if let Err(error) = fs::remove_file(&backup) {
+                let error = io::Error::new(
+                    error.kind(),
+                    format!("output was replaced but removing its backup failed: {error}"),
+                );
+                return Err(with_file_name(WgMeshError::IoError(error), name));
+            }
             Ok(())
         }
         Err(error) => match fs::rename(&backup, path) {
@@ -413,10 +423,14 @@ pub fn save_mesh(path: impl AsRef<Path>, mesh: &MeshData) -> Result<()> {
 /// `.stl` output written through [`save_mesh`] or this function uses binary
 /// STL; use [`save_stl_with_encoding`] to request ASCII STL.
 ///
-/// The write is atomic: bytes go to a uniquely named sibling temporary file
-/// created without following pre-existing paths, and are renamed into place
-/// only after the full write succeeds. On failure the temporary file is
-/// removed and any existing target file is preserved.
+/// The write goes to a uniquely named sibling temporary file created without
+/// following pre-existing paths, and is renamed into place only after the full
+/// write succeeds. On Unix the rename is atomic. On Windows the existing
+/// target is moved to a unique backup sibling first and restored if installing
+/// the new file fails; this fallback is process-error-safe but not
+/// crash-atomic, and an abrupt termination between the two renames leaves the
+/// previous output at that hidden backup sibling. On failure the temporary
+/// file is removed and any existing target file is preserved.
 ///
 /// # Errors
 ///
