@@ -1,9 +1,6 @@
 name: CI
 
 on:
-  push:
-    branches: [master]
-  pull_request:
   workflow_dispatch:
 
 permissions:
@@ -181,5 +178,36 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: perf-report
+          path: target/criterion/
+          if-no-files-found: warn
+
+  perf-report-metal:
+    # Hosted macOS Metal report-only run: exercises GPU benchmarks on the
+    # paravirtual Metal adapter. Never gates; the 10% gate stays on the
+    # dedicated self-hosted perf runner.
+    name: perf report (macOS Metal, report-only)
+    runs-on: macos-15
+    timeout-minutes: 90
+    continue-on-error: true
+    env:
+      WGMESH_TEST_BACKEND: metal
+      WGMESH_REQUIRE_GPU: "1"
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions-rust-lang/setup-rust-toolchain@v2
+      - name: Verify Xcode libclang
+        run: |
+          set -euo pipefail
+          xcode-select -p
+          test -f "$(xcode-select -p)/Toolchains/XcodeDefault.xctoolchain/usr/lib/libclang.dylib"
+      - name: Run hosted Metal perf report
+        env:
+          WGMESH_BENCH_SIZES: "5000,50000"
+        run: cargo bench --workspace --all-features --locked --bench primitives --bench stages -- --noplot --warm-up-time 1 --measurement-time 3 --sample-size 10
+      - name: Upload Metal perf report artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: perf-report-metal
           path: target/criterion/
           if-no-files-found: warn

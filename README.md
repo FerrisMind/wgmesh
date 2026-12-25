@@ -323,17 +323,21 @@ bash scripts/ci/perf_gate.sh record
 bash scripts/ci/perf_gate.sh compare
 ```
 
-Policy: the hosted CI `perf-report` job is **report-only**
-(`continue-on-error: true`, reduced sizes `5000,50000`, artifact
-`perf-report`). The 10% gate runs only in `.github/workflows/perf-stable.yml`
-on a dedicated stable self-hosted runner guarded by
-`vars.WGMESH_PERF_RUNNER != ''`; it is `workflow_dispatch` only with a `mode`
-input of `record` or `compare`. The job sets `CRITERION_HOME` and
-`PERF_CRITERION_ROOT` to `${{ github.workspace }}/../wgmesh-perf-criterion` (a
-sibling of the checkout, so checkout cleaning does not remove the stored
+Policy: the hosted CI `perf-report` job (Ubuntu CPU) and `perf-report-metal`
+job (macOS arm64 paravirtual Metal GPU) are **report-only**
+(`continue-on-error: true`, reduced sizes `5000,50000`, artifacts
+`perf-report` and `perf-report-metal`). The Metal job selects
+`WGMESH_TEST_BACKEND=metal` with `WGMESH_REQUIRE_GPU=1` so a missing adapter
+fails instead of skipping. The 10% gate runs only in
+`.github/workflows/perf-stable.yml` on a dedicated stable self-hosted runner
+guarded by `vars.WGMESH_PERF_RUNNER != ''`; it is `workflow_dispatch` only
+with a `mode` input of `record` or `compare`. The job sets `CRITERION_HOME`
+and `PERF_CRITERION_ROOT` to `${{ github.workspace }}/../wgmesh-perf-criterion`
+(a sibling of the checkout, so checkout cleaning does not remove the stored
 baseline) and sets `WGMESH_REQUIRE_GPU=1` so a missing adapter fails instead
 of silently skipping GPU benchmarks. Do not gate GPU benchmarks on software
-adapters (WARP/lavapipe); compare only compatible environments.
+or paravirtual adapters (WARP/lavapipe/paravirtual Metal); compare only
+compatible environments.
 
 ## Coverage
 
@@ -382,13 +386,14 @@ artifact.
 
 ## CI and backend matrix
 
-Workflows live under `.github/workflows/` and are triggered on pushes to
-`master`, pull requests and manual dispatch unless noted.
+Workflows live under `.github/workflows/` and are **manual-only**
+(`workflow_dispatch`); pushes and pull requests do not start CI.
 
 - `.github/workflows/ci.yml`: `fmt`, `clippy`, `docs` (rustdoc with
   `-D warnings` plus doctests), `feature-matrix`, `hygiene`, `bench` (compile
-  plus smoke), `coverage` (Ubuntu lavapipe, artifact) and `perf-report`
-  (report-only, artifact).
+  plus smoke), `coverage` (Ubuntu lavapipe, artifact), `perf-report`
+  (Ubuntu CPU report-only, artifact) and `perf-report-metal` (macOS Metal
+  report-only, artifact).
 - `.github/workflows/backend-matrix.yml`: CPU matrix and GPU matrix.
 - `.github/workflows/perf-stable.yml`: `workflow_dispatch` only, input `mode`
   (`record` or `compare`), job guarded by
@@ -404,7 +409,7 @@ Hosted GPU cells use software or virtual adapters and are labeled
 | `cpu` | `windows-2025`, `ubuntu-24.04`, `macos-15` | CPU | Hosted | `run_cpu_matrix.sh` then `api_contract`; sets `WGMESH_TEST_BACKEND=none` so GPU-dependent tests explicitly skip even when a software adapter exists; Windows sets `WGMESH_XATLAS_STRICT_GAZEBO=1` |
 | `windows-vulkan-lavapipe` | `windows-2025` | Vulkan / `llvmpipe` | Hosted software/fallback | Vulkan runtime and lavapipe installed; strict gazebo |
 | `linux-lavapipe` | `ubuntu-24.04` | Vulkan / `llvmpipe` | Hosted software/fallback | Mesa lavapipe; same environment as coverage |
-| `macos-metal` | `macos-15` | Metal, no adapter filter | Hosted, fail-closed | Hosted arm64 is expected to expose a paravirtual Metal device, but this is unverified until the first CI run; the job fails closed (no `continue-on-error`) if no adapter is available or tests fail |
+| `macos-metal` | `macos-15` | Metal, no adapter filter | Hosted, fail-closed | Hosted arm64 exposes a paravirtual Metal device (`Apple Paravirtual device`); the job fails closed (no `continue-on-error`) if no adapter is available or tests fail |
 | `hardware-windows` | `${{ vars.WGMESH_GPU_WINDOWS_RUNNER }}` | DX12 and Vulkan matrix, adapter empty | Optional self-hosted | `if: vars.WGMESH_GPU_WINDOWS_RUNNER != ''`; strict gazebo |
 | `hardware-linux` | `${{ vars.WGMESH_GPU_LINUX_RUNNER }}` | Vulkan, adapter empty | Optional self-hosted | `if: vars.WGMESH_GPU_LINUX_RUNNER != ''` |
 | `hardware-macos` | `${{ vars.WGMESH_GPU_MACOS_RUNNER }}` | Metal, adapter empty | Optional self-hosted | `if: vars.WGMESH_GPU_MACOS_RUNNER != ''` |
