@@ -2,3 +2,6 @@
 **/*.rs.bk
 .DS_Store
 AGENTS.md
+
+# Local worktrees for parallel task work (merged and removed when work finishes)
+.worktrees/
