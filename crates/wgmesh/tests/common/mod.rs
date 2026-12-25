@@ -29,6 +29,21 @@ pub fn require_flag(name: &str) -> bool {
     })
 }
 
+/// Returns the per-operation elapsed limit for a GPU adapter.
+///
+/// Software rasterizers (Mesa llvmpipe, WARP, SwiftShader) are validated for
+/// exact output but are orders of magnitude slower than hardware, so they get
+/// a wider timeout. Hardware adapters keep the tighter regression bound.
+pub fn gpu_elapsed_limit(adapter: &str) -> std::time::Duration {
+    let adapter = adapter.to_ascii_lowercase();
+    let software = ["llvmpipe", "swiftshader", "basic render driver", "software"];
+    if software.iter().any(|needle| adapter.contains(needle)) {
+        std::time::Duration::from_secs(600)
+    } else {
+        std::time::Duration::from_secs(120)
+    }
+}
+
 /// Environment variable selecting the test backend mask.
 pub const TEST_BACKEND_ENV: &str = "WGMESH_TEST_BACKEND";
 /// Environment variable selecting an adapter-name substring.

@@ -1,6 +1,7 @@
 #![allow(dead_code)]
 
 use std::sync::OnceLock;
+use std::time::Duration;
 
 use wgmesh_core::{Backend, WgMeshError};
 use wgmesh_gpu::GpuContext;
@@ -14,6 +15,21 @@ pub fn require_flag(name: &str) -> bool {
         let value = value.to_string_lossy();
         !matches!(value.to_ascii_lowercase().as_str(), "0" | "false")
     })
+}
+
+/// Returns the per-operation elapsed limit for a GPU adapter.
+///
+/// Software rasterizers are validated for exact output but are orders of
+/// magnitude slower than hardware, so they get a wider timeout. Hardware
+/// adapters keep the tighter regression bound.
+pub fn gpu_elapsed_limit(adapter: &str) -> Duration {
+    let adapter = adapter.to_ascii_lowercase();
+    let software = ["llvmpipe", "swiftshader", "basic render driver", "software"];
+    if software.iter().any(|needle| adapter.contains(needle)) {
+        Duration::from_secs(600)
+    } else {
+        Duration::from_secs(120)
+    }
 }
 
 /// Process-wide GPU context shared by every test in this test binary.

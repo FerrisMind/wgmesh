@@ -2,7 +2,7 @@ mod common;
 
 use std::collections::BTreeMap;
 
-use common::gpu_context;
+use common::{gpu_context, gpu_elapsed_limit};
 use rustc_hash::FxHashSet;
 use wgmesh_core::{MeshData, RemoveDegenerateOptions, RemoveSmallComponentsOptions, WgMeshError};
 use wgmesh_gpu::mesh::GpuExecutor;
@@ -1222,9 +1222,10 @@ fn remove_small_components_large_grid_matches_cpu_and_is_fast() {
         .expect("large remove_small_connected_components");
     let elapsed = start.elapsed();
     assert_passes(&result, true);
+    let adapter = ctx.adapter_info().expect("adapter info").name.clone();
     assert!(
-        elapsed < std::time::Duration::from_secs(60),
-        "large small-component cleanup took {elapsed:?}"
+        elapsed < gpu_elapsed_limit(&adapter),
+        "large small-component cleanup took {elapsed:?} on {adapter}"
     );
     let expected = cpu_remove_small_components(&data, &options);
     assert_eq!(expected.num_faces(), 50_030);

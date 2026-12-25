@@ -1,10 +1,8 @@
 mod common;
 
-use std::time::Duration;
-
 use common::{
-    assert_caches, assert_valid_mesh, auto_gpu_context, cpu_ctx, cube, gpu_context, grid,
-    mesh_from, populate_caches, square, tetra, torus,
+    assert_caches, assert_valid_mesh, auto_gpu_context, cpu_ctx, cube, gpu_context,
+    gpu_elapsed_limit, grid, mesh_from, populate_caches, square, tetra, torus,
 };
 use wgmesh::{
     AdapterPreference, Backend, FillHolesOptions, Geometry, GpuContext, Mesh, MeshData, OpStats,
@@ -54,10 +52,10 @@ fn assert_gpu_stats(ctx: &GpuContext, stats: &OpStats, label: &str, expect_work:
             stats.stages()
         );
     }
-    // Matches parity_common's GPU operation bound and tolerates the
-    // instrumentation overhead of coverage builds.
+    // Matches parity_common's GPU operation bound, tolerating coverage
+    // instrumentation and slow software adapters.
     assert!(
-        stats.elapsed() <= Duration::from_secs(120),
+        stats.elapsed() <= gpu_elapsed_limit(&expected_adapter),
         "{label}: elapsed {:?}",
         stats.elapsed()
     );

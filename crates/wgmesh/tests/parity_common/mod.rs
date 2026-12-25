@@ -1101,7 +1101,7 @@ pub fn assert_gpu_stats(ctx: &GpuContext, stats: &OpStats, label: &str, expect_w
         );
     }
     assert!(
-        stats.elapsed() <= std::time::Duration::from_secs(120),
+        stats.elapsed() <= common::gpu_elapsed_limit(&expected_adapter),
         "{label}: elapsed {:?}",
         stats.elapsed()
     );

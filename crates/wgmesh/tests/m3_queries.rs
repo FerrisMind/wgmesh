@@ -1,8 +1,8 @@
 mod common;
 
 use common::{
-    assert_caches, auto_gpu_context, cpu_ctx, cube, gpu_context, mesh_from, populate_caches, tetra,
-    torus,
+    assert_caches, auto_gpu_context, cpu_ctx, cube, gpu_context, gpu_elapsed_limit, mesh_from,
+    populate_caches, tetra, torus,
 };
 use wgmesh::{
     Backend, DistanceOptions, DistanceResult, GpuContext, Mesh, MeshData, RayTraceResult,
@@ -62,7 +62,7 @@ fn assert_gpu_stats(ctx: &GpuContext, stats: &wgmesh::OpStats, label: &str, expe
         );
     }
     assert!(
-        stats.elapsed() <= std::time::Duration::from_secs(120),
+        stats.elapsed() <= gpu_elapsed_limit(&adapter),
         "{label}: elapsed {:?}",
         stats.elapsed()
     );
