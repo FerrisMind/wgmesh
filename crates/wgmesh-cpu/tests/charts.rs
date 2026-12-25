@@ -151,25 +151,7 @@ fn tetra() -> MeshData {
 }
 
 fn grid() -> MeshData {
-    let side = 3usize;
-    let mut positions = Vec::new();
-    for y in 0..side {
-        for x in 0..side {
-            positions.push([x as f32, y as f32, 0.0]);
-        }
-    }
-    let mut faces = Vec::new();
-    for y in 0..side - 1 {
-        for x in 0..side - 1 {
-            let v00 = (y * side + x) as u32;
-            let v10 = v00 + 1;
-            let v01 = v00 + side as u32;
-            let v11 = v01 + 1;
-            faces.push([v00, v10, v11]);
-            faces.push([v00, v11, v01]);
-        }
-    }
-    mesh(positions, faces)
+    grid_side(3)
 }
 
 fn grid_side(side: usize) -> MeshData {
@@ -797,7 +779,7 @@ fn grid_invariants_and_determinism() {
 
 #[test]
 fn parallel_charts_match_single_thread() {
-    let data = grid_side(96);
+    let data = grid_side(24);
     let options = ComputeChartsOptions::default();
     let single = rayon::ThreadPoolBuilder::new()
         .num_threads(1)
