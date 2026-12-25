@@ -276,15 +276,16 @@ fn default_chart_stage_count_is_bounded() {
     let face_count = result.charts().num_faces();
     let stages = passes.stages() as usize;
     let dispatches = passes.dispatches() as usize;
-    // One submit per readback: five fixed batches (G0, G4, G6, G8, G10), one per
-    // refine iteration (each of the outer iterations runs the full refine loop),
-    // at most three per collapse iteration and at most one per DSU iteration.
-    // Collapse and DSU each shrink a strictly decreasing count, so neither can
-    // exceed face_count iterations. The cube's shared connectivity/geometry
-    // builders record 20 stages. Without batching the cube's refine loop alone
-    // submits 10 stages per iteration; the bound includes the 20 build stages.
+    // One submit per readback. Fixed batches are G0, G6, G8, G9 and G10 (the
+    // final mesh batch). Each outer iteration runs the full refine loop (one
+    // submit per iteration). A collapse iteration that continues submits
+    // header, body, tail and remap (4); each DSU iteration submits at most 1.
+    // Collapse and DSU each shrink a strictly decreasing count, so each has at
+    // most face_count iterations. The cube's shared connectivity/geometry
+    // builders record 20 stages. Unbatched, a refine iteration records 9
+    // stages; the bound includes the 20 build stages.
     const BUILD_STAGES: usize = 20;
-    let bound = BUILD_STAGES + 5 + refine + 4 * face_count;
+    let bound = BUILD_STAGES + 5 + refine + 5 * face_count;
     assert!(
         stages <= bound,
         "chart stages {stages} exceed bound {bound}: {passes:?}"

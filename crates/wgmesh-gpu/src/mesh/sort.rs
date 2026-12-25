@@ -531,12 +531,7 @@ pub(crate) fn stable_sort_pairs_lex_u32_gpu(
 
     match result {
         Ok(()) => {
-            passes
-                .record(1)
-                .record(STABLE_SORT_U32_DISPATCHES)
-                .record(1)
-                .record(STABLE_SORT_U32_DISPATCHES)
-                .record(1);
+            passes.record(STABLE_SORT_LEX_U32_DISPATCHES);
             let mut iter = tracked.into_iter();
             let hi = iter
                 .next()

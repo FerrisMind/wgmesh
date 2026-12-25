@@ -295,7 +295,7 @@ fn gpu_lex_sort_is_stable_and_matches_cpu_oracle() {
         assert_eq!(actual_hi, expected_hi, "count {count} hi");
         assert_eq!(actual_lo, expected_lo, "count {count} lo");
         assert_eq!(actual_payload, expected_payload, "count {count} payload");
-        assert_eq!(passes.stages(), 5, "count {count} stages");
+        assert_eq!(passes.stages(), 1, "count {count} stages");
         assert_eq!(passes.dispatches(), 43, "count {count} dispatches");
     }
 }
