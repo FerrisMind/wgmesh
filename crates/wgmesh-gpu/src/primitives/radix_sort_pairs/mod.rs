@@ -41,7 +41,7 @@ fn shift_for_pass(pass: u32) -> u32 {
 /// Byte size of the bin-major `hist` and `hist_offsets` buffers for `n` pairs.
 ///
 /// Each buffer holds one `u32` per `(bin, block)` slot: `blocks * RADIX_BINS * 4` bytes.
-pub(crate) fn hist_bytes_for(n: u32) -> u64 {
+fn hist_bytes_for(n: u32) -> u64 {
     let blocks = workgroup_count(n);
     u64::from(blocks) * u64::from(RADIX_BINS) * 4
 }
