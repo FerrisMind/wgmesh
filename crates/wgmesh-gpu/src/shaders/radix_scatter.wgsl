@@ -48,7 +48,7 @@ fn main(@builtin(global_invocation_id) global_id: vec3<u32>,
             }
             i = i + 1u;
         }
-        let pos = hist_offsets[block * 256u + d] + rank;
+        let pos = hist_offsets[d * params.blocks + block] + rank;
         keys_out[pos] = k;
         values_out[pos] = values_in[gid];
     }

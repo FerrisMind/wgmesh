@@ -1109,18 +1109,18 @@ fn cleanup_ops_record_exact_pass_stats_on_empty_and_shortcuts() {
     let result = executor
         .remove_duplicate_faces(&gpu_square)
         .expect("square remove_duplicate_faces");
-    assert_exact_passes(&result, 15, 76);
+    assert_exact_passes(&result, 15, 64);
     let result = executor
         .remove_non_manifold_faces(&gpu_square)
         .expect("square remove_non_manifold_faces");
-    assert_exact_passes(&result, 33, 106);
+    assert_exact_passes(&result, 33, 94);
     let result = executor
         .remove_small_connected_components(
             &gpu_square,
             &RemoveSmallComponentsOptions::default().with_min_area(0.01),
         )
         .expect("square remove_small_connected_components");
-    assert_exact_passes(&result, 95, 281);
+    assert_exact_passes(&result, 95, 249);
 
     let tri = triangle();
     let gpu_tri = executor.upload(&tri).expect("upload triangle");
@@ -1131,7 +1131,7 @@ fn cleanup_ops_record_exact_pass_stats_on_empty_and_shortcuts() {
     let result = executor
         .remove_duplicate_faces(&gpu_tri)
         .expect("triangle remove_duplicate_faces");
-    assert_exact_passes(&result, 15, 76);
+    assert_exact_passes(&result, 15, 64);
 }
 
 fn large_grid_with_components() -> MeshData {

@@ -437,7 +437,7 @@ fn build_accepts_cube_and_records_gpu_work() {
     assert_eq!(bvh.aabb(), [[0.0, 0.0, 0.0], [1.0, 1.0, 1.0]]);
     let stats = bvh.build_stats();
     assert!(stats.stages() >= 7, "stats {stats:?}");
-    assert!(stats.dispatches() >= 26, "stats {stats:?}");
+    assert!(stats.dispatches() >= 24, "stats {stats:?}");
 }
 
 #[test]

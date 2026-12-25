@@ -1,6 +1,6 @@
 //! Stable least-significant-digit radix sort of `(key, value)` pairs by `u32` key.
 //!
-//! Four 8-bit passes each encode five dispatches (histogram, bin reduction, bin scan, per-block
+//! Four 8-bit passes each encode four dispatches (histogram, per-bin reduction, per-bin block
 //! prefix, scatter) into one command encoder. Pass 0 reads the caller input and writes `keys_b`,
 //! pass 1 writes `keys_a`, pass 2 writes `keys_b` and pass 3 writes `keys_a`, so the sorted
 //! result always lands in `keys_a`/`values_a`.
@@ -15,7 +15,6 @@ use crate::{BindingSpec, BufferKind, BufferPool, GpuContext, PipelineCache};
 
 const RADIX_HIST_WGSL: &str = include_str!("../../shaders/radix_hist.wgsl");
 const RADIX_REDUCE_BINS_WGSL: &str = include_str!("../../shaders/radix_reduce_bins.wgsl");
-const RADIX_SCAN_BINS_WGSL: &str = include_str!("../../shaders/radix_scan_bins.wgsl");
 const RADIX_BLOCK_PREFIX_WGSL: &str = include_str!("../../shaders/radix_block_prefix.wgsl");
 const RADIX_SCATTER_WGSL: &str = include_str!("../../shaders/radix_scatter.wgsl");
 
@@ -23,8 +22,6 @@ const RADIX_SCATTER_WGSL: &str = include_str!("../../shaders/radix_scatter.wgsl"
 const RADIX_PASSES: u32 = 4;
 /// Number of bins in one radix digit.
 const RADIX_BINS: u32 = 256;
-/// Workgroups needed to cover all bins in reduce/scan/prefix dispatches.
-const BIN_BLOCKS: u32 = RADIX_BINS / super::WORKGROUP_SIZE;
 
 /// Uniform control block shared by all radix sort shaders.
 #[repr(C)]
@@ -39,6 +36,14 @@ pub(crate) struct RadixParams {
 /// Bit shift of the 8-bit digit processed by `pass`.
 fn shift_for_pass(pass: u32) -> u32 {
     pass * 8
+}
+
+/// Byte size of the bin-major `hist` and `hist_offsets` buffers for `n` pairs.
+///
+/// Each buffer holds one `u32` per `(bin, block)` slot: `blocks * RADIX_BINS * 4` bytes.
+pub(crate) fn hist_bytes_for(n: u32) -> u64 {
+    let blocks = workgroup_count(n);
+    u64::from(blocks) * u64::from(RADIX_BINS) * 4
 }
 
 /// Ping-pong scratch for one radix sort; results land in `keys_a`/`values_a`.
@@ -64,7 +69,8 @@ impl RadixScratch {
         let blocks = workgroup_count(n);
         let item_bytes = u64::from(n) * 4;
         let bin_bytes = u64::from(RADIX_BINS) * 4;
-        let hist_bytes = u64::from(blocks) * u64::from(RADIX_BINS) * 4;
+        // Bin-major rows: hist[bin * blocks + block] and hist_offsets[bin * blocks + block].
+        let hist_bytes = hist_bytes_for(n);
 
         let mut tracked: Vec<(BufferKind, wgpu::Buffer)> = Vec::new();
         let result = (|| -> Result<Self> {
@@ -329,19 +335,12 @@ pub(crate) fn encode_radix_sort_pairs_in_pass_to(
     let reduce_layout = cache.bind_group_layout(&reduce_specs)?;
     let reduce_pipeline = cache.compute_pipeline(RADIX_REDUCE_BINS_WGSL, "main", &reduce_specs)?;
 
-    let scan_specs = [
-        BindingSpec::uniform(0),
-        BindingSpec::storage_read_only(1),
-        BindingSpec::storage(2),
-    ];
-    let scan_layout = cache.bind_group_layout(&scan_specs)?;
-    let scan_pipeline = cache.compute_pipeline(RADIX_SCAN_BINS_WGSL, "main", &scan_specs)?;
-
     let prefix_specs = [
         BindingSpec::uniform(0),
         BindingSpec::storage_read_only(1),
         BindingSpec::storage_read_only(2),
         BindingSpec::storage(3),
+        BindingSpec::storage(4),
     ];
     let prefix_layout = cache.bind_group_layout(&prefix_specs)?;
     let prefix_pipeline = cache.compute_pipeline(RADIX_BLOCK_PREFIX_WGSL, "main", &prefix_specs)?;
@@ -395,16 +394,6 @@ pub(crate) fn encode_radix_sort_pairs_in_pass_to(
                 (2, scratch.bin_totals.as_entire_binding()),
             ],
         )?;
-        let scan_group = create_bind_group(
-            device,
-            "wgmesh-radix-scan-bins",
-            &scan_layout,
-            &[
-                (0, params.as_entire_binding()),
-                (1, scratch.bin_totals.as_entire_binding()),
-                (2, scratch.bin_offsets.as_entire_binding()),
-            ],
-        )?;
         let prefix_group = create_bind_group(
             device,
             "wgmesh-radix-block-prefix",
@@ -412,8 +401,9 @@ pub(crate) fn encode_radix_sort_pairs_in_pass_to(
             &[
                 (0, params.as_entire_binding()),
                 (1, scratch.hist.as_entire_binding()),
-                (2, scratch.bin_offsets.as_entire_binding()),
-                (3, scratch.hist_offsets.as_entire_binding()),
+                (2, scratch.bin_totals.as_entire_binding()),
+                (3, scratch.bin_offsets.as_entire_binding()),
+                (4, scratch.hist_offsets.as_entire_binding()),
             ],
         )?;
         let scatter_group = create_bind_group(
@@ -435,13 +425,10 @@ pub(crate) fn encode_radix_sort_pairs_in_pass_to(
         compute.dispatch_workgroups(blocks, 1, 1);
         compute.set_pipeline(&reduce_pipeline);
         compute.set_bind_group(0, &reduce_group, &[]);
-        compute.dispatch_workgroups(BIN_BLOCKS, 1, 1);
-        compute.set_pipeline(&scan_pipeline);
-        compute.set_bind_group(0, &scan_group, &[]);
-        compute.dispatch_workgroups(1, 1, 1);
+        compute.dispatch_workgroups(RADIX_BINS, 1, 1);
         compute.set_pipeline(&prefix_pipeline);
         compute.set_bind_group(0, &prefix_group, &[]);
-        compute.dispatch_workgroups(BIN_BLOCKS, 1, 1);
+        compute.dispatch_workgroups(RADIX_BINS, 1, 1);
         compute.set_pipeline(&scatter_pipeline);
         compute.set_bind_group(0, &scatter_group, &[]);
         compute.dispatch_workgroups(blocks, 1, 1);

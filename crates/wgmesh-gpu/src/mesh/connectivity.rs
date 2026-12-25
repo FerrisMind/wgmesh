@@ -573,7 +573,7 @@ fn encode_edge_lex_sort(
     {
         // Pass 1 sorts by max (low word) carrying original slot ids.
         encode_radix_sort_pairs_in_pass(ctx, cache, pass, raw_max, slot_ids, scratch)?;
-        passes.record(4 * 5);
+        passes.record(4 * 4);
         // Gather min keys in max-sorted order.
         let params = EdgeParams {
             n,
@@ -617,7 +617,7 @@ fn encode_edge_lex_sort(
             final_order,
             scratch,
         )?;
-        passes.record(4 * 5);
+        passes.record(4 * 4);
         // Gather sorted max keys using the final order.
         let params_buf = temps.uniform(pool, &params)?;
         let blocks = validate_blocks(ctx, n, "edge gather")?;
@@ -1082,7 +1082,7 @@ pub(crate) fn build_vert2face(
                 &indices,
                 &mut radix_scratch,
             )?;
-            passes.record(4 * 5);
+            passes.record(4 * 4);
         }
         submit_encoder(device, queue, encoder)?;
         Ok(())
@@ -1285,7 +1285,7 @@ pub(crate) fn build_vert2edge(
         )?;
 
         encode_radix_sort_pairs(ctx, cache, &mut encoder, &keys, &values, &mut radix_scratch)?;
-        passes.record(4 * 5);
+        passes.record(4 * 4);
         encoder.copy_buffer_to_buffer(
             &radix_scratch.values_a,
             0,
@@ -1504,7 +1504,7 @@ pub(crate) fn build_edge_adjacency(
             &slot_faces,
             &mut radix_scratch,
         )?;
-        passes.record(4 * 5);
+        passes.record(4 * 4);
         encoder.copy_buffer_to_buffer(
             &radix_scratch.values_a,
             0,
@@ -2003,7 +2003,7 @@ pub(crate) fn build_vertex_adjacency(
         )?;
 
         encode_radix_sort_pairs(ctx, cache, &mut encoder, &keys, &values, &mut radix_scratch)?;
-        passes.record(4 * 5);
+        passes.record(4 * 4);
         encoder.copy_buffer_to_buffer(
             &radix_scratch.values_a,
             0,
@@ -2801,7 +2801,7 @@ pub(crate) fn build_boundary_loops(
             &sort_values,
             &mut radix_scratch,
         )?;
-        passes.record(4 * 5);
+        passes.record(4 * 4);
 
         let blocks = validate_blocks(ctx, max_slots, "loop sort mask")?;
         let params = temps.uniform(

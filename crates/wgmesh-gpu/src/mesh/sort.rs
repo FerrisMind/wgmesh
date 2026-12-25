@@ -256,7 +256,7 @@ pub(crate) fn stable_sort_pairs_u32_gpu(
 
     match result {
         Ok(()) => {
-            passes.record(4 * 5);
+            passes.record(4 * 4);
             let mut iter = tracked.into_iter();
             let keys = iter
                 .next()
@@ -423,9 +423,9 @@ pub(crate) fn stable_sort_pairs_lex_u32_gpu(
         Ok(()) => {
             passes
                 .record(1)
-                .record(4 * 5)
+                .record(4 * 4)
                 .record(1)
-                .record(4 * 5)
+                .record(4 * 4)
                 .record(1);
             let mut iter = tracked.into_iter();
             let hi = iter
