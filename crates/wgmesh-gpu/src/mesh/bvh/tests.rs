@@ -4,7 +4,7 @@ use crate::mesh::sort::{
     GpuSortedLexPairs, GpuSortedPairs, stable_sort_pairs_lex_u32_gpu, stable_sort_pairs_u32_gpu,
 };
 use crate::mesh::storage::PassStats;
-use crate::test_gpu::shared_gpu_context;
+use crate::tests::gpu::shared_gpu_context;
 use crate::{BufferKind, BufferPool, GpuContext, PipelineCache};
 use wgmesh_core::{Backend, WgMeshError};
 

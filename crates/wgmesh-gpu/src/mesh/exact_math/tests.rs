@@ -12,7 +12,7 @@ use wgmesh_core::cu_math::rsqrtf;
 use super::exact_math_source;
 use crate::{BindingSpec, BufferPool, GpuContext, PipelineCache};
 
-use crate::test_gpu::shared_gpu_context;
+use crate::tests::gpu::shared_gpu_context;
 
 const PROBE_ENTRY: &str = r#"
 struct XmProbeParams {

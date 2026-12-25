@@ -7,7 +7,7 @@ fn main() {}
 
 #[test]
 fn shader_key_is_content_addressed() {
-    let Some(ctx) = crate::test_gpu::shared_gpu_context() else {
+    let Some(ctx) = crate::tests::gpu::shared_gpu_context() else {
         return;
     };
     let mut cache = PipelineCache::new(ctx.device().expect("shared GPU context has a device"));
@@ -70,7 +70,7 @@ fn pipeline_key_depends_on_source_entry_point_and_layout() {
 
 #[test]
 fn layout_cache_reuses_layouts_and_clear_resets_state() {
-    let Some(ctx) = crate::test_gpu::shared_gpu_context() else {
+    let Some(ctx) = crate::tests::gpu::shared_gpu_context() else {
         return;
     };
     let mut cache = PipelineCache::new(ctx.device().expect("shared GPU context has a device"));

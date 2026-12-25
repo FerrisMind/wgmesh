@@ -1,7 +1,7 @@
 use super::*;
 use crate::mesh::GpuMeshData;
 use crate::mesh::connectivity::build_vert2face;
-use crate::test_gpu::shared_gpu_context;
+use crate::tests::gpu::shared_gpu_context;
 use wgmesh_core::cu_math::rsqrtf;
 use wgmesh_core::{MeshData, WgMeshError};
 

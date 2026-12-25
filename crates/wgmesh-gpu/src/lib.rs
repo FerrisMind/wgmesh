@@ -31,7 +31,7 @@ pub mod pipeline_cache;
 pub mod primitives;
 
 #[cfg(test)]
-mod test_gpu;
+mod tests;
 
 pub use buffer_pool::{BufferKind, BufferPool};
 pub use context::GpuContext;

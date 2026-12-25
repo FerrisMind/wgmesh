@@ -18,7 +18,7 @@ fn assert_send_sync_debug<T: Send + Sync + std::fmt::Debug>() {}
 /// Returns a device from the shared GPU context, skipping when no adapter is
 /// available. Panics when `WGMESH_REQUIRE_GPU` is enabled and no GPU exists.
 fn gpu_device() -> Option<wgpu::Device> {
-    let ctx = crate::test_gpu::shared_gpu_context()?;
+    let ctx = crate::tests::gpu::shared_gpu_context()?;
     Some(
         ctx.device()
             .expect("shared GPU context has a device")

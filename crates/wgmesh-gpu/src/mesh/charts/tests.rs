@@ -5,7 +5,7 @@ use wgmesh_core::{ChartData, ComputeChartsOptions, MeshData, WgMeshError, cu_mat
 use super::preflight_chart_shape;
 use crate::mesh::charts::GpuChartsResult;
 use crate::mesh::{GpuExecutor, GpuMeshData, PassStats};
-use crate::test_gpu::shared_gpu_context;
+use crate::tests::gpu::shared_gpu_context;
 use crate::{BindingSpec, BufferKind, BufferPool, GpuContext, PipelineCache};
 
 fn mesh(positions: Vec<[f32; 3]>, faces: Vec<[u32; 3]>) -> MeshData {

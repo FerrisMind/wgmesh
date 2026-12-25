@@ -1,6 +1,6 @@
 use super::*;
 use crate::mesh::GpuMeshData;
-use crate::test_gpu::shared_gpu_context;
+use crate::tests::gpu::shared_gpu_context;
 use wgmesh_core::{MeshData, WgMeshError};
 
 fn gpu_context() -> Option<GpuContext> {

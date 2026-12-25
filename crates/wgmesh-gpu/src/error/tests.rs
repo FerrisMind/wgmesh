@@ -2,7 +2,7 @@ use std::fmt;
 
 use super::*;
 use crate::BufferPool;
-use crate::test_gpu::shared_gpu_context;
+use crate::tests::gpu::shared_gpu_context;
 
 #[derive(Debug)]
 struct MockDeviceError;

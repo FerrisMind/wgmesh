@@ -280,6 +280,10 @@ impl<'a> MeshBvh<'a> {
     /// and therefore not representable, `unsigned_distance` saturates at
     /// `f32::MAX`; the fallible distance APIs report that case as
     /// [`WgMeshError::InvalidInput`] instead.
+    ///
+    /// # Panics
+    ///
+    /// Panics when `point` contains a non-finite component.
     pub fn closest_point(&self, point: [f32; 3]) -> ClosestPoint {
         let mut stack = Vec::with_capacity(64);
         self.query(point, None, &mut stack)
@@ -290,6 +294,10 @@ impl<'a> MeshBvh<'a> {
     /// Batched [`Self::closest_point`]: one result per input point, in input
     /// order. Every point must satisfy the same finite-input contract and
     /// extreme-coordinate saturation rule.
+    ///
+    /// # Panics
+    ///
+    /// Panics when any point contains a non-finite component.
     pub fn closest_points(&self, points: &[[f32; 3]]) -> Vec<ClosestPoint> {
         let mut stack = Vec::with_capacity(64);
         points
@@ -313,6 +321,11 @@ impl<'a> MeshBvh<'a> {
     /// `max_distance` must be finite and non-negative; points must be finite.
     /// The cutoff and extreme finite coordinates are compared in f64, so a
     /// cutoff at or near `f32::MAX` remains meaningful.
+    ///
+    /// # Panics
+    ///
+    /// Panics when `max_distance` is negative or non-finite, or when any point
+    /// contains a non-finite component.
     pub fn closest_points_within(
         &self,
         points: &[[f32; 3]],

@@ -117,6 +117,33 @@ fn info_text_mode_reports_fields() {
     assert!(text.contains("backend: cpu"), "{text}");
     assert!(text.contains("requested_backend: cpu"), "{text}");
     assert!(text.contains("adapter: none"), "{text}");
+    assert!(text.contains("wgpu_backend: none"), "{text}");
+}
+
+#[test]
+fn info_json_diagnostic_fields_have_contract_types() {
+    let output = run(&[
+        "info",
+        &fixture("triangle.obj"),
+        "--backend",
+        "cpu",
+        "--json",
+    ]);
+    assert!(output.status.success(), "stderr: {}", stderr(&output));
+    let report = parse_json(&output);
+    let object = report.as_object().expect("info report is a JSON object");
+    for key in ["backend", "requested_backend", "adapter", "wgpu_backend"] {
+        assert!(
+            object.contains_key(key),
+            "missing diagnostic field {key}: {report}"
+        );
+    }
+    assert!(report["backend"].is_string(), "{report}");
+    assert!(report["requested_backend"].is_string(), "{report}");
+    assert_eq!(report["backend"], "cpu");
+    assert_eq!(report["requested_backend"], "cpu");
+    assert!(report["adapter"].is_null(), "{report}");
+    assert!(report["wgpu_backend"].is_null(), "{report}");
 }
 
 #[test]
@@ -180,6 +207,13 @@ fn info_verbose_keeps_json_stdout_clean() {
     );
 }
 
+/// GPU diagnostic contract. Fail-closed: if the CLI reports a missing adapter
+/// while `WGMESH_REQUIRE_GPU` is enabled, the test panics instead of skipping.
+///
+/// The CLI always resolves GPU contexts through `wgpu::Backends::PRIMARY` and
+/// exposes no backend mask flag, so this test cannot force DX12 versus Vulkan;
+/// the backend matrix uses the testkit `WGMESH_TEST_BACKEND`/
+/// `WGMESH_TEST_ADAPTER` selectors instead.
 #[test]
 fn info_gpu_backend_smoke() {
     let output = run(&["info", &fixture("tetra.obj"), "--backend", "gpu", "--json"]);
@@ -206,7 +240,19 @@ fn info_gpu_backend_smoke() {
     assert_eq!(report["faces"], 4);
     assert_eq!(report["backend"], "gpu");
     assert_eq!(report["requested_backend"], "gpu");
-    assert!(report["adapter"].is_string(), "{report}");
-    assert!(report["wgpu_backend"].is_string(), "{report}");
+    let adapter = report["adapter"]
+        .as_str()
+        .unwrap_or_else(|| panic!("GPU adapter must be a string: {report}"));
+    assert!(
+        !adapter.is_empty(),
+        "GPU adapter must be non-empty: {report}"
+    );
+    let wgpu_backend = report["wgpu_backend"]
+        .as_str()
+        .unwrap_or_else(|| panic!("GPU wgpu_backend must be a string: {report}"));
+    assert!(
+        !wgpu_backend.is_empty(),
+        "GPU wgpu_backend must be non-empty: {report}"
+    );
     assert_eq!(report["euler_characteristic"], 2);
 }

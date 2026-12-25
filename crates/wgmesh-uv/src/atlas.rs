@@ -519,11 +519,32 @@ fn xatlas_accepts_face(vertices: &[[f32; 3]], faces: &[u32], face: u32) -> bool 
 /// unwrap. It is only used as the reported `atlas_size` when no cluster has an
 /// xatlas-acceptable face at all (fully degenerate or sub-epsilon input).
 ///
-/// Errors (descriptive, no panics): empty face list, out-of-range or
-/// non-finite input, an invalid `texture_size`, an invalid normal-cone
-/// partition, or an xatlas indexing failure. Vertices must be in the
-/// reference `[-0.5, 0.5]^3` frame (xatlas is frame-agnostic; the value only
-/// matters for texel density, which is estimated against the atlas itself).
+/// # Errors
+///
+/// Returns [`WgMeshError::InvalidInput`] for an empty face list, out-of-range
+/// or non-finite input, an invalid `texture_size`, or an invalid normal-cone
+/// partition, and [`WgMeshError::XatlasError`] for an xatlas indexing failure.
+/// This function does not panic. Vertices must be in the reference
+/// `[-0.5, 0.5]^3` frame (xatlas is frame-agnostic; the value only matters for
+/// texel density, which is estimated against the atlas itself).
+///
+/// # Examples
+///
+/// ```
+/// use wgmesh_uv::uv_unwrap_robust;
+///
+/// let vertices = [
+///     [0.0, 0.0, 0.0],
+///     [1.0, 0.0, 0.0],
+///     [1.0, 1.0, 0.0],
+///     [0.0, 1.0, 0.0],
+/// ];
+/// let faces = [0, 1, 2, 0, 2, 3];
+/// let atlas = uv_unwrap_robust(&vertices, &faces, 1024)?;
+/// assert_eq!(atlas.indices.len(), faces.len());
+/// assert!(atlas.chart_count > 0);
+/// # Ok::<(), wgmesh_core::WgMeshError>(())
+/// ```
 pub fn uv_unwrap_robust(
     vertices: &[[f32; 3]],
     faces: &[u32],
@@ -1171,6 +1192,19 @@ fn validate_vertex_normal_input(
 /// multiple of 3, an index is outside `vertices`, or a vertex component is
 /// non-finite. Empty input (`vertices` and/or `indices` empty) is valid and
 /// returns one zero normal per vertex.
+///
+/// # Examples
+///
+/// ```
+/// use wgmesh_uv::area_weighted_vertex_normals;
+///
+/// let normals = area_weighted_vertex_normals(
+///     &[[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]],
+///     &[0, 1, 2],
+/// )?;
+/// assert_eq!(normals, [[0.0, 0.0, 1.0]; 3]);
+/// # Ok::<(), wgmesh_core::WgMeshError>(())
+/// ```
 pub fn area_weighted_vertex_normals(
     vertices: &[[f32; 3]],
     indices: &[u32],
@@ -1224,6 +1258,24 @@ pub fn area_weighted_vertex_normals(
 /// Returns [`WgMeshError::InvalidInput`] when `indices.len()` is not a
 /// multiple of 3, an index is outside `vertices`, or a vertex component is
 /// non-finite. Empty input is valid and returns one zero normal per vertex.
+///
+/// # Examples
+///
+/// Duplicate positions share the normal of the welded position:
+///
+/// ```
+/// use wgmesh_uv::welded_vertex_normals;
+///
+/// let vertices = [
+///     [0.0, 0.0, 0.0],
+///     [1.0, 0.0, 0.0],
+///     [0.0, 1.0, 0.0],
+///     [0.0, 0.0, 0.0],
+/// ];
+/// let normals = welded_vertex_normals(&vertices, &[0, 1, 2])?;
+/// assert_eq!(normals, [[0.0, 0.0, 1.0]; 4]);
+/// # Ok::<(), wgmesh_core::WgMeshError>(())
+/// ```
 pub fn welded_vertex_normals(vertices: &[[f32; 3]], indices: &[u32]) -> Result<Vec<[f32; 3]>> {
     validate_vertex_normal_input(vertices, indices, "welded_vertex_normals")?;
     let mut position_to_weld: FxHashMap<[u32; 3], u32> = FxHashMap::default();

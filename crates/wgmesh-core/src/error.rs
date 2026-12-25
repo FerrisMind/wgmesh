@@ -1,3 +1,5 @@
+//! Error type, diagnostic payloads and result alias.
+
 use std::fmt;
 
 /// Diagnostic payload stored by [`WgMeshError`] variants.
@@ -102,7 +104,12 @@ pub enum WgMeshError {
     /// Input data was malformed or violated a contract.
     InvalidInput(ErrorDetail),
     /// A face or index referenced a missing element.
-    IndexOutOfBounds { index: u64, len: u64 },
+    IndexOutOfBounds {
+        /// Referenced index that is out of range.
+        index: u64,
+        /// Length of the collection the index was checked against.
+        len: u64,
+    },
     /// The mesh was degenerate for the requested operation.
     DegenerateMesh(ErrorDetail),
     /// Mapping or polling a GPU buffer failed.

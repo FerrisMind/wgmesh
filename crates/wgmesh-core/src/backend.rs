@@ -1,3 +1,5 @@
+//! Backend selection and adapter preference types.
+
 /// Preference for GPU adapter selection.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum AdapterPreference {

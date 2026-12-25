@@ -57,6 +57,33 @@ struct ChartMesh<'a> {
 /// failures and wrapper output-invariant violations. Returns
 /// [`WgMeshError::LimitExceeded`] when the assembled vertex or shifted face
 /// index count cannot be represented in `u32`.
+///
+/// # Examples
+///
+/// ```
+/// use wgmesh_core::{ChartData, UvUnwrapOptions};
+/// use wgmesh_uv::uv_unwrap_with_charts;
+///
+/// let positions = [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]];
+/// let faces = [[0, 1, 2]];
+/// let charts = ChartData::new(
+///     vec![0],
+///     vec![0, 1, 2],
+///     vec![0, 1, 2],
+///     vec![0, 3],
+///     vec![0, 1],
+///     1,
+/// )?;
+/// let result = uv_unwrap_with_charts(
+///     &positions,
+///     &faces,
+///     &charts,
+///     &UvUnwrapOptions::default(),
+/// )?;
+/// assert_eq!(result.faces().len(), 1);
+/// assert_eq!(result.chart_count(), 1);
+/// # Ok::<(), wgmesh_core::WgMeshError>(())
+/// ```
 pub fn uv_unwrap_with_charts(
     positions: &[[f32; 3]],
     faces: &[[u32; 3]],

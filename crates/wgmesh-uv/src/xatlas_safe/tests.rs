@@ -180,7 +180,7 @@ fn run_single(
     run_atlas(&[input], &ChartOptions::default(), &PackOptions::default())
 }
 
-fn assert_model_protocol(model_name: &str, expected_chart_count: u32) -> (ObjModel, AtlasOutput) {
+fn run_model_protocol(model_name: &str) -> (ObjModel, AtlasOutput) {
     let model = fixture_model(model_name);
     let input = AtlasInput {
         positions: &model.positions,
@@ -193,14 +193,6 @@ fn assert_model_protocol(model_name: &str, expected_chart_count: u32) -> (ObjMod
 
     assert_eq!(output.meshes.len(), 1, "{model_name}: mesh count");
     let mesh = &output.meshes[0];
-    assert_eq!(
-        output.chart_count, expected_chart_count,
-        "{model_name}: global chart count"
-    );
-    assert_eq!(
-        mesh.chart_count, expected_chart_count,
-        "{model_name}: mesh chart count"
-    );
     assert_eq!(
         mesh.faces.len(),
         model.faces.len(),
@@ -230,7 +222,11 @@ fn assert_model_protocol(model_name: &str, expected_chart_count: u32) -> (ObjMod
             "{model_name}: non-finite uv at vertex {vertex_index}"
         );
     }
-    if expected_chart_count > 0 {
+    (model, output)
+}
+
+fn assert_atlas_dimensions(model_name: &str, output: &AtlasOutput, chart_count: u32) {
+    if chart_count > 0 {
         assert!(output.atlas_width > 0, "{model_name}: atlas width");
         assert!(output.atlas_height > 0, "{model_name}: atlas height");
         assert!(output.atlas_count > 0, "{model_name}: atlas count");
@@ -239,7 +235,30 @@ fn assert_model_protocol(model_name: &str, expected_chart_count: u32) -> (ObjMod
         assert_eq!(output.atlas_height, 0, "{model_name}: atlas height");
         assert_eq!(output.atlas_count, 0, "{model_name}: atlas count");
     }
+}
+
+fn assert_model_protocol(model_name: &str, expected_chart_count: u32) -> (ObjModel, AtlasOutput) {
+    let (model, output) = run_model_protocol(model_name);
+    let mesh = &output.meshes[0];
+    assert_eq!(
+        output.chart_count, expected_chart_count,
+        "{model_name}: global chart count"
+    );
+    assert_eq!(
+        mesh.chart_count, expected_chart_count,
+        "{model_name}: mesh chart count"
+    );
+    assert_atlas_dimensions(model_name, &output, expected_chart_count);
     (model, output)
+}
+
+/// Truthy `WGMESH_XATLAS_STRICT_GAZEBO` parsing matching the repository
+/// `require_flag` convention: unset, `0`, and `false` disable it.
+fn gazebo_strict() -> bool {
+    std::env::var_os("WGMESH_XATLAS_STRICT_GAZEBO").is_some_and(|value| {
+        let value = value.to_string_lossy();
+        !matches!(value.to_ascii_lowercase().as_str(), "0" | "false")
+    })
 }
 
 #[test]
@@ -262,16 +281,36 @@ fn duplicate_edge_protocol_matches_upstream() {
     assert_model_protocol("duplicate_edge.obj", 2);
 }
 
-/// Observed count is 332 on this toolchain/compiler build, versus the 333
-/// reported by the xatlas test suite. A direct C++ comparison
-/// using the same xatlas sources also reports 332 here, and positions-only
-/// vs normals-only inputs both report 332, so the difference is in the
-/// xatlas chart parameterization result for this build, not the Rust
-/// wrapper or fixture loader. The exact observed value stays asserted so a
-/// change in either direction fails loudly.
+/// Gazebo chart count is toolchain-dependent: upstream `test.cpp` reports 333,
+/// while the pinned Windows MSVC reference toolchain observed 332 (verified by
+/// a direct C++ comparison with the same xatlas sources and positions-only vs
+/// normals-only inputs both reporting 332). M5 CI tolerance decision against
+/// spec §7.6's pinned-toolchain 332: print the observed count, accept the
+/// documented set {332, 333} on general toolchains, fail on any other count,
+/// and assert exactly 332 on the Windows MSVC reference job when
+/// `WGMESH_XATLAS_STRICT_GAZEBO=1` is set. All other fixture chart counts stay
+/// exact.
 #[test]
 fn gazebo_protocol_matches_upstream() {
-    assert_model_protocol("gazebo.obj", 332);
+    let (_, output) = run_model_protocol("gazebo.obj");
+    let chart_count = output.chart_count;
+    assert_eq!(
+        output.meshes[0].chart_count, chart_count,
+        "gazebo.obj: mesh chart count"
+    );
+    println!("gazebo.obj: observed chart count {chart_count}");
+    if gazebo_strict() {
+        assert_eq!(
+            chart_count, 332,
+            "gazebo.obj: strict reference chart count must be 332"
+        );
+    } else {
+        assert!(
+            matches!(chart_count, 332 | 333),
+            "gazebo.obj: chart count {chart_count} outside allowed set {{332, 333}}"
+        );
+    }
+    assert_atlas_dimensions("gazebo.obj", &output, chart_count);
 }
 
 #[test]

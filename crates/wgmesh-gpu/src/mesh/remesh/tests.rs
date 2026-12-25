@@ -271,7 +271,7 @@ fn shader_source_concatenates_common_and_remesh_entries() {
 
 #[test]
 fn temps_release_many_releases_only_selected_stage_buffers() {
-    let Some(ctx) = crate::test_gpu::shared_gpu_context() else {
+    let Some(ctx) = crate::tests::gpu::shared_gpu_context() else {
         return;
     };
     let mut pool = BufferPool::from_context(&ctx).expect("pool");
