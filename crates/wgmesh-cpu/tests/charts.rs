@@ -172,6 +172,27 @@ fn grid() -> MeshData {
     mesh(positions, faces)
 }
 
+fn grid_side(side: usize) -> MeshData {
+    let mut positions = Vec::new();
+    for y in 0..side {
+        for x in 0..side {
+            positions.push([x as f32, y as f32, 0.0]);
+        }
+    }
+    let mut faces = Vec::new();
+    for y in 0..side - 1 {
+        for x in 0..side - 1 {
+            let v00 = (y * side + x) as u32;
+            let v10 = v00 + 1;
+            let v01 = v00 + side as u32;
+            let v11 = v01 + 1;
+            faces.push([v00, v10, v11]);
+            faces.push([v00, v11, v01]);
+        }
+    }
+    mesh(positions, faces)
+}
+
 fn torus() -> MeshData {
     let major = 4usize;
     let minor = 4usize;
@@ -772,6 +793,31 @@ fn grid_invariants_and_determinism() {
     assert_eq!(first.num_faces(), 8);
     assert!(first.chart_count() >= 1 && first.chart_count() <= 8);
     assert_consistent(&first);
+}
+
+#[test]
+fn parallel_charts_match_single_thread() {
+    let data = grid_side(96);
+    let options = ComputeChartsOptions::default();
+    let single = rayon::ThreadPoolBuilder::new()
+        .num_threads(1)
+        .build()
+        .expect("single-thread pool");
+    let four = rayon::ThreadPoolBuilder::new()
+        .num_threads(4)
+        .build()
+        .expect("four-thread pool");
+    let serial = single
+        .install(|| compute_charts(&data, &options))
+        .expect("serial charts");
+    let parallel = four
+        .install(|| compute_charts(&data, &options))
+        .expect("parallel charts");
+    assert_eq!(serial, parallel);
+    let repeat = four
+        .install(|| compute_charts(&data, &options))
+        .expect("repeat charts");
+    assert_eq!(parallel, repeat);
 }
 
 #[test]
