@@ -22,8 +22,9 @@ struct UnionFindParams {
 
 @compute @workgroup_size(64)
 fn hook(@builtin(workgroup_id) workgroup_id: vec3<u32>,
-        @builtin(local_invocation_id) local_id: vec3<u32>) {
-    let eid = workgroup_id.x * 64u + local_id.x;
+        @builtin(local_invocation_id) local_id: vec3<u32>,
+        @builtin(num_workgroups) grid: vec3<u32>) {
+    let eid = (workgroup_id.x + workgroup_id.y * grid.x) * 64u + local_id.x;
     if (eid >= params.num_edges) {
         return;
     }
@@ -56,8 +57,9 @@ fn hook(@builtin(workgroup_id) workgroup_id: vec3<u32>,
 
 @compute @workgroup_size(64)
 fn compress(@builtin(workgroup_id) workgroup_id: vec3<u32>,
-            @builtin(local_invocation_id) local_id: vec3<u32>) {
-    let v = workgroup_id.x * 64u + local_id.x;
+            @builtin(local_invocation_id) local_id: vec3<u32>,
+            @builtin(num_workgroups) grid: vec3<u32>) {
+    let v = (workgroup_id.x + workgroup_id.y * grid.x) * 64u + local_id.x;
     if (v >= params.num_vertices) {
         return;
     }

@@ -111,8 +111,17 @@ fn preflight_query_count_boundaries_for_ray_and_signed_paths() {
     };
     assert_eq!(preflight_query_count(0, &limits).expect("zero"), 0);
     assert_eq!(preflight_query_count(320, &limits).expect("max"), 5);
-    let over = preflight_query_count(321, &limits).expect_err("max + 1");
+    assert_eq!(preflight_query_count(321, &limits).expect("2D grid"), 6);
+    assert_eq!(
+        preflight_query_count(1600, &limits).expect("n * n block boundary"),
+        25
+    );
+    let over = preflight_query_count(1601, &limits).expect_err("n * n + 1 blocks");
     assert!(matches!(over, WgMeshError::LimitExceeded(_)), "{over}");
+    assert!(
+        over.to_string().contains("5x5"),
+        "error must mention the grid capacity: {over}"
+    );
 
     let defaults = wgpu::Limits::default();
     let max_blocks = defaults.max_compute_workgroups_per_dimension;
@@ -125,8 +134,12 @@ fn preflight_query_count_boundaries_for_ray_and_signed_paths() {
             checked_blocks(count, &defaults).expect("seam match")
         );
         if let Some(over_count) = count.checked_add(1) {
-            let over = preflight_query_count(over_count, &defaults).expect_err("max + 1 work");
-            assert!(matches!(over, WgMeshError::LimitExceeded(_)), "{over}");
+            let blocks = preflight_query_count(over_count, &defaults).expect("2D row");
+            assert_eq!(blocks, max_blocks + 1);
+            assert_eq!(
+                blocks,
+                checked_blocks(over_count, &defaults).expect("seam match")
+            );
         }
     }
 }

@@ -21,10 +21,14 @@ var<workgroup> digits: array<u32, 64>;
 @compute @workgroup_size(64)
 fn main(@builtin(global_invocation_id) global_id: vec3<u32>,
         @builtin(local_invocation_id) local_id: vec3<u32>,
-        @builtin(workgroup_id) workgroup_id: vec3<u32>) {
+        @builtin(workgroup_id) workgroup_id: vec3<u32>,
+        @builtin(num_workgroups) grid: vec3<u32>) {
     let lane = local_id.x;
-    let block = workgroup_id.x;
-    let gid = global_id.x;
+    let block = workgroup_id.x + workgroup_id.y * grid.x;
+    if (block >= params.blocks) {
+        return;
+    }
+    let gid = global_id.x + global_id.y * grid.x * 64u;
     let in_range = gid < params.n;
 
     var k = 0u;

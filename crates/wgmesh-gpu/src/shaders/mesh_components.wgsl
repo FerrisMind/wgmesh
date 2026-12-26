@@ -30,8 +30,9 @@ struct ComponentParams {
 @group(0) @binding(7) var<storage, read_write> ids_out: array<u32>;
 
 @compute @workgroup_size(64)
-fn init_identity(@builtin(global_invocation_id) global_id: vec3<u32>) {
-    let index = global_id.x;
+fn init_identity(@builtin(global_invocation_id) global_id: vec3<u32>,
+    @builtin(num_workgroups) grid: vec3<u32>) {
+    let index = global_id.x + global_id.y * grid.x * 64u;
     if (index >= params.n) {
         return;
     }
@@ -39,8 +40,9 @@ fn init_identity(@builtin(global_invocation_id) global_id: vec3<u32>) {
 }
 
 @compute @workgroup_size(64)
-fn hook_roots(@builtin(global_invocation_id) global_id: vec3<u32>) {
-    let pair_index = global_id.x;
+fn hook_roots(@builtin(global_invocation_id) global_id: vec3<u32>,
+    @builtin(num_workgroups) grid: vec3<u32>) {
+    let pair_index = global_id.x + global_id.y * grid.x * 64u;
     if (pair_index >= params.pair_max) {
         return;
     }
@@ -60,8 +62,9 @@ fn hook_roots(@builtin(global_invocation_id) global_id: vec3<u32>) {
 }
 
 @compute @workgroup_size(64)
-fn compress_roots(@builtin(global_invocation_id) global_id: vec3<u32>) {
-    let vertex = global_id.x;
+fn compress_roots(@builtin(global_invocation_id) global_id: vec3<u32>,
+    @builtin(num_workgroups) grid: vec3<u32>) {
+    let vertex = global_id.x + global_id.y * grid.x * 64u;
     if (vertex >= params.n) {
         return;
     }
@@ -77,8 +80,9 @@ fn compress_roots(@builtin(global_invocation_id) global_id: vec3<u32>) {
 }
 
 @compute @workgroup_size(64)
-fn root_flags(@builtin(global_invocation_id) global_id: vec3<u32>) {
-    let vertex = global_id.x;
+fn root_flags(@builtin(global_invocation_id) global_id: vec3<u32>,
+    @builtin(num_workgroups) grid: vec3<u32>) {
+    let vertex = global_id.x + global_id.y * grid.x * 64u;
     if (vertex >= params.n) {
         return;
     }
@@ -91,8 +95,9 @@ fn root_flags(@builtin(global_invocation_id) global_id: vec3<u32>) {
 }
 
 @compute @workgroup_size(64)
-fn component_ids(@builtin(global_invocation_id) global_id: vec3<u32>) {
-    let vertex = global_id.x;
+fn component_ids(@builtin(global_invocation_id) global_id: vec3<u32>,
+    @builtin(num_workgroups) grid: vec3<u32>) {
+    let vertex = global_id.x + global_id.y * grid.x * 64u;
     if (vertex >= params.n) {
         return;
     }

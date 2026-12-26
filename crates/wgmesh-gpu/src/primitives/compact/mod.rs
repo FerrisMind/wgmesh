@@ -9,8 +9,9 @@ use wgmesh_core::ErrorDetail;
 use wgmesh_core::{Result, WgMeshError};
 
 use super::scan::{ScanParams, ScanScratch, encode_scan_in_pass};
-use super::{validate_len, workgroup_count};
+use super::validate_len;
 use crate::error::{capture_gpu_errors, submit_encoder};
+use crate::mesh::dispatch::{DispatchGrid, checked_grid, grid_error};
 use crate::{BindingSpec, BufferKind, BufferPool, GpuContext, PipelineCache};
 
 const COMPACT_SCATTER_WGSL: &str = include_str!("../../shaders/compact_scatter.wgsl");
@@ -57,13 +58,8 @@ pub fn compact_u32(
     }
     let count = u32::try_from(mask.iter().filter(|&&m| m != 0).count())
         .map_err(|_| WgMeshError::InvalidInput(ErrorDetail::new("compaction count exceeds u32")))?;
-    let blocks = workgroup_count(n);
-    let max = ctx.limits()?.max_compute_workgroups_per_dimension;
-    if blocks > max {
-        return Err(WgMeshError::LimitExceeded(ErrorDetail::new(format!(
-            "compact requires {blocks} workgroups, exceeding max_compute_workgroups_per_dimension {max}"
-        ))));
-    }
+    let limits = ctx.limits()?;
+    let blocks: DispatchGrid = checked_grid(n, limits).map_err(|e| grid_error("compact", e))?;
 
     let flags = flags(mask);
     let scan_params = ScanParams::new(n, false);
@@ -148,7 +144,7 @@ pub fn compact_u32(
             )?;
             compute.set_pipeline(&scatter_pipeline);
             compute.set_bind_group(0, &scatter_group, &[]);
-            compute.dispatch_workgroups(blocks, 1, 1);
+            compute.dispatch_workgroups(blocks.x, blocks.y, 1);
         }
         submit_encoder(device, queue, encoder)?;
         pool.readback::<u32>(&output_buf, count as usize)

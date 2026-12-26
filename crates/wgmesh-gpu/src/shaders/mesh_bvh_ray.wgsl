@@ -150,8 +150,11 @@ fn ray_nearest_hit(
 }
 
 @compute @workgroup_size(64)
-fn ray_trace(@builtin(global_invocation_id) global_id: vec3<u32>) {
-    let index = global_id.x;
+fn ray_trace(
+    @builtin(global_invocation_id) global_id: vec3<u32>,
+    @builtin(num_workgroups) grid: vec3<u32>,
+) {
+    let index = global_id.x + global_id.y * grid.x * 64u;
     if (index >= params.ray_count) {
         return;
     }

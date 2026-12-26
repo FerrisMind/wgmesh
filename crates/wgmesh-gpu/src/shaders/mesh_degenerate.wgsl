@@ -25,8 +25,11 @@ fn mesh_dist_sq(a: vec3<f32>, b: vec3<f32>) -> f32 {
 }
 
 @compute @workgroup_size(64)
-fn face_keep_flags(@builtin(global_invocation_id) global_id: vec3<u32>) {
-    let face_id = global_id.x;
+fn face_keep_flags(
+    @builtin(global_invocation_id) global_id: vec3<u32>,
+    @builtin(num_workgroups) grid: vec3<u32>,
+) {
+    let face_id = global_id.x + global_id.y * grid.x * 64u;
     if (face_id >= params.face_count) {
         return;
     }

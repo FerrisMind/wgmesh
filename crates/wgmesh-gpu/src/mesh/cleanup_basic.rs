@@ -12,6 +12,7 @@ use wgmesh_core::ErrorDetail;
 use wgmesh_core::{RemoveDegenerateOptions, RemoveSmallComponentsOptions, Result, WgMeshError};
 
 use super::connectivity::{build_connectivity, build_edge_adjacency, build_edges};
+use super::dispatch::{DispatchGrid, checked_grid, grid_error};
 use super::geometry::build_face_geometry;
 use super::storage::{GpuMeshData, GpuOpResult, PassStats, canonical_buffer_len};
 use super::wgsl::MESH_WORKGROUP_SIZE;
@@ -76,15 +77,9 @@ fn blocks_for(n: u32) -> u32 {
     n.div_ceil(MESH_WORKGROUP_SIZE)
 }
 
-fn validate_blocks(ctx: &GpuContext, n: u32, what: &str) -> Result<u32> {
-    let blocks = blocks_for(n);
-    let max = ctx.limits()?.max_compute_workgroups_per_dimension;
-    if blocks > max {
-        return Err(WgMeshError::LimitExceeded(ErrorDetail::new(format!(
-            "cleanup {what} requires {blocks} workgroups, exceeding max_compute_workgroups_per_dimension {max}"
-        ))));
-    }
-    Ok(blocks)
+fn validate_blocks(ctx: &GpuContext, n: u32, what: &str) -> Result<DispatchGrid> {
+    let limits = ctx.limits()?;
+    checked_grid(n, limits).map_err(|e| grid_error(&format!("cleanup {what}"), e))
 }
 
 struct Temps {
@@ -157,6 +152,11 @@ fn encode_kernel(
     let layout = cache.bind_group_layout(specs)?;
     let pipeline = cache.compute_pipeline(source, entry, specs)?;
     let group = create_group(device, &layout, entries)?;
+    if blocks == 0 {
+        return Ok(());
+    }
+    let max = ctx.limits()?.max_compute_workgroups_per_dimension;
+    let grid = DispatchGrid::from_blocks(blocks, max)?;
     {
         let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
             label: Some("wgmesh-mesh-cleanup-pass"),
@@ -164,7 +164,7 @@ fn encode_kernel(
         });
         pass.set_pipeline(&pipeline);
         pass.set_bind_group(0, &group, &[]);
-        pass.dispatch_workgroups(blocks, 1, 1);
+        pass.dispatch_workgroups(grid.x, grid.y, 1);
     }
     Ok(())
 }

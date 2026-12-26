@@ -11,6 +11,7 @@ use wgmesh_core::{Result, WgMeshError};
 
 use super::validate_len;
 use crate::error::{capture_gpu_errors, submit_encoder};
+use crate::mesh::dispatch::{DispatchGrid, grid_error};
 use crate::{BindingSpec, BufferKind, BufferPool, GpuContext, PipelineCache};
 
 const SEGMENTED_REDUCE_U32_WGSL: &str = include_str!("../../shaders/segmented_reduce_u32.wgsl");
@@ -79,7 +80,8 @@ pub(crate) fn validate_offsets(offsets: &[u32], values_len: usize) -> Result<(u3
 /// # Errors
 /// - `InvalidInput` if offsets are empty, not monotonic, start at non-zero, end != values.len(),
 ///   or lengths exceed `u32::MAX`.
-/// - `LimitExceeded` if the number of segments exceeds `max_compute_workgroups_per_dimension`.
+/// - `LimitExceeded` if the segment count needs a workgroup grid that cannot be represented
+///   within `max_compute_workgroups_per_dimension` per dimension.
 /// - `BackendUnsupported` for a CPU context with at least one segment; GPU errors mapped per
 ///   [`BufferPool`]/[`PipelineCache`].
 pub fn segmented_reduce_u32(
@@ -119,12 +121,8 @@ fn run<T: Pod>(
         return Ok(Vec::new());
     }
     let max = ctx.limits()?.max_compute_workgroups_per_dimension;
-    if num_segments > max {
-        return Err(WgMeshError::LimitExceeded(ErrorDetail::new(format!(
-            "segmented reduce requires {num_segments} workgroups, exceeding \
-             max_compute_workgroups_per_dimension {max}"
-        ))));
-    }
+    let grid = DispatchGrid::from_blocks(num_segments, max)
+        .map_err(|e| grid_error("segmented reduce", e))?;
     let params = SegReduceParams {
         num_segments,
         values_len,
@@ -157,6 +155,7 @@ fn run<T: Pod>(
             &output_buf,
             &params_buf,
             num_segments,
+            grid,
         )
     })();
 
@@ -177,6 +176,7 @@ fn dispatch<T: Pod>(
     output_buf: &wgpu::Buffer,
     params_buf: &wgpu::Buffer,
     num_segments: u32,
+    grid: DispatchGrid,
 ) -> Result<Vec<T>> {
     let device = ctx.device()?;
     let queue = ctx.queue()?;
@@ -217,7 +217,7 @@ fn dispatch<T: Pod>(
         });
         pass.set_pipeline(&pipeline);
         pass.set_bind_group(0, &bind_group, &[]);
-        pass.dispatch_workgroups(num_segments, 1, 1);
+        pass.dispatch_workgroups(grid.x, grid.y, 1);
     }
     submit_encoder(device, queue, encoder)?;
     pool.readback::<T>(output_buf, num_segments as usize)

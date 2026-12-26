@@ -26,8 +26,8 @@ use bytemuck::{Pod, Zeroable};
 use wgmesh_core::ErrorDetail;
 use wgmesh_core::{BoundaryLoops, ComponentIds, Connectivity, Csr, Result, WgMeshError};
 
+use super::dispatch::{DispatchGrid, checked_grid, grid_error};
 use super::storage::PassStats;
-use super::wgsl::MESH_WORKGROUP_SIZE;
 use crate::error::{capture_gpu_errors, submit_encoder};
 use crate::primitives::radix_sort_pairs::{
     RadixScratch, encode_radix_sort_pairs, encode_radix_sort_pairs_in_pass,
@@ -241,19 +241,9 @@ pub(crate) fn read_counts(
     })
 }
 
-fn blocks_for(n: u32) -> u32 {
-    n.div_ceil(MESH_WORKGROUP_SIZE)
-}
-
-fn validate_blocks(ctx: &GpuContext, n: u32, what: &str) -> Result<u32> {
-    let blocks = blocks_for(n);
-    let max = ctx.limits()?.max_compute_workgroups_per_dimension;
-    if blocks > max {
-        return Err(WgMeshError::LimitExceeded(ErrorDetail::new(format!(
-            "mesh {what} requires {blocks} workgroups, exceeding max_compute_workgroups_per_dimension {max}"
-        ))));
-    }
-    Ok(blocks)
+fn validate_blocks(ctx: &GpuContext, n: u32, what: &str) -> Result<DispatchGrid> {
+    let limits = ctx.limits()?;
+    checked_grid(n, limits).map_err(|e| grid_error(&format!("mesh {what}"), e))
 }
 
 fn validate_mesh_shape(ctx: &GpuContext, mesh: &super::GpuMeshData) -> Result<u32> {
@@ -424,15 +414,18 @@ fn encode_kernel_in_pass(
     entry: &str,
     specs: &[BindingSpec],
     entries: &[(u32, &wgpu::Buffer)],
-    blocks: u32,
+    grid: DispatchGrid,
 ) -> Result<()> {
     let device = ctx.device()?;
     let layout = cache.bind_group_layout(specs)?;
     let pipeline = cache.compute_pipeline(source, entry, specs)?;
     let group = create_group(device, "wgmesh-mesh-kernel", &layout, entries)?;
+    if grid.blocks == 0 {
+        return Ok(());
+    }
     pass.set_pipeline(&pipeline);
     pass.set_bind_group(0, &group, &[]);
-    pass.dispatch_workgroups(blocks, 1, 1);
+    pass.dispatch_workgroups(grid.x, grid.y, 1);
     Ok(())
 }
 
@@ -445,13 +438,13 @@ fn encode_kernel(
     entry: &str,
     specs: &[BindingSpec],
     entries: &[(u32, &wgpu::Buffer)],
-    blocks: u32,
+    grid: DispatchGrid,
 ) -> Result<()> {
     let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
         label: Some("wgmesh-mesh-kernel-pass"),
         timestamp_writes: None,
     });
-    encode_kernel_in_pass(ctx, cache, &mut pass, source, entry, specs, entries, blocks)
+    encode_kernel_in_pass(ctx, cache, &mut pass, source, entry, specs, entries, grid)
 }
 
 fn copy_u32(
@@ -2753,7 +2746,11 @@ pub(crate) fn build_boundary_loops(
                 BindingSpec::storage(13),
             ],
             &[(0, &params), (1, counts), (13, &loop_offsets)],
-            1,
+            DispatchGrid {
+                blocks: 1,
+                x: 1,
+                y: 1,
+            },
         )?;
         passes.record(1);
 

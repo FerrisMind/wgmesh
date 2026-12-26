@@ -19,8 +19,11 @@ struct SortParams {
 @group(0) @binding(5) var<storage, read_write> out_b: array<u32>;
 
 @compute @workgroup_size(64)
-fn iota(@builtin(global_invocation_id) global_id: vec3<u32>) {
-    let i = global_id.x;
+fn iota(
+    @builtin(global_invocation_id) global_id: vec3<u32>,
+    @builtin(num_workgroups) grid: vec3<u32>,
+) {
+    let i = global_id.x + global_id.y * grid.x * 64u;
     if (i >= params.n) {
         return;
     }
@@ -28,8 +31,11 @@ fn iota(@builtin(global_invocation_id) global_id: vec3<u32>) {
 }
 
 @compute @workgroup_size(64)
-fn gather_single(@builtin(global_invocation_id) global_id: vec3<u32>) {
-    let i = global_id.x;
+fn gather_single(
+    @builtin(global_invocation_id) global_id: vec3<u32>,
+    @builtin(num_workgroups) grid: vec3<u32>,
+) {
+    let i = global_id.x + global_id.y * grid.x * 64u;
     if (i >= params.n) {
         return;
     }
@@ -37,8 +43,11 @@ fn gather_single(@builtin(global_invocation_id) global_id: vec3<u32>) {
 }
 
 @compute @workgroup_size(64)
-fn gather_pair(@builtin(global_invocation_id) global_id: vec3<u32>) {
-    let i = global_id.x;
+fn gather_pair(
+    @builtin(global_invocation_id) global_id: vec3<u32>,
+    @builtin(num_workgroups) grid: vec3<u32>,
+) {
+    let i = global_id.x + global_id.y * grid.x * 64u;
     if (i >= params.n) {
         return;
     }

@@ -88,7 +88,16 @@ fn auto_context_meets_compute_requirements() {
     let limits = ctx.limits().expect("GPU limits");
     assert!(limits.max_storage_buffers_per_shader_stage >= 8);
     assert!(limits.max_buffer_size > 0);
-    assert!(wgpu::Limits::defaults().check_limits(limits));
+    let mut expected_limits = wgpu::Limits::defaults();
+    if let Some(max_workgroups) = wgmesh_gpu_testkit::test_max_workgroups_from_env()
+        .expect("valid WGMESH_TEST_MAX_WORKGROUPS")
+    {
+        expected_limits.max_compute_workgroups_per_dimension = max_workgroups;
+    }
+    assert!(
+        expected_limits.check_limits(limits),
+        "context limits must meet defaults for the selected cap: {limits:?}"
+    );
     assert!(matches!(ctx.wgpu_backend(), Some(backend) if backend != wgpu::Backend::Noop));
     assert!(matches!(
         ctx.downlevel_flags(),

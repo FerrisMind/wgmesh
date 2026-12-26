@@ -701,11 +701,19 @@ fn faces_without_vertices_are_rejected() {
 #[test]
 fn preflight_chart_shape_reports_limits_and_invalid_input() {
     let limits = wgpu::Limits {
-        max_compute_workgroups_per_dimension: 1,
+        max_compute_workgroups_per_dimension: 2,
         ..wgpu::Limits::default()
     };
-    let err = preflight_chart_shape(100, 10, &limits).expect_err("workgroup limit");
+    assert_eq!(
+        preflight_chart_shape(85, 10, &limits).expect("n * n block boundary"),
+        255
+    );
+    let err = preflight_chart_shape(86, 10, &limits).expect_err("workgroup limit");
     assert!(matches!(err, WgMeshError::LimitExceeded(_)), "{err}");
+    assert!(
+        err.to_string().contains("2x2"),
+        "error must mention the grid capacity: {err}"
+    );
     let err = preflight_chart_shape(1, 0, &limits).expect_err("no vertices");
     assert!(matches!(err, WgMeshError::InvalidInput(_)), "{err}");
     let unlimited = wgpu::Limits::default();

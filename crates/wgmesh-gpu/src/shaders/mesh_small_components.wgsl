@@ -26,8 +26,11 @@ struct SmallComponentParams {
 @group(0) @binding(8) var<storage, read_write> face_ids_init: array<u32>;
 
 @compute @workgroup_size(64)
-fn init_face_ids(@builtin(global_invocation_id) global_id: vec3<u32>) {
-    let face_id = global_id.x;
+fn init_face_ids(
+    @builtin(global_invocation_id) global_id: vec3<u32>,
+    @builtin(num_workgroups) grid: vec3<u32>,
+) {
+    let face_id = global_id.x + global_id.y * grid.x * 64u;
     if (face_id >= params.face_count) {
         return;
     }
@@ -35,8 +38,11 @@ fn init_face_ids(@builtin(global_invocation_id) global_id: vec3<u32>) {
 }
 
 @compute @workgroup_size(64)
-fn component_run_offsets(@builtin(global_invocation_id) global_id: vec3<u32>) {
-    let index = global_id.x;
+fn component_run_offsets(
+    @builtin(global_invocation_id) global_id: vec3<u32>,
+    @builtin(num_workgroups) grid: vec3<u32>,
+) {
+    let index = global_id.x + global_id.y * grid.x * 64u;
     if (index >= params.face_count) {
         return;
     }
@@ -47,8 +53,11 @@ fn component_run_offsets(@builtin(global_invocation_id) global_id: vec3<u32>) {
 }
 
 @compute @workgroup_size(64)
-fn component_keep_flags(@builtin(global_invocation_id) global_id: vec3<u32>) {
-    let component = global_id.x;
+fn component_keep_flags(
+    @builtin(global_invocation_id) global_id: vec3<u32>,
+    @builtin(num_workgroups) grid: vec3<u32>,
+) {
+    let component = global_id.x + global_id.y * grid.x * 64u;
     if (component >= params.face_count) {
         return;
     }
@@ -78,8 +87,11 @@ fn component_keep_flags(@builtin(global_invocation_id) global_id: vec3<u32>) {
 }
 
 @compute @workgroup_size(64)
-fn emit_face_keep(@builtin(global_invocation_id) global_id: vec3<u32>) {
-    let index = global_id.x;
+fn emit_face_keep(
+    @builtin(global_invocation_id) global_id: vec3<u32>,
+    @builtin(num_workgroups) grid: vec3<u32>,
+) {
+    let index = global_id.x + global_id.y * grid.x * 64u;
     if (index >= params.face_count) {
         return;
     }

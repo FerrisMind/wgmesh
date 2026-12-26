@@ -1,6 +1,6 @@
 mod common;
 
-use common::gpu_context;
+use common::{gpu_context, gpu_context_with_max_workgroups};
 use wgmesh_core::{MeshData, SimplifyOptions, WgMeshError};
 use wgmesh_gpu::mesh::{GpuExecutor, PassStats};
 
@@ -504,17 +504,12 @@ fn invalid_options_are_rejected() {
 
 #[test]
 fn oversized_dispatch_returns_limit_exceeded() {
-    let Some(ctx) = gpu_context() else {
+    let Some(ctx) = gpu_context_with_max_workgroups(1) else {
         return;
     };
-    let limit = ctx
-        .limits()
-        .expect("limits")
-        .max_compute_workgroups_per_dimension;
-    let faces = u32::try_from(u64::from(limit) * 64 / 3 + 1).expect("limit fits u32");
     let data = mesh(
         vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]],
-        vec![[0, 1, 2]; faces as usize],
+        vec![[0, 1, 2]; 65],
     );
     let mut executor = GpuExecutor::new(&ctx).expect("executor");
     let gpu_mesh = executor.upload(&data).expect("upload");
@@ -522,6 +517,48 @@ fn oversized_dispatch_returns_limit_exceeded() {
         .simplify(&gpu_mesh, &SimplifyOptions::default().with_target_faces(1))
         .expect_err("oversized simplify must exceed dispatch limit");
     assert!(matches!(err, WgMeshError::LimitExceeded(_)), "{err}");
+    assert!(
+        err.to_string().contains("grid capacity"),
+        "error must mention the grid capacity: {err}"
+    );
+
+    // Positive twin: 350 faces need 1,050 face slots (17 blocks), exceeding
+    // the cap of 16 but fitting the 16 x 16 grid, and matching the CPU
+    // reference. The 17 blocks force y = 2 rather than a 1D grid.
+    let Some(ctx) = gpu_context_with_max_workgroups(16) else {
+        return;
+    };
+    let data = round_fan(350);
+    assert_eq!(data.faces().len(), 350);
+    let slot_blocks = (350u32 * 3).div_ceil(64);
+    assert!(
+        slot_blocks > 16 && slot_blocks <= 16 * 16,
+        "fixture must exceed the 1D cap and fit 16x16: {slot_blocks} blocks"
+    );
+    let options = SimplifyOptions::default().with_target_faces(340);
+    let mut executor = GpuExecutor::new(&ctx).expect("executor");
+    let (gpu, passes) = run_simplify(&mut executor, &data, options);
+    assert_valid_mesh(&gpu, "2D grid fan 350");
+    assert!(
+        passes.stages() > 0 && passes.dispatches() > 0,
+        "2D grid fan 350: expected reported work, got {passes:?}"
+    );
+    let (cpu_positions, cpu_faces) = cpu_ref::simplify(&data, &options);
+    assert_eq!(
+        gpu.faces(),
+        cpu_faces.as_slice(),
+        "2D grid fan 350: face topology mismatch"
+    );
+    assert_eq!(
+        gpu.num_vertices(),
+        cpu_positions.len(),
+        "2D grid fan 350: vertex count mismatch"
+    );
+    assert_positions_close(
+        gpu.as_flat_vertices(),
+        &flatten(&cpu_positions),
+        "2D grid fan 350",
+    );
 }
 
 #[test]

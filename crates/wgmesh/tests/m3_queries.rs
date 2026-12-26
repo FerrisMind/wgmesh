@@ -1,13 +1,17 @@
 mod common;
 
+use std::sync::Mutex;
+
 use common::{
-    assert_caches, auto_gpu_context, cpu_ctx, cube, gpu_context, gpu_elapsed_limit, mesh_from,
-    populate_caches, tetra, torus,
+    assert_caches, cpu_ctx, cube, gpu_context, gpu_context_with_max_workgroups, gpu_elapsed_limit,
+    mesh_from, populate_caches, tetra, torus,
 };
 use wgmesh::{
-    Backend, DistanceOptions, DistanceResult, GpuContext, Mesh, MeshData, RayTraceResult,
-    RemeshOptions, SignedDistanceMode, SignedDistanceOptions, WgMeshError,
+    AdapterPreference, Backend, DistanceOptions, DistanceResult, GpuContext, Mesh, MeshData,
+    RayTraceResult, RemeshOptions, SignedDistanceMode, SignedDistanceOptions, WgMeshError,
 };
+
+static LIMIT_LOCK: Mutex<()> = Mutex::new(());
 
 type RayPair<'a> = (&'a [[f32; 3]], &'a [[f32; 3]]);
 type RayCase<'a> = (
@@ -1158,18 +1162,17 @@ fn empty_and_vertex_only_mesh_queries_are_rejected() {
 
 #[test]
 fn gpu_auto_limit_preflight_falls_back_to_cpu_stickily() {
-    let Some(auto) = auto_gpu_context() else {
+    let _guard = LIMIT_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let Some(auto) = gpu_context_with_max_workgroups(Backend::Auto, 1) else {
         return;
     };
     assert!(
         matches!(auto.backend(), Backend::Gpu(_)),
         "auto context must resolve to GPU for fallback coverage"
     );
-    let limits = match auto.limits() {
-        Ok(limits) => limits.clone(),
-        Err(err) => panic!("limits failed: {err}"),
-    };
-    let vertex_count = limits.max_compute_workgroups_per_dimension as usize * 64 + 1;
+    let vertex_count = 65;
     let data = huge_triangle_mesh(vertex_count);
     let mut mesh = match Mesh::from_mesh_data(&auto, data) {
         Ok(mesh) => mesh,
@@ -1209,18 +1212,41 @@ fn gpu_auto_limit_preflight_falls_back_to_cpu_stickily() {
     assert_cpu_stats(signed.stats(), "sticky cpu signed");
     close(signed.distances()[0], -0.5, "sticky cpu signed distance");
     assert_eq!(mesh.requested_backend(), Backend::Auto);
+    drop(mesh);
+    drop(auto);
+
+    // Positive twin: 16,500 rays need 258 blocks, exceeding the 256 cap but
+    // fitting the 2D grid.
+    let Some(positive_ctx) = gpu_context_with_max_workgroups(Backend::Auto, 256) else {
+        return;
+    };
+    let (vertices, faces) = cube();
+    let mut positive_mesh = mesh_from(&positive_ctx, &vertices, &faces);
+    let origins = vec![[0.25, 0.6, 2.0]; 16_500];
+    let directions = vec![[0.0, 0.0, -1.0]; 16_500];
+    let ray = positive_mesh
+        .ray_trace(&origins, &directions)
+        .expect("auto query dispatch exceeding one dimension must fit the 2D grid");
+    assert_gpu_stats(&positive_ctx, ray.stats(), "auto 2D grid ray_trace", true);
+    assert_eq!(positive_mesh.requested_backend(), Backend::Auto);
+    assert_eq!(positive_mesh.backend(), positive_ctx.backend());
+    let mut cpu_mesh = mesh_from(&cpu_ctx(), &vertices, &faces);
+    let cpu_ray = cpu_mesh
+        .ray_trace(&origins, &directions)
+        .expect("CPU ray_trace");
+    assert_ray_matches(&cpu_ray, &ray, "auto 2D grid ray_trace");
 }
 
 #[test]
 fn gpu_explicit_limit_preflight_returns_error_without_fallback() {
-    let Some(ctx) = gpu_context() else {
+    let _guard = LIMIT_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let Some(ctx) = gpu_context_with_max_workgroups(Backend::Gpu(AdapterPreference::Auto), 1)
+    else {
         return;
     };
-    let limits = match ctx.limits() {
-        Ok(limits) => limits.clone(),
-        Err(err) => panic!("limits failed: {err}"),
-    };
-    let vertex_count = limits.max_compute_workgroups_per_dimension as usize * 64 + 1;
+    let vertex_count = 65;
     let data = huge_triangle_mesh(vertex_count);
     let mut mesh = match Mesh::from_mesh_data(&ctx, data) {
         Ok(mesh) => mesh,
@@ -1231,9 +1257,17 @@ fn gpu_explicit_limit_preflight_returns_error_without_fallback() {
     assert_eq!(mesh.num_vertices(), vertex_count);
 
     let result = mesh.ray_trace(&[[0.1, 0.1, 1.0]], &[[0.0, 0.0, -1.0]]);
+    let err = match result {
+        Err(err) => err,
+        Ok(_) => panic!("expected explicit LimitExceeded, got Ok"),
+    };
     assert!(
-        matches!(result, Err(WgMeshError::LimitExceeded(_))),
-        "expected explicit LimitExceeded, got {result:?}"
+        matches!(err, WgMeshError::LimitExceeded(_)),
+        "expected explicit LimitExceeded, got {err:?}"
+    );
+    assert!(
+        err.to_string().contains("grid capacity"),
+        "error must mention the grid capacity: {err}"
     );
     assert_eq!(mesh.backend(), ctx.backend());
     assert_eq!(mesh.num_vertices(), vertex_count);
@@ -1248,4 +1282,37 @@ fn gpu_explicit_limit_preflight_returns_error_without_fallback() {
     assert_eq!(empty.stats().stages(), 0);
     assert_eq!(empty.stats().dispatches(), 0);
     assert_eq!(empty.stats().backend(), ctx.backend());
+    drop(mesh);
+    drop(ctx);
+
+    // Positive twin: 16,500 rays need 258 blocks, exceeding the 256 cap but
+    // fitting the 2D grid.
+    let Some(positive_ctx) =
+        gpu_context_with_max_workgroups(Backend::Gpu(AdapterPreference::Auto), 256)
+    else {
+        return;
+    };
+    let (vertices, faces) = cube();
+    let mut positive_mesh = mesh_from(&positive_ctx, &vertices, &faces);
+    let origins = vec![[0.25, 0.6, 2.0]; 16_500];
+    let directions = vec![[0.0, 0.0, -1.0]; 16_500];
+    let ray = positive_mesh
+        .ray_trace(&origins, &directions)
+        .expect("explicit query dispatch exceeding one dimension must fit the 2D grid");
+    assert_gpu_stats(
+        &positive_ctx,
+        ray.stats(),
+        "explicit 2D grid ray_trace",
+        true,
+    );
+    assert_eq!(
+        positive_mesh.requested_backend(),
+        positive_ctx.requested_backend()
+    );
+    assert_eq!(positive_mesh.backend(), positive_ctx.backend());
+    let mut cpu_mesh = mesh_from(&cpu_ctx(), &vertices, &faces);
+    let cpu_ray = cpu_mesh
+        .ray_trace(&origins, &directions)
+        .expect("CPU ray_trace");
+    assert_ray_matches(&cpu_ray, &ray, "explicit 2D grid ray_trace");
 }

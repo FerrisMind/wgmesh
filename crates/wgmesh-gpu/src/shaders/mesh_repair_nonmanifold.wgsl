@@ -44,8 +44,11 @@ fn mesh_local_corner(face: vec4<u32>, vertex: u32) -> u32 {
 }
 
 @compute @workgroup_size(64)
-fn mark_valid_faces(@builtin(global_invocation_id) global_id: vec3<u32>) {
-    let index = global_id.x;
+fn mark_valid_faces(
+    @builtin(global_invocation_id) global_id: vec3<u32>,
+    @builtin(num_workgroups) grid: vec3<u32>,
+) {
+    let index = global_id.x + global_id.y * grid.x * 64u;
     if (index >= params.n) {
         return;
     }
@@ -62,8 +65,11 @@ fn mark_valid_faces(@builtin(global_invocation_id) global_id: vec3<u32>) {
 }
 
 @compute @workgroup_size(64)
-fn scatter_valid_faces(@builtin(global_invocation_id) global_id: vec3<u32>) {
-    let index = global_id.x;
+fn scatter_valid_faces(
+    @builtin(global_invocation_id) global_id: vec3<u32>,
+    @builtin(num_workgroups) grid: vec3<u32>,
+) {
+    let index = global_id.x + global_id.y * grid.x * 64u;
     if (index >= params.n) {
         return;
     }
@@ -75,8 +81,11 @@ fn scatter_valid_faces(@builtin(global_invocation_id) global_id: vec3<u32>) {
 
 // Emit two corner-union pairs per manifold edge, in ascending edge order.
 @compute @workgroup_size(64)
-fn build_corner_pairs(@builtin(global_invocation_id) global_id: vec3<u32>) {
-    let edge_id = global_id.x;
+fn build_corner_pairs(
+    @builtin(global_invocation_id) global_id: vec3<u32>,
+    @builtin(num_workgroups) grid: vec3<u32>,
+) {
+    let edge_id = global_id.x + global_id.y * grid.x * 64u;
     if (edge_id >= params.n) {
         return;
     }
@@ -104,8 +113,11 @@ fn build_corner_pairs(@builtin(global_invocation_id) global_id: vec3<u32>) {
 }
 
 @compute @workgroup_size(64)
-fn fill_max_first_corner(@builtin(global_invocation_id) global_id: vec3<u32>) {
-    let index = global_id.x;
+fn fill_max_first_corner(
+    @builtin(global_invocation_id) global_id: vec3<u32>,
+    @builtin(num_workgroups) grid: vec3<u32>,
+) {
+    let index = global_id.x + global_id.y * grid.x * 64u;
     if (index >= params.n) {
         return;
     }
@@ -113,8 +125,11 @@ fn fill_max_first_corner(@builtin(global_invocation_id) global_id: vec3<u32>) {
 }
 
 @compute @workgroup_size(64)
-fn scatter_first_corner(@builtin(global_invocation_id) global_id: vec3<u32>) {
-    let corner = global_id.x;
+fn scatter_first_corner(
+    @builtin(global_invocation_id) global_id: vec3<u32>,
+    @builtin(num_workgroups) grid: vec3<u32>,
+) {
+    let corner = global_id.x + global_id.y * grid.x * 64u;
     if (corner >= params.n) {
         return;
     }
@@ -123,8 +138,11 @@ fn scatter_first_corner(@builtin(global_invocation_id) global_id: vec3<u32>) {
 }
 
 @compute @workgroup_size(64)
-fn gather_repair_vertices(@builtin(global_invocation_id) global_id: vec3<u32>) {
-    let new_vertex = global_id.x;
+fn gather_repair_vertices(
+    @builtin(global_invocation_id) global_id: vec3<u32>,
+    @builtin(num_workgroups) grid: vec3<u32>,
+) {
+    let new_vertex = global_id.x + global_id.y * grid.x * 64u;
     if (new_vertex >= params.n) {
         return;
     }
@@ -142,8 +160,11 @@ fn gather_repair_vertices(@builtin(global_invocation_id) global_id: vec3<u32>) {
 }
 
 @compute @workgroup_size(64)
-fn remap_faces(@builtin(global_invocation_id) global_id: vec3<u32>) {
-    let face = global_id.x;
+fn remap_faces(
+    @builtin(global_invocation_id) global_id: vec3<u32>,
+    @builtin(num_workgroups) grid: vec3<u32>,
+) {
+    let face = global_id.x + global_id.y * grid.x * 64u;
     if (face >= params.n) {
         return;
     }

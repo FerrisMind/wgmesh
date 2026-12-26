@@ -34,6 +34,7 @@ use wgmesh_core::ErrorDetail;
 use wgmesh_core::{FillHolesOptions, Result, WgMeshError};
 
 use super::connectivity::{GpuConnectivity, build_components, build_connectivity, read_counts};
+use super::dispatch::{DispatchGrid, grid_error};
 use super::storage::PassStats;
 use super::wgsl::MESH_WORKGROUP_SIZE;
 use super::{GpuMeshData, GpuOpResult};
@@ -86,20 +87,14 @@ fn blocks_for(n: u32) -> u32 {
     n.div_ceil(MESH_WORKGROUP_SIZE)
 }
 
-fn validate_blocks(ctx: &GpuContext, n: u32, what: &str) -> Result<u32> {
+fn validate_blocks(ctx: &GpuContext, n: u32, what: &str) -> Result<DispatchGrid> {
     let blocks = blocks_for(n);
-    validate_workgroups(ctx, blocks, what)?;
-    Ok(blocks)
+    validate_workgroups(ctx, blocks, what)
 }
 
-fn validate_workgroups(ctx: &GpuContext, workgroups: u32, what: &str) -> Result<()> {
+fn validate_workgroups(ctx: &GpuContext, workgroups: u32, what: &str) -> Result<DispatchGrid> {
     let max = ctx.limits()?.max_compute_workgroups_per_dimension;
-    if workgroups > max {
-        return Err(WgMeshError::LimitExceeded(ErrorDetail::new(format!(
-            "mesh {what} requires {workgroups} workgroups, exceeding max_compute_workgroups_per_dimension {max}"
-        ))));
-    }
-    Ok(())
+    DispatchGrid::from_blocks(workgroups, max).map_err(|e| grid_error(&format!("mesh {what}"), e))
 }
 
 /// RAII tracker for pooled buffers acquired during one cleanup operation.
@@ -194,12 +189,15 @@ fn encode_kernel(
     entry: &str,
     specs: &[BindingSpec],
     entries: &[(u32, &wgpu::Buffer)],
-    blocks: u32,
+    grid: DispatchGrid,
 ) -> Result<()> {
     let device = ctx.device()?;
     let layout = cache.bind_group_layout(specs)?;
     let pipeline = cache.compute_pipeline(source, entry, specs)?;
     let group = create_group(device, "wgmesh-structural-kernel", &layout, entries)?;
+    if grid.blocks == 0 {
+        return Ok(());
+    }
     {
         let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
             label: Some("wgmesh-structural-kernel-pass"),
@@ -207,7 +205,7 @@ fn encode_kernel(
         });
         pass.set_pipeline(&pipeline);
         pass.set_bind_group(0, &group, &[]);
-        pass.dispatch_workgroups(blocks, 1, 1);
+        pass.dispatch_workgroups(grid.x, grid.y, 1);
     }
     Ok(())
 }
@@ -483,6 +481,7 @@ impl super::GpuExecutor {
                 let selected_scan_params = temps.uniform(&ScanParams::new(loop_count, true))?;
                 let contrib_scan_params = temps.uniform(&ScanParams::new(loop_count, true))?;
                 let blocks = validate_blocks(&ctx, loop_count, "hole loop stages")?;
+                let loop_grid = validate_workgroups(&ctx, loop_count, "hole loop reduction")?;
                 let make_params = || CleanupParams {
                     n: loop_count,
                     vertex_count,
@@ -515,7 +514,7 @@ impl super::GpuExecutor {
                         (9, &loop_perimeter),
                         (10, &loop_centroid_sum),
                     ],
-                    loop_count,
+                    loop_grid,
                 )?;
                 passes.record(1);
 

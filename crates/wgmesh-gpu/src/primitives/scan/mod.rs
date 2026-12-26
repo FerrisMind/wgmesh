@@ -5,11 +5,11 @@
 //! pass that adds block offsets (and the original value for inclusive scans).
 
 use bytemuck::{Pod, Zeroable};
-use wgmesh_core::ErrorDetail;
-use wgmesh_core::{Result, WgMeshError};
+use wgmesh_core::Result;
 
 use super::{validate_len, workgroup_count};
 use crate::error::{capture_gpu_errors, submit_encoder};
+use crate::mesh::dispatch::{DispatchGrid, checked_grid, grid_error};
 use crate::{BindingSpec, BufferKind, BufferPool, GpuContext, PipelineCache};
 
 const SCAN_WGSL: &str = include_str!("../../shaders/scan.wgsl");
@@ -156,15 +156,9 @@ fn scan_u32(
     result
 }
 
-fn validate_blocks(ctx: &GpuContext, n: u32) -> Result<u32> {
-    let blocks = workgroup_count(n);
-    let max = ctx.limits()?.max_compute_workgroups_per_dimension;
-    if blocks > max {
-        return Err(WgMeshError::LimitExceeded(ErrorDetail::new(format!(
-            "scan requires {blocks} workgroups, exceeding max_compute_workgroups_per_dimension {max}"
-        ))));
-    }
-    Ok(blocks)
+fn validate_blocks(ctx: &GpuContext, n: u32) -> Result<DispatchGrid> {
+    let limits = ctx.limits()?;
+    checked_grid(n, limits).map_err(|e| grid_error("scan", e))
 }
 
 /// Encode all scan passes into `encoder` (no submit/readback). `output` must have >= n u32 elements.
@@ -216,7 +210,7 @@ pub(crate) fn encode_scan_in_pass(
     if n == 0 {
         return Ok(());
     }
-    let blocks = validate_blocks(ctx, n)?;
+    let grid = validate_blocks(ctx, n)?;
     let device = ctx.device()?;
 
     let block_scan_specs = [
@@ -317,13 +311,13 @@ pub(crate) fn encode_scan_in_pass(
 
     pass.set_pipeline(&block_scan_pipeline);
     pass.set_bind_group(0, &block_scan_group, &[]);
-    pass.dispatch_workgroups(blocks, 1, 1);
+    pass.dispatch_workgroups(grid.x, grid.y, 1);
     pass.set_pipeline(&block_sums_pipeline);
     pass.set_bind_group(0, &block_sums_group, &[]);
     pass.dispatch_workgroups(1, 1, 1);
     pass.set_pipeline(&add_offsets_pipeline);
     pass.set_bind_group(0, &add_offsets_group, &[]);
-    pass.dispatch_workgroups(blocks, 1, 1);
+    pass.dispatch_workgroups(grid.x, grid.y, 1);
     Ok(())
 }
 

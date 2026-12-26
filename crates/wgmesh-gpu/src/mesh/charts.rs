@@ -22,7 +22,7 @@ use bytemuck::{Pod, Zeroable};
 use wgmesh_core::{ChartData, ComputeChartsOptions, Result, WgMeshError};
 
 use super::connectivity::{build_edge_adjacency, build_edges, read_counts};
-use super::dispatch::checked_blocks;
+use super::dispatch::checked_grid;
 use super::exact_math::exact_math_source;
 use super::geometry::build_face_geometry;
 use super::sort::{
@@ -190,7 +190,7 @@ fn preflight_chart_shape(face_count: u32, vertex_count: u32, limits: &wgpu::Limi
     let max_slots = face_count.checked_mul(3).ok_or_else(|| {
         WgMeshError::LimitExceeded(ErrorDetail::new("chart slot count overflow".to_owned()))
     })?;
-    let _ = checked_blocks(max_slots, limits)?;
+    let _ = checked_grid(max_slots, limits)?;
     let buffer_limit = limits
         .max_buffer_size
         .min(limits.max_storage_buffer_binding_size);
@@ -240,7 +240,7 @@ fn encode_chart(
         return Ok(0);
     }
     let limits = ctx.limits()?;
-    let blocks = checked_blocks(dispatch_items, limits)?;
+    let blocks = checked_grid(dispatch_items, limits)?;
     let params_buf = temps.uniform(pool, &params)?;
     let device = ctx.device()?;
     let mut specs = Vec::with_capacity(storage.len() + 1);
@@ -261,7 +261,7 @@ fn encode_chart(
         });
         pass.set_pipeline(&pipeline);
         pass.set_bind_group(0, &group, &[]);
-        pass.dispatch_workgroups(blocks, 1, 1);
+        pass.dispatch_workgroups(blocks.x, blocks.y, 1);
     }
     Ok(1)
 }
@@ -317,7 +317,7 @@ fn encode_scan_in(
     if n == 0 {
         return Ok(0);
     }
-    let _ = checked_blocks(n, ctx.limits()?)?;
+    let _ = checked_grid(n, ctx.limits()?)?;
     let scratch = ScanScratch::new(pool, n)?;
     temps.track(BufferKind::Storage, scratch.block_sums.clone());
     temps.track(BufferKind::Storage, scratch.block_offsets.clone());
@@ -606,7 +606,7 @@ fn run_charts(
         WgMeshError::LimitExceeded(ErrorDetail::new("chart pair slot overflow".to_owned()))
     })?;
     if pair_slots > 0 {
-        let _ = checked_blocks(pair_slots, limits)?;
+        let _ = checked_grid(pair_slots, limits)?;
     }
 
     let control = temps.acquire(pool, u32_bytes(CONTROL_SLOTS as u32))?;

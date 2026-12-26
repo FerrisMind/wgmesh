@@ -23,8 +23,11 @@ struct BvhProbeParams {
 var<private> xm_test_seed_bits: u32;
 
 @compute @workgroup_size(64)
-fn bvh_probe(@builtin(global_invocation_id) global_id: vec3<u32>) {
-    let index = global_id.x;
+fn bvh_probe(
+    @builtin(global_invocation_id) global_id: vec3<u32>,
+    @builtin(num_workgroups) grid: vec3<u32>
+) {
+    let index = global_id.x + global_id.y * grid.x * 64u;
     if (index >= params.count) {
         return;
     }
@@ -149,6 +152,22 @@ fn run_probe_with_source(
     assert!(!inputs.is_empty());
     assert_eq!(inputs.len() % stride, 0);
     let count = u32::try_from(inputs.len() / stride).expect("case count fits u32");
+    let blocks = count.div_ceil(64);
+    let cap = ctx
+        .limits()
+        .expect("GPU limits")
+        .max_compute_workgroups_per_dimension;
+    assert!(
+        cap > 0,
+        "bvh numeric probe requires a nonzero 2D grid capacity"
+    );
+    assert!(
+        u64::from(blocks) <= u64::from(cap) * u64::from(cap),
+        "bvh numeric probe requires {blocks} workgroups, exceeding the 2D grid capacity {cap}x{cap}"
+    );
+    let x = blocks.min(cap);
+    let y = blocks.div_ceil(x);
+    assert!(y <= cap, "2D grid capacity {cap}x{cap} cannot fit y={y}");
     let params = ProbeParams {
         z: 0,
         mode,
@@ -210,7 +229,7 @@ fn run_probe_with_source(
         });
         pass.set_pipeline(&pipeline);
         pass.set_bind_group(0, &group, &[]);
-        pass.dispatch_workgroups(count.div_ceil(64), 1, 1);
+        pass.dispatch_workgroups(x, y, 1);
     }
     let _ = ctx.queue().expect("queue").submit([encoder.finish()]);
     let raw = pool

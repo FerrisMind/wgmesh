@@ -44,8 +44,11 @@ struct SimplifyParams {
 @group(0) @binding(15) var<storage, read_write> clear_target: array<u32>;
 
 @compute @workgroup_size(64)
-fn clear_u32(@builtin(global_invocation_id) global_id: vec3<u32>) {
-    let index = global_id.x;
+fn clear_u32(
+    @builtin(global_invocation_id) global_id: vec3<u32>,
+    @builtin(num_workgroups) grid: vec3<u32>,
+) {
+    let index = global_id.x + global_id.y * grid.x * 64u;
     if (index >= params.n) {
         return;
     }
@@ -55,8 +58,11 @@ fn clear_u32(@builtin(global_invocation_id) global_id: vec3<u32>) {
 // CPU valid-face filter: reject repeated-index triangles (indices are already
 // bounds-checked by mesh upload).
 @compute @workgroup_size(64)
-fn face_valid_flags(@builtin(global_invocation_id) global_id: vec3<u32>) {
-    let face_id = global_id.x;
+fn face_valid_flags(
+    @builtin(global_invocation_id) global_id: vec3<u32>,
+    @builtin(num_workgroups) grid: vec3<u32>,
+) {
+    let face_id = global_id.x + global_id.y * grid.x * 64u;
     if (face_id >= params.face_count) {
         return;
     }
@@ -67,8 +73,11 @@ fn face_valid_flags(@builtin(global_invocation_id) global_id: vec3<u32>) {
 }
 
 @compute @workgroup_size(64)
-fn scatter_valid_faces(@builtin(global_invocation_id) global_id: vec3<u32>) {
-    let face_id = global_id.x;
+fn scatter_valid_faces(
+    @builtin(global_invocation_id) global_id: vec3<u32>,
+    @builtin(num_workgroups) grid: vec3<u32>,
+) {
+    let face_id = global_id.x + global_id.y * grid.x * 64u;
     if (face_id >= params.face_count) {
         return;
     }
@@ -80,8 +89,11 @@ fn scatter_valid_faces(@builtin(global_invocation_id) global_id: vec3<u32>) {
 }
 
 @compute @workgroup_size(64)
-fn vertex_keep_flags(@builtin(global_invocation_id) global_id: vec3<u32>) {
-    let vertex = global_id.x;
+fn vertex_keep_flags(
+    @builtin(global_invocation_id) global_id: vec3<u32>,
+    @builtin(num_workgroups) grid: vec3<u32>,
+) {
+    let vertex = global_id.x + global_id.y * grid.x * 64u;
     if (vertex >= params.n) {
         return;
     }
@@ -93,8 +105,11 @@ fn vertex_keep_flags(@builtin(global_invocation_id) global_id: vec3<u32>) {
 }
 
 @compute @workgroup_size(64)
-fn compute_vertex_new_id(@builtin(global_invocation_id) global_id: vec3<u32>) {
-    let vertex = global_id.x;
+fn compute_vertex_new_id(
+    @builtin(global_invocation_id) global_id: vec3<u32>,
+    @builtin(num_workgroups) grid: vec3<u32>,
+) {
+    let vertex = global_id.x + global_id.y * grid.x * 64u;
     if (vertex >= params.n) {
         return;
     }
@@ -107,8 +122,11 @@ fn compute_vertex_new_id(@builtin(global_invocation_id) global_id: vec3<u32>) {
 }
 
 @compute @workgroup_size(64)
-fn vertex_scatter(@builtin(global_invocation_id) global_id: vec3<u32>) {
-    let vertex = global_id.x;
+fn vertex_scatter(
+    @builtin(global_invocation_id) global_id: vec3<u32>,
+    @builtin(num_workgroups) grid: vec3<u32>,
+) {
+    let vertex = global_id.x + global_id.y * grid.x * 64u;
     if (vertex >= params.n) {
         return;
     }
@@ -124,8 +142,11 @@ fn vertex_scatter(@builtin(global_invocation_id) global_id: vec3<u32>) {
 }
 
 @compute @workgroup_size(64)
-fn face_keep_flags(@builtin(global_invocation_id) global_id: vec3<u32>) {
-    let face_id = global_id.x;
+fn face_keep_flags(
+    @builtin(global_invocation_id) global_id: vec3<u32>,
+    @builtin(num_workgroups) grid: vec3<u32>,
+) {
+    let face_id = global_id.x + global_id.y * grid.x * 64u;
     if (face_id >= params.n) {
         return;
     }
@@ -138,8 +159,11 @@ fn face_keep_flags(@builtin(global_invocation_id) global_id: vec3<u32>) {
 }
 
 @compute @workgroup_size(64)
-fn face_scatter(@builtin(global_invocation_id) global_id: vec3<u32>) {
-    let face_id = global_id.x;
+fn face_scatter(
+    @builtin(global_invocation_id) global_id: vec3<u32>,
+    @builtin(num_workgroups) grid: vec3<u32>,
+) {
+    let face_id = global_id.x + global_id.y * grid.x * 64u;
     if (face_id >= params.n) {
         return;
     }
@@ -155,8 +179,11 @@ fn face_scatter(@builtin(global_invocation_id) global_id: vec3<u32>) {
 }
 
 @compute @workgroup_size(64)
-fn mark_referenced(@builtin(global_invocation_id) global_id: vec3<u32>) {
-    let face_id = global_id.x;
+fn mark_referenced(
+    @builtin(global_invocation_id) global_id: vec3<u32>,
+    @builtin(num_workgroups) grid: vec3<u32>,
+) {
+    let face_id = global_id.x + global_id.y * grid.x * 64u;
     if (face_id >= params.face_count) {
         return;
     }
@@ -167,8 +194,11 @@ fn mark_referenced(@builtin(global_invocation_id) global_id: vec3<u32>) {
 }
 
 @compute @workgroup_size(64)
-fn final_keep_flags(@builtin(global_invocation_id) global_id: vec3<u32>) {
-    let vertex = global_id.x;
+fn final_keep_flags(
+    @builtin(global_invocation_id) global_id: vec3<u32>,
+    @builtin(num_workgroups) grid: vec3<u32>,
+) {
+    let vertex = global_id.x + global_id.y * grid.x * 64u;
     if (vertex >= params.vertex_count) {
         return;
     }
@@ -176,8 +206,11 @@ fn final_keep_flags(@builtin(global_invocation_id) global_id: vec3<u32>) {
 }
 
 @compute @workgroup_size(64)
-fn final_new_id(@builtin(global_invocation_id) global_id: vec3<u32>) {
-    let vertex = global_id.x;
+fn final_new_id(
+    @builtin(global_invocation_id) global_id: vec3<u32>,
+    @builtin(num_workgroups) grid: vec3<u32>,
+) {
+    let vertex = global_id.x + global_id.y * grid.x * 64u;
     if (vertex >= params.vertex_count) {
         return;
     }
@@ -189,8 +222,11 @@ fn final_new_id(@builtin(global_invocation_id) global_id: vec3<u32>) {
 }
 
 @compute @workgroup_size(64)
-fn final_vertex_scatter(@builtin(global_invocation_id) global_id: vec3<u32>) {
-    let vertex = global_id.x;
+fn final_vertex_scatter(
+    @builtin(global_invocation_id) global_id: vec3<u32>,
+    @builtin(num_workgroups) grid: vec3<u32>,
+) {
+    let vertex = global_id.x + global_id.y * grid.x * 64u;
     if (vertex >= params.vertex_count) {
         return;
     }
@@ -203,8 +239,11 @@ fn final_vertex_scatter(@builtin(global_invocation_id) global_id: vec3<u32>) {
 }
 
 @compute @workgroup_size(64)
-fn final_face_remap(@builtin(global_invocation_id) global_id: vec3<u32>) {
-    let face_id = global_id.x;
+fn final_face_remap(
+    @builtin(global_invocation_id) global_id: vec3<u32>,
+    @builtin(num_workgroups) grid: vec3<u32>,
+) {
+    let face_id = global_id.x + global_id.y * grid.x * 64u;
     if (face_id >= params.face_count) {
         return;
     }

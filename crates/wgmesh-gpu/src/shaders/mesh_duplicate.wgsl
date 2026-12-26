@@ -33,8 +33,11 @@ struct DuplicateParams {
 @group(0) @binding(13) var<storage, read_write> keep_flags: array<u32>;
 
 @compute @workgroup_size(64)
-fn face_sorted_keys(@builtin(global_invocation_id) global_id: vec3<u32>) {
-    let face_id = global_id.x;
+fn face_sorted_keys(
+    @builtin(global_invocation_id) global_id: vec3<u32>,
+    @builtin(num_workgroups) grid: vec3<u32>,
+) {
+    let face_id = global_id.x + global_id.y * grid.x * 64u;
     if (face_id >= params.n) {
         return;
     }
@@ -64,8 +67,11 @@ fn face_sorted_keys(@builtin(global_invocation_id) global_id: vec3<u32>) {
 }
 
 @compute @workgroup_size(64)
-fn gather_by_order(@builtin(global_invocation_id) global_id: vec3<u32>) {
-    let index = global_id.x;
+fn gather_by_order(
+    @builtin(global_invocation_id) global_id: vec3<u32>,
+    @builtin(num_workgroups) grid: vec3<u32>,
+) {
+    let index = global_id.x + global_id.y * grid.x * 64u;
     if (index >= params.n) {
         return;
     }
@@ -73,8 +79,11 @@ fn gather_by_order(@builtin(global_invocation_id) global_id: vec3<u32>) {
 }
 
 @compute @workgroup_size(64)
-fn mark_duplicate_keep(@builtin(global_invocation_id) global_id: vec3<u32>) {
-    let index = global_id.x;
+fn mark_duplicate_keep(
+    @builtin(global_invocation_id) global_id: vec3<u32>,
+    @builtin(num_workgroups) grid: vec3<u32>,
+) {
+    let index = global_id.x + global_id.y * grid.x * 64u;
     if (index >= params.n) {
         return;
     }

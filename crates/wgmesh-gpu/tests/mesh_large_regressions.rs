@@ -50,7 +50,10 @@ fn assert_large_mesh_matches_cpu(rows: u32, cols: u32, label: &str) {
         .connectivity(&gpu_mesh)
         .unwrap_or_else(|err| panic!("{label}: GPU connectivity failed: {err}"));
     let cpu_connectivity = cpu_connectivity::compute(&data).expect("CPU connectivity");
-    assert_eq!(gpu_connectivity, cpu_connectivity, "{label}: connectivity");
+    assert!(
+        gpu_connectivity == cpu_connectivity,
+        "{label}: connectivity mismatch"
+    );
 
     let gpu_geometry = executor
         .geometry(&gpu_mesh)
@@ -124,4 +127,11 @@ fn large_grid_crossing_65k_and_200k_slots_matches_cpu() {
     // 130,000 faces / 390,000 directed slots crosses 65,536, 131,072 and
     // 208,352 slot boundaries and needs thousands of radix workgroups.
     assert_large_mesh_matches_cpu(260, 250, "grid 260x250");
+}
+
+#[test]
+fn million_face_grid_matches_cpu() {
+    let start = std::time::Instant::now();
+    assert_large_mesh_matches_cpu(500, 1000, "grid 500x1000");
+    eprintln!("1M-face regression duration: {:?}", start.elapsed());
 }

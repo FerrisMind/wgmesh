@@ -56,7 +56,7 @@ use wgmesh_core::{
     SignedDistanceOptions, WgMeshError,
 };
 
-use super::dispatch::checked_blocks;
+use super::dispatch::{DispatchGrid, checked_blocks};
 use super::exact_math::exact_math_source;
 use super::sort::stable_sort_pairs_u32_gpu;
 use super::storage::{GpuMeshData, PassStats, validate_storage_buffer_len};
@@ -725,6 +725,7 @@ impl GpuBvh {
 
         let limits = self.context.limits()?;
         let blocks = preflight_query_count(count, limits)?;
+        let grid = DispatchGrid::from_blocks(blocks, limits.max_compute_workgroups_per_dimension)?;
         let device = self.context.device()?;
         let queue = self.context.queue()?;
         let scalar_bytes = u64::from(count) * 4;
@@ -807,7 +808,7 @@ impl GpuBvh {
                 });
                 pass.set_pipeline(&pipeline);
                 pass.set_bind_group(0, &group, &[]);
-                pass.dispatch_workgroups(blocks, 1, 1);
+                pass.dispatch_workgroups(grid.x, grid.y, 1);
             }
             submit_encoder_labeled(device, queue, encoder, "bvh unsigned distance query")?;
 
@@ -881,6 +882,7 @@ impl GpuBvh {
 
         let limits = self.context.limits()?;
         let blocks = preflight_query_count(count, limits)?;
+        let grid = DispatchGrid::from_blocks(blocks, limits.max_compute_workgroups_per_dimension)?;
         let device = self.context.device()?;
         let queue = self.context.queue()?;
         let scalar_bytes = u64::from(count) * 4;
@@ -975,7 +977,7 @@ impl GpuBvh {
                 });
                 pass.set_pipeline(&pipeline);
                 pass.set_bind_group(0, &group, &[]);
-                pass.dispatch_workgroups(blocks, 1, 1);
+                pass.dispatch_workgroups(grid.x, grid.y, 1);
             }
             submit_encoder_labeled(device, queue, encoder, "bvh ray trace query")?;
 
@@ -1051,6 +1053,7 @@ impl GpuBvh {
 
         let limits = self.context.limits()?;
         let blocks = preflight_query_count(count, limits)?;
+        let grid = DispatchGrid::from_blocks(blocks, limits.max_compute_workgroups_per_dimension)?;
         let device = self.context.device()?;
         let queue = self.context.queue()?;
         let scalar_bytes = u64::from(count) * 4;
@@ -1132,7 +1135,7 @@ impl GpuBvh {
                 });
                 pass.set_pipeline(&pipeline);
                 pass.set_bind_group(0, &group, &[]);
-                pass.dispatch_workgroups(blocks, 1, 1);
+                pass.dispatch_workgroups(grid.x, grid.y, 1);
             }
             submit_encoder_labeled(device, queue, encoder, "bvh signed distance query")?;
 
@@ -1172,8 +1175,9 @@ impl GpuBvh {
 ///
 /// # Errors
 ///
-/// Returns [`WgMeshError::LimitExceeded`] when the required workgroups exceed
-/// `limits.max_compute_workgroups_per_dimension`.
+/// Returns [`WgMeshError::LimitExceeded`] when the query count needs a
+/// workgroup grid that cannot be represented within
+/// `limits.max_compute_workgroups_per_dimension` per dimension.
 pub(crate) fn preflight_query_count(count: u32, limits: &wgpu::Limits) -> Result<u32> {
     checked_blocks(count, limits)
 }
@@ -1282,13 +1286,18 @@ fn encode_build_kernel(
             entries: &bind_entries,
         })
     })?;
+    if blocks == 0 {
+        return Ok(());
+    }
+    let max = ctx.limits()?.max_compute_workgroups_per_dimension;
+    let grid = DispatchGrid::from_blocks(blocks, max)?;
     let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
         label: Some("wgmesh-bvh-build-pass"),
         timestamp_writes: None,
     });
     pass.set_pipeline(&pipeline);
     pass.set_bind_group(0, &group, &[]);
-    pass.dispatch_workgroups(blocks, 1, 1);
+    pass.dispatch_workgroups(grid.x, grid.y, 1);
     Ok(())
 }
 

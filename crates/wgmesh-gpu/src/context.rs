@@ -66,12 +66,72 @@ impl GpuContext {
     /// See [`GpuContext::new`]. Only `Backend::Gpu(_)` propagates adapter/device failures;
     /// `Backend::Auto` falls back to a CPU context on those failures.
     pub fn with_backends(backend: Backend, backends: wgpu::Backends) -> Result<Self> {
+        Self::with_backends_and_limit(backend, backends, None)
+    }
+
+    /// Create an execution context with an explicit wgpu backend mask, optional adapter
+    /// name filter, and optional lower
+    /// `max_compute_workgroups_per_dimension` limit.
+    ///
+    /// With `max_compute_workgroups_per_dimension == None` this behaves exactly like
+    /// [`GpuContext::with_adapter`]. With `Some(limit)`, every limit starts at
+    /// `wgpu::Limits::defaults()` except `max_compute_workgroups_per_dimension`, which is set to
+    /// `limit` (tests use this to exercise the 2D dispatch grid on small meshes; `limit` should
+    /// not exceed the WebGPU default 65535). The requested limits are validated against the
+    /// selected adapter, so a `limit` above the adapter's own limit fails with
+    /// `BackendUnsupported`.
+    ///
+    /// # Errors
+    /// Same as [`GpuContext::with_adapter`], including `BackendUnsupported` when the adapter
+    /// cannot satisfy the requested workgroup limit.
+    pub fn with_adapter_max_workgroups(
+        backend: Backend,
+        backends: wgpu::Backends,
+        adapter_filter: Option<&str>,
+        max_compute_workgroups_per_dimension: Option<u32>,
+    ) -> Result<Self> {
+        let Some(filter) = normalize_adapter_filter(adapter_filter) else {
+            return Self::with_backends_and_limit(
+                backend,
+                backends,
+                max_compute_workgroups_per_dimension,
+            );
+        };
+        if backend == Backend::Cpu {
+            return Ok(Self::cpu_context(Backend::Cpu));
+        }
+
+        let gpu =
+            create_filtered_gpu_resources(backends, filter, max_compute_workgroups_per_dimension)?;
+        let effective = match backend {
+            Backend::Auto => Backend::Gpu(AdapterPreference::Auto),
+            Backend::Gpu(_) => backend,
+            Backend::Cpu => Backend::Cpu,
+        };
+        Ok(Self {
+            inner: Arc::new(GpuContextInner {
+                requested: backend,
+                effective,
+                gpu: Some(gpu),
+            }),
+        })
+    }
+
+    fn with_backends_and_limit(
+        backend: Backend,
+        backends: wgpu::Backends,
+        max_compute_workgroups_per_dimension: Option<u32>,
+    ) -> Result<Self> {
         if backend == Backend::Cpu {
             return Ok(Self::cpu_context(Backend::Cpu));
         }
 
         let power_preference = select_power_preference(backend)?;
-        match create_gpu_resources(power_preference, backends) {
+        match create_gpu_resources(
+            power_preference,
+            backends,
+            max_compute_workgroups_per_dimension,
+        ) {
             Ok(gpu) => {
                 let effective = match backend {
                     Backend::Auto => Backend::Gpu(AdapterPreference::Auto),
@@ -117,26 +177,7 @@ impl GpuContext {
         backends: wgpu::Backends,
         adapter_filter: Option<&str>,
     ) -> Result<Self> {
-        let Some(filter) = normalize_adapter_filter(adapter_filter) else {
-            return Self::with_backends(backend, backends);
-        };
-        if backend == Backend::Cpu {
-            return Ok(Self::cpu_context(Backend::Cpu));
-        }
-
-        let gpu = create_filtered_gpu_resources(backends, filter)?;
-        let effective = match backend {
-            Backend::Auto => Backend::Gpu(AdapterPreference::Auto),
-            Backend::Gpu(_) => backend,
-            Backend::Cpu => Backend::Cpu,
-        };
-        Ok(Self {
-            inner: Arc::new(GpuContextInner {
-                requested: backend,
-                effective,
-                gpu: Some(gpu),
-            }),
-        })
+        Self::with_adapter_max_workgroups(backend, backends, adapter_filter, None)
     }
 
     fn cpu_context(requested: Backend) -> Self {
@@ -240,6 +281,7 @@ fn is_gpu_unavailable(err: &WgMeshError) -> bool {
 fn create_gpu_resources(
     power_preference: wgpu::PowerPreference,
     backends: wgpu::Backends,
+    max_compute_workgroups_per_dimension: Option<u32>,
 ) -> Result<GpuResources> {
     let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
     desc.backends = backends;
@@ -261,7 +303,7 @@ fn create_gpu_resources(
         )));
     }
 
-    let required = wgpu::Limits::defaults();
+    let required = required_limits(max_compute_workgroups_per_dimension);
     validate_adapter_limits(&required, &adapter.limits())?;
 
     let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
@@ -301,7 +343,11 @@ fn select_power_preference(backend: Backend) -> Result<wgpu::PowerPreference> {
     }
 }
 
-fn create_filtered_gpu_resources(backends: wgpu::Backends, filter: &str) -> Result<GpuResources> {
+fn create_filtered_gpu_resources(
+    backends: wgpu::Backends,
+    filter: &str,
+    max_compute_workgroups_per_dimension: Option<u32>,
+) -> Result<GpuResources> {
     let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
     desc.backends = backends;
     let instance = wgpu::Instance::new(desc);
@@ -319,7 +365,7 @@ fn create_filtered_gpu_resources(backends: wgpu::Backends, filter: &str) -> Resu
         )));
     }
 
-    let required = wgpu::Limits::defaults();
+    let required = required_limits(max_compute_workgroups_per_dimension);
     validate_adapter_limits(&required, &adapter.limits())?;
 
     let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
@@ -343,6 +389,14 @@ fn create_filtered_gpu_resources(backends: wgpu::Backends, filter: &str) -> Resu
         downlevel_flags,
         _error_sink: error_sink,
     })
+}
+
+fn required_limits(max_compute_workgroups_per_dimension: Option<u32>) -> wgpu::Limits {
+    let mut limits = wgpu::Limits::defaults();
+    if let Some(max) = max_compute_workgroups_per_dimension {
+        limits.max_compute_workgroups_per_dimension = max;
+    }
+    limits
 }
 
 fn normalize_adapter_filter(filter: Option<&str>) -> Option<&str> {

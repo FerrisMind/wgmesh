@@ -11,7 +11,7 @@
 use wgmesh_core::ErrorDetail;
 use wgmesh_core::{Result, WgMeshError};
 
-use super::dispatch::checked_blocks;
+use super::dispatch::{DispatchGrid, checked_blocks};
 use super::params::IndexParams;
 use super::storage::PassStats;
 use crate::error::{capture_gpu_errors, submit_encoder_labeled};
@@ -179,9 +179,14 @@ fn encode_sort_kernel(
         label: Some("wgmesh-bvh-sort-pass"),
         timestamp_writes: None,
     });
+    if blocks == 0 {
+        return Ok(());
+    }
+    let max = ctx.limits()?.max_compute_workgroups_per_dimension;
+    let grid = DispatchGrid::from_blocks(blocks, max)?;
     pass.set_pipeline(&pipeline);
     pass.set_bind_group(0, &group, &[]);
-    pass.dispatch_workgroups(blocks, 1, 1);
+    pass.dispatch_workgroups(grid.x, grid.y, 1);
     Ok(())
 }
 

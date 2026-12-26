@@ -6,8 +6,11 @@
 // `assign_roots` touch integer atomics, and no entry uses float atomics.
 
 @compute @workgroup_size(64)
-fn init_iota(@builtin(global_invocation_id) global_id: vec3<u32>) {
-    let index = global_id.x;
+fn init_iota(
+    @builtin(global_invocation_id) global_id: vec3<u32>,
+    @builtin(num_workgroups) grid: vec3<u32>,
+) {
+    let index = global_id.x + global_id.y * grid.x * 64u;
     if (index >= params.n) {
         return;
     }
@@ -26,8 +29,11 @@ fn reset_control(@builtin(global_invocation_id) global_id: vec3<u32>) {
 }
 
 @compute @workgroup_size(64)
-fn chart_adj_init(@builtin(global_invocation_id) global_id: vec3<u32>) {
-    let index = global_id.x;
+fn chart_adj_init(
+    @builtin(global_invocation_id) global_id: vec3<u32>,
+    @builtin(num_workgroups) grid: vec3<u32>,
+) {
+    let index = global_id.x + global_id.y * grid.x * 64u;
     if (index >= params.n) {
         return;
     }
@@ -54,8 +60,11 @@ fn chart_adj_init(@builtin(global_invocation_id) global_id: vec3<u32>) {
 }
 
 @compute @workgroup_size(64)
-fn run_flags_lex(@builtin(global_invocation_id) global_id: vec3<u32>) {
-    let index = global_id.x;
+fn run_flags_lex(
+    @builtin(global_invocation_id) global_id: vec3<u32>,
+    @builtin(num_workgroups) grid: vec3<u32>,
+) {
+    let index = global_id.x + global_id.y * grid.x * 64u;
     if (index >= params.n) {
         return;
     }
@@ -69,8 +78,11 @@ fn run_flags_lex(@builtin(global_invocation_id) global_id: vec3<u32>) {
 }
 
 @compute @workgroup_size(64)
-fn run_flags_u32(@builtin(global_invocation_id) global_id: vec3<u32>) {
-    let index = global_id.x;
+fn run_flags_u32(
+    @builtin(global_invocation_id) global_id: vec3<u32>,
+    @builtin(num_workgroups) grid: vec3<u32>,
+) {
+    let index = global_id.x + global_id.y * grid.x * 64u;
     if (index >= params.n) {
         return;
     }
@@ -82,8 +94,11 @@ fn run_flags_u32(@builtin(global_invocation_id) global_id: vec3<u32>) {
 }
 
 @compute @workgroup_size(64)
-fn map_run_flags(@builtin(global_invocation_id) global_id: vec3<u32>) {
-    let index = global_id.x;
+fn map_run_flags(
+    @builtin(global_invocation_id) global_id: vec3<u32>,
+    @builtin(num_workgroups) grid: vec3<u32>,
+) {
+    let index = global_id.x + global_id.y * grid.x * 64u;
     if (index >= params.n) {
         return;
     }
@@ -95,8 +110,11 @@ fn map_run_flags(@builtin(global_invocation_id) global_id: vec3<u32>) {
 }
 
 @compute @workgroup_size(64)
-fn face_id_run_flags(@builtin(global_invocation_id) global_id: vec3<u32>) {
-    let index = global_id.x;
+fn face_id_run_flags(
+    @builtin(global_invocation_id) global_id: vec3<u32>,
+    @builtin(num_workgroups) grid: vec3<u32>,
+) {
+    let index = global_id.x + global_id.y * grid.x * 64u;
     if (index >= params.n) {
         return;
     }
@@ -108,8 +126,11 @@ fn face_id_run_flags(@builtin(global_invocation_id) global_id: vec3<u32>) {
 }
 
 @compute @workgroup_size(64)
-fn compact_run_starts(@builtin(global_invocation_id) global_id: vec3<u32>) {
-    let index = global_id.x;
+fn compact_run_starts(
+    @builtin(global_invocation_id) global_id: vec3<u32>,
+    @builtin(num_workgroups) grid: vec3<u32>,
+) {
+    let index = global_id.x + global_id.y * grid.x * 64u;
     if (index >= params.n) {
         return;
     }
@@ -122,8 +143,11 @@ fn compact_run_starts(@builtin(global_invocation_id) global_id: vec3<u32>) {
 }
 
 @compute @workgroup_size(64)
-fn segment_adj_sum(@builtin(global_invocation_id) global_id: vec3<u32>) {
-    let group = global_id.x;
+fn segment_adj_sum(
+    @builtin(global_invocation_id) global_id: vec3<u32>,
+    @builtin(num_workgroups) grid: vec3<u32>,
+) {
+    let group = global_id.x + global_id.y * grid.x * 64u;
     if (group >= params.n) {
         return;
     }
@@ -155,8 +179,11 @@ fn segment_adj_sum(@builtin(global_invocation_id) global_id: vec3<u32>) {
 }
 
 @compute @workgroup_size(64)
-fn edge_slots(@builtin(global_invocation_id) global_id: vec3<u32>) {
-    let edge = global_id.x;
+fn edge_slots(
+    @builtin(global_invocation_id) global_id: vec3<u32>,
+    @builtin(num_workgroups) grid: vec3<u32>,
+) {
+    let edge = global_id.x + global_id.y * grid.x * 64u;
     if (edge >= params.n) {
         return;
     }
@@ -168,8 +195,11 @@ fn edge_slots(@builtin(global_invocation_id) global_id: vec3<u32>) {
 }
 
 @compute @workgroup_size(64)
-fn chart_edge_offsets(@builtin(global_invocation_id) global_id: vec3<u32>) {
-    let chart = global_id.x;
+fn chart_edge_offsets(
+    @builtin(global_invocation_id) global_id: vec3<u32>,
+    @builtin(num_workgroups) grid: vec3<u32>,
+) {
+    let chart = global_id.x + global_id.y * grid.x * 64u;
     if (chart >= params.n) {
         return;
     }
@@ -191,8 +221,11 @@ fn chart_edge_offsets(@builtin(global_invocation_id) global_id: vec3<u32>) {
 }
 
 @compute @workgroup_size(64)
-fn chart_face_offsets(@builtin(global_invocation_id) global_id: vec3<u32>) {
-    let chart = global_id.x;
+fn chart_face_offsets(
+    @builtin(global_invocation_id) global_id: vec3<u32>,
+    @builtin(num_workgroups) grid: vec3<u32>,
+) {
+    let chart = global_id.x + global_id.y * grid.x * 64u;
     if (chart >= params.n) {
         return;
     }
@@ -214,8 +247,11 @@ fn chart_face_offsets(@builtin(global_invocation_id) global_id: vec3<u32>) {
 }
 
 @compute @workgroup_size(64)
-fn chart_vertex_offsets(@builtin(global_invocation_id) global_id: vec3<u32>) {
-    let chart = global_id.x;
+fn chart_vertex_offsets(
+    @builtin(global_invocation_id) global_id: vec3<u32>,
+    @builtin(num_workgroups) grid: vec3<u32>,
+) {
+    let chart = global_id.x + global_id.y * grid.x * 64u;
     if (chart >= params.n) {
         return;
     }
@@ -237,8 +273,11 @@ fn chart_vertex_offsets(@builtin(global_invocation_id) global_id: vec3<u32>) {
 }
 
 @compute @workgroup_size(64)
-fn chart_perims(@builtin(global_invocation_id) global_id: vec3<u32>) {
-    let chart = global_id.x;
+fn chart_perims(
+    @builtin(global_invocation_id) global_id: vec3<u32>,
+    @builtin(num_workgroups) grid: vec3<u32>,
+) {
+    let chart = global_id.x + global_id.y * grid.x * 64u;
     if (chart >= params.n) {
         return;
     }
@@ -260,8 +299,11 @@ fn chart_perims(@builtin(global_invocation_id) global_id: vec3<u32>) {
 }
 
 @compute @workgroup_size(64)
-fn chart_cones(@builtin(global_invocation_id) global_id: vec3<u32>) {
-    let chart = global_id.x;
+fn chart_cones(
+    @builtin(global_invocation_id) global_id: vec3<u32>,
+    @builtin(num_workgroups) grid: vec3<u32>,
+) {
+    let chart = global_id.x + global_id.y * grid.x * 64u;
     if (chart >= params.n) {
         return;
     }
@@ -292,8 +334,11 @@ fn chart_cones(@builtin(global_invocation_id) global_id: vec3<u32>) {
 }
 
 @compute @workgroup_size(64)
-fn chart_edge_costs(@builtin(global_invocation_id) global_id: vec3<u32>) {
-    let edge = global_id.x;
+fn chart_edge_costs(
+    @builtin(global_invocation_id) global_id: vec3<u32>,
+    @builtin(num_workgroups) grid: vec3<u32>,
+) {
+    let edge = global_id.x + global_id.y * grid.x * 64u;
     if (edge >= params.n) {
         return;
     }
@@ -334,8 +379,11 @@ fn chart_edge_costs(@builtin(global_invocation_id) global_id: vec3<u32>) {
 }
 
 @compute @workgroup_size(64)
-fn propagate_cost(@builtin(global_invocation_id) global_id: vec3<u32>) {
-    let chart = global_id.x;
+fn propagate_cost(
+    @builtin(global_invocation_id) global_id: vec3<u32>,
+    @builtin(num_workgroups) grid: vec3<u32>,
+) {
+    let chart = global_id.x + global_id.y * grid.x * 64u;
     if (chart >= params.n) {
         return;
     }
@@ -360,8 +408,11 @@ fn propagate_cost(@builtin(global_invocation_id) global_id: vec3<u32>) {
 }
 
 @compute @workgroup_size(64)
-fn collapse_edges(@builtin(global_invocation_id) global_id: vec3<u32>) {
-    let edge = global_id.x;
+fn collapse_edges(
+    @builtin(global_invocation_id) global_id: vec3<u32>,
+    @builtin(num_workgroups) grid: vec3<u32>,
+) {
+    let edge = global_id.x + global_id.y * grid.x * 64u;
     if (edge >= params.n) {
         return;
     }
@@ -419,8 +470,11 @@ fn collapse_edges(@builtin(global_invocation_id) global_id: vec3<u32>) {
 }
 
 @compute @workgroup_size(64)
-fn map_scatter(@builtin(global_invocation_id) global_id: vec3<u32>) {
-    let index = global_id.x;
+fn map_scatter(
+    @builtin(global_invocation_id) global_id: vec3<u32>,
+    @builtin(num_workgroups) grid: vec3<u32>,
+) {
+    let index = global_id.x + global_id.y * grid.x * 64u;
     if (index >= params.n) {
         return;
     }
@@ -431,8 +485,11 @@ fn map_scatter(@builtin(global_invocation_id) global_id: vec3<u32>) {
 }
 
 @compute @workgroup_size(64)
-fn face_id_scatter(@builtin(global_invocation_id) global_id: vec3<u32>) {
-    let index = global_id.x;
+fn face_id_scatter(
+    @builtin(global_invocation_id) global_id: vec3<u32>,
+    @builtin(num_workgroups) grid: vec3<u32>,
+) {
+    let index = global_id.x + global_id.y * grid.x * 64u;
     if (index >= params.n) {
         return;
     }
@@ -443,8 +500,11 @@ fn face_id_scatter(@builtin(global_invocation_id) global_id: vec3<u32>) {
 }
 
 @compute @workgroup_size(64)
-fn remap_faces(@builtin(global_invocation_id) global_id: vec3<u32>) {
-    let face = global_id.x;
+fn remap_faces(
+    @builtin(global_invocation_id) global_id: vec3<u32>,
+    @builtin(num_workgroups) grid: vec3<u32>,
+) {
+    let face = global_id.x + global_id.y * grid.x * 64u;
     if (face >= params.n) {
         return;
     }
@@ -457,8 +517,11 @@ fn remap_faces(@builtin(global_invocation_id) global_id: vec3<u32>) {
 }
 
 @compute @workgroup_size(64)
-fn refine_candidates(@builtin(global_invocation_id) global_id: vec3<u32>) {
-    let face = global_id.x;
+fn refine_candidates(
+    @builtin(global_invocation_id) global_id: vec3<u32>,
+    @builtin(num_workgroups) grid: vec3<u32>,
+) {
+    let face = global_id.x + global_id.y * grid.x * 64u;
     if (face >= params.n) {
         return;
     }
@@ -525,8 +588,11 @@ fn refine_candidates(@builtin(global_invocation_id) global_id: vec3<u32>) {
 }
 
 @compute @workgroup_size(64)
-fn refine_choose(@builtin(global_invocation_id) global_id: vec3<u32>) {
-    let face = global_id.x;
+fn refine_choose(
+    @builtin(global_invocation_id) global_id: vec3<u32>,
+    @builtin(num_workgroups) grid: vec3<u32>,
+) {
+    let face = global_id.x + global_id.y * grid.x * 64u;
     if (face >= params.n) {
         return;
     }
@@ -564,8 +630,11 @@ fn refine_choose(@builtin(global_invocation_id) global_id: vec3<u32>) {
 }
 
 @compute @workgroup_size(64)
-fn dsu_hook(@builtin(global_invocation_id) global_id: vec3<u32>) {
-    let pair = global_id.x;
+fn dsu_hook(
+    @builtin(global_invocation_id) global_id: vec3<u32>,
+    @builtin(num_workgroups) grid: vec3<u32>,
+) {
+    let pair = global_id.x + global_id.y * grid.x * 64u;
     if (pair >= params.n) {
         return;
     }
@@ -591,8 +660,11 @@ fn dsu_hook(@builtin(global_invocation_id) global_id: vec3<u32>) {
 }
 
 @compute @workgroup_size(64)
-fn dsu_compress(@builtin(global_invocation_id) global_id: vec3<u32>) {
-    let face = global_id.x;
+fn dsu_compress(
+    @builtin(global_invocation_id) global_id: vec3<u32>,
+    @builtin(num_workgroups) grid: vec3<u32>,
+) {
+    let face = global_id.x + global_id.y * grid.x * 64u;
     if (face >= params.n) {
         return;
     }
@@ -603,8 +675,11 @@ fn dsu_compress(@builtin(global_invocation_id) global_id: vec3<u32>) {
 }
 
 @compute @workgroup_size(64)
-fn assign_roots(@builtin(global_invocation_id) global_id: vec3<u32>) {
-    let face = global_id.x;
+fn assign_roots(
+    @builtin(global_invocation_id) global_id: vec3<u32>,
+    @builtin(num_workgroups) grid: vec3<u32>,
+) {
+    let face = global_id.x + global_id.y * grid.x * 64u;
     if (face >= params.n) {
         return;
     }
@@ -613,8 +688,11 @@ fn assign_roots(@builtin(global_invocation_id) global_id: vec3<u32>) {
 }
 
 @compute @workgroup_size(64)
-fn expand_chart_keys(@builtin(global_invocation_id) global_id: vec3<u32>) {
-    let sorted_position = global_id.x;
+fn expand_chart_keys(
+    @builtin(global_invocation_id) global_id: vec3<u32>,
+    @builtin(num_workgroups) grid: vec3<u32>,
+) {
+    let sorted_position = global_id.x + global_id.y * grid.x * 64u;
     if (sorted_position >= params.n) {
         return;
     }
@@ -637,8 +715,11 @@ fn expand_chart_keys(@builtin(global_invocation_id) global_id: vec3<u32>) {
 }
 
 @compute @workgroup_size(64)
-fn unique_chart_keys(@builtin(global_invocation_id) global_id: vec3<u32>) {
-    let index = global_id.x;
+fn unique_chart_keys(
+    @builtin(global_invocation_id) global_id: vec3<u32>,
+    @builtin(num_workgroups) grid: vec3<u32>,
+) {
+    let index = global_id.x + global_id.y * grid.x * 64u;
     if (index >= params.n) {
         return;
     }

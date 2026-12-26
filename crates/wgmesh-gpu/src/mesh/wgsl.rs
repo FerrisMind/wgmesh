@@ -2,9 +2,14 @@
 //!
 //! Every mesh compute entry point must use this workgroup size, reference at most
 //! [`MAX_STORAGE_BINDINGS_PER_ENTRY`] storage buffers, and avoid `u64`, `f64` and
-//! floating-point atomics. The snippets below are plain WGSL fragments that
-//! kernels can concatenate with [`concatenate_sources`] or embed in their own
-//! modules.
+//! floating-point atomics. Dispatches larger than the device's per-dimension
+//! workgroup cap are issued on a 2D workgroup grid `(x, y, 1)`, so every compute
+//! entry point must derive its item index as
+//! `global_id.x + global_id.y * grid.x * 64u` and its block index as
+//! `workgroup_id.x + workgroup_id.y * grid.x` (with overflow-safe bounds guards
+//! against the uniform count) instead of assuming `grid.y == 1`. The snippets
+//! below are plain WGSL fragments that kernels can concatenate with
+//! [`concatenate_sources`] or embed in their own modules.
 
 use crate::primitives::WORKGROUP_SIZE;
 

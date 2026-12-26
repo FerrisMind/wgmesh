@@ -10,8 +10,9 @@ use wgmesh_core::{Result, WgMeshError};
 
 use super::radix_sort_pairs::{RadixScratch, encode_radix_sort_pairs_in_pass};
 use super::scan::{ScanParams, ScanScratch, encode_scan_in_pass};
-use super::{validate_len, workgroup_count};
+use super::validate_len;
 use crate::error::{capture_gpu_errors, submit_encoder};
+use crate::mesh::dispatch::{DispatchGrid, checked_grid, grid_error};
 use crate::{BindingSpec, BufferKind, BufferPool, GpuContext, PipelineCache};
 
 const CSR_COUNT_WGSL: &str = include_str!("../../shaders/csr_count.wgsl");
@@ -92,15 +93,9 @@ fn validate_inputs(n_rows: u32, rows: &[u32], values: &[u32]) -> Result<u32> {
     Ok(m)
 }
 
-fn validate_blocks(ctx: &GpuContext, n: u32, what: &str) -> Result<()> {
-    let blocks = workgroup_count(n);
-    let max = ctx.limits()?.max_compute_workgroups_per_dimension;
-    if blocks > max {
-        return Err(WgMeshError::LimitExceeded(ErrorDetail::new(format!(
-            "csr build {what} requires {blocks} workgroups, exceeding max_compute_workgroups_per_dimension {max}"
-        ))));
-    }
-    Ok(())
+fn validate_blocks(ctx: &GpuContext, n: u32, what: &str) -> Result<DispatchGrid> {
+    let limits = ctx.limits()?;
+    checked_grid(n, limits).map_err(|e| grid_error(&format!("csr build {what}"), e))
 }
 
 fn validate_offsets_size(ctx: &GpuContext, n_rows: u32) -> Result<()> {
@@ -154,7 +149,7 @@ pub fn csr_build_u32(
         });
     }
     validate_blocks(ctx, n_rows, "scan")?;
-    validate_blocks(ctx, m, "count/gather")?;
+    let count_grid = validate_blocks(ctx, m, "count/gather")?;
 
     let count_params = CsrCountParams {
         m,
@@ -264,7 +259,7 @@ pub fn csr_build_u32(
             });
             compute.set_pipeline(&count_pipeline);
             compute.set_bind_group(0, &count_group, &[]);
-            compute.dispatch_workgroups(workgroup_count(m), 1, 1);
+            compute.dispatch_workgroups(count_grid.x, count_grid.y, 1);
             encode_scan_in_pass(
                 ctx,
                 cache,
@@ -285,7 +280,7 @@ pub fn csr_build_u32(
             )?;
             compute.set_pipeline(&gather_pipeline);
             compute.set_bind_group(0, &gather_group, &[]);
-            compute.dispatch_workgroups(workgroup_count(m), 1, 1);
+            compute.dispatch_workgroups(count_grid.x, count_grid.y, 1);
         }
         // Offsets[0..n_rows] are written by the scan; the sentinel offsets[n_rows] = m is
         // queued before the compute submit so it completes ahead of the scan writes.

@@ -107,8 +107,9 @@ fn mesh_face_cross(face: vec4<u32>, z: u32) -> vec3<f32> {
 }
 
 @compute @workgroup_size(64)
-fn face_geometry(@builtin(global_invocation_id) global_id: vec3<u32>) {
-    let face_id = global_id.x;
+fn face_geometry(@builtin(global_invocation_id) global_id: vec3<u32>,
+    @builtin(num_workgroups) grid: vec3<u32>) {
+    let face_id = global_id.x + global_id.y * grid.x * 64u;
     if (face_id >= params.face_count) {
         return;
     }
@@ -123,8 +124,9 @@ fn face_geometry(@builtin(global_invocation_id) global_id: vec3<u32>) {
 }
 
 @compute @workgroup_size(64)
-fn vertex_normals(@builtin(global_invocation_id) global_id: vec3<u32>) {
-    let vertex = global_id.x;
+fn vertex_normals(@builtin(global_invocation_id) global_id: vec3<u32>,
+    @builtin(num_workgroups) grid: vec3<u32>) {
+    let vertex = global_id.x + global_id.y * grid.x * 64u;
     if (vertex >= params.vertex_count) {
         return;
     }

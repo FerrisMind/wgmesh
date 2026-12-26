@@ -33,8 +33,11 @@ struct MeshCompactParams {
 @group(0) @binding(11) var<storage, read_write> faces_out: array<vec4<u32>>;
 
 @compute @workgroup_size(64)
-fn clear_referenced(@builtin(global_invocation_id) global_id: vec3<u32>) {
-    let vertex = global_id.x;
+fn clear_referenced(
+    @builtin(global_invocation_id) global_id: vec3<u32>,
+    @builtin(num_workgroups) grid: vec3<u32>,
+) {
+    let vertex = global_id.x + global_id.y * grid.x * 64u;
     if (vertex >= params.vertex_count) {
         return;
     }
@@ -42,8 +45,11 @@ fn clear_referenced(@builtin(global_invocation_id) global_id: vec3<u32>) {
 }
 
 @compute @workgroup_size(64)
-fn mark_referenced(@builtin(global_invocation_id) global_id: vec3<u32>) {
-    let face_id = global_id.x;
+fn mark_referenced(
+    @builtin(global_invocation_id) global_id: vec3<u32>,
+    @builtin(num_workgroups) grid: vec3<u32>,
+) {
+    let face_id = global_id.x + global_id.y * grid.x * 64u;
     if (face_id >= params.face_count) {
         return;
     }
@@ -57,8 +63,11 @@ fn mark_referenced(@builtin(global_invocation_id) global_id: vec3<u32>) {
 }
 
 @compute @workgroup_size(64)
-fn scatter_positions(@builtin(global_invocation_id) global_id: vec3<u32>) {
-    let vertex = global_id.x;
+fn scatter_positions(
+    @builtin(global_invocation_id) global_id: vec3<u32>,
+    @builtin(num_workgroups) grid: vec3<u32>,
+) {
+    let vertex = global_id.x + global_id.y * grid.x * 64u;
     if (vertex >= params.vertex_count) {
         return;
     }
@@ -72,8 +81,11 @@ fn scatter_positions(@builtin(global_invocation_id) global_id: vec3<u32>) {
 }
 
 @compute @workgroup_size(64)
-fn scatter_faces(@builtin(global_invocation_id) global_id: vec3<u32>) {
-    let face_id = global_id.x;
+fn scatter_faces(
+    @builtin(global_invocation_id) global_id: vec3<u32>,
+    @builtin(num_workgroups) grid: vec3<u32>,
+) {
+    let face_id = global_id.x + global_id.y * grid.x * 64u;
     if (face_id >= params.face_count) {
         return;
     }

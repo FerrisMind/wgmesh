@@ -21,7 +21,7 @@ use bytemuck::{Pod, Zeroable};
 use wgmesh_core::{RemeshOptions, Result, WgMeshError};
 
 use super::bvh::GpuBvh;
-use super::dispatch::checked_blocks;
+use super::dispatch::{DispatchGrid, checked_blocks};
 use super::exact_math::exact_math_source;
 use super::sort::{GpuSortedLexPairs, stable_sort_pairs_lex_u32_gpu};
 use super::storage::{
@@ -212,6 +212,11 @@ fn encode_kernel(
     let layout = cache.bind_group_layout(specs)?;
     let pipeline = cache.compute_pipeline(remesh_source(), entry, specs)?;
     let group = create_group(device, &layout, entries)?;
+    if blocks == 0 {
+        return Ok(());
+    }
+    let max = ctx.limits()?.max_compute_workgroups_per_dimension;
+    let grid = DispatchGrid::from_blocks(blocks, max)?;
     {
         let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
             label: Some("wgmesh-mesh-remesh-pass"),
@@ -219,7 +224,7 @@ fn encode_kernel(
         });
         pass.set_pipeline(&pipeline);
         pass.set_bind_group(0, &group, &[]);
-        pass.dispatch_workgroups(blocks, 1, 1);
+        pass.dispatch_workgroups(grid.x, grid.y, 1);
     }
     Ok(())
 }
@@ -242,9 +247,9 @@ fn copy_u32(
 ///
 /// # Errors
 ///
-/// Returns [`WgMeshError::LimitExceeded`] when `count` requires more workgroups
-/// than `limits.max_compute_workgroups_per_dimension`; `count == 0` returns 0
-/// and the caller must skip the dispatch.
+/// Returns [`WgMeshError::LimitExceeded`] when `count` cannot fit the device's
+/// 2D workgroup grid (see [`super::dispatch::checked_blocks`]); `count == 0`
+/// returns 0 and the caller must skip the dispatch.
 pub(crate) fn preflight_remesh_count(count: u32, limits: &wgpu::Limits) -> Result<u32> {
     checked_blocks(count, limits)
 }

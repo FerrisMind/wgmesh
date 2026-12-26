@@ -16,6 +16,7 @@ use wgmesh_core::{Result, WgMeshError};
 use super::radix_sort_pairs::{RadixScratch, encode_radix_sort_pairs};
 use super::{validate_len, workgroup_count};
 use crate::error::{capture_gpu_errors, submit_encoder};
+use crate::mesh::dispatch::{DispatchGrid, checked_grid, grid_error};
 use crate::{BindingSpec, BufferKind, BufferPool, GpuContext, PipelineCache};
 
 const HASH_TABLE_WGSL: &str = include_str!("../../shaders/hash_table.wgsl");
@@ -216,33 +217,21 @@ fn validate_hash_dispatch(
     entry_count: u32,
     query_count: u32,
 ) -> Result<()> {
-    let max = ctx.limits()?.max_compute_workgroups_per_dimension;
+    let limits = ctx.limits()?;
     for (label, items) in [
         ("capacity", capacity),
         ("entries", entry_count),
         ("queries", query_count),
     ] {
-        let blocks = workgroup_count(items);
-        if blocks > max {
-            return Err(WgMeshError::LimitExceeded(ErrorDetail::new(format!(
-                "hash table {label} require {blocks} workgroups, exceeding \
-                 max_compute_workgroups_per_dimension {max}"
-            ))));
-        }
+        checked_grid(items, limits).map_err(|e| grid_error(&format!("hash table {label}"), e))?;
     }
     Ok(())
 }
 
 fn validate_pair_dispatch(ctx: &GpuContext, entry_count: u32, query_count: u32) -> Result<()> {
-    let max = ctx.limits()?.max_compute_workgroups_per_dimension;
+    let limits = ctx.limits()?;
     for (label, items) in [("entries", entry_count), ("queries", query_count)] {
-        let blocks = workgroup_count(items);
-        if blocks > max {
-            return Err(WgMeshError::LimitExceeded(ErrorDetail::new(format!(
-                "pair table {label} require {blocks} workgroups, exceeding \
-                 max_compute_workgroups_per_dimension {max}"
-            ))));
-        }
+        checked_grid(items, limits).map_err(|e| grid_error(&format!("pair table {label}"), e))?;
     }
     Ok(())
 }
@@ -258,6 +247,7 @@ fn run_hash_table(
 ) -> Result<Vec<Option<u32>>> {
     let device = ctx.device()?;
     let queue = ctx.queue()?;
+    let max = ctx.limits()?.max_compute_workgroups_per_dimension;
 
     let keys: Vec<u32> = entries.iter().map(|entry| entry.key).collect();
     let values: Vec<u32> = entries.iter().map(|entry| entry.value).collect();
@@ -353,26 +343,29 @@ fn run_hash_table(
     let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
         label: Some("wgmesh-hash-table"),
     });
+    let init_grid = DispatchGrid::from_blocks(workgroup_count(shape.capacity), max)?;
+    let insert_grid = DispatchGrid::from_blocks(workgroup_count(shape.entry_count), max)?;
+    let lookup_grid = DispatchGrid::from_blocks(workgroup_count(shape.query_count), max)?;
     dispatch(
         &mut encoder,
         "wgmesh-hash-table-init",
         &init_pipeline,
         &init_group,
-        workgroup_count(shape.capacity),
+        init_grid,
     );
     dispatch(
         &mut encoder,
         "wgmesh-hash-table-insert",
         &insert_pipeline,
         &insert_group,
-        workgroup_count(shape.entry_count),
+        insert_grid,
     );
     dispatch(
         &mut encoder,
         "wgmesh-hash-table-lookup",
         &lookup_pipeline,
         &lookup_group,
-        workgroup_count(shape.query_count),
+        lookup_grid,
     );
     submit_encoder(device, queue, encoder)?;
 
@@ -440,6 +433,14 @@ fn run_pair_table(
     scratch1.track(owned);
     let mut scratch2 = RadixScratch::new(pool, n)?;
     scratch2.track(owned);
+    let max = ctx.limits()?.max_compute_workgroups_per_dimension;
+    let n_grid = DispatchGrid::from_blocks(workgroup_count(n), max)?;
+    let query_grid = DispatchGrid::from_blocks(workgroup_count(query_count), max)?;
+    let fixed_one = DispatchGrid {
+        blocks: 1,
+        x: 1,
+        y: 1,
+    };
 
     (|| -> Result<Vec<Option<u32>>> {
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
@@ -473,7 +474,7 @@ fn run_pair_table(
             "wgmesh-pair-gather",
             &gather_pipeline,
             &gather_group,
-            workgroup_count(n),
+            n_grid,
         );
 
         encode_radix_sort_pairs(
@@ -517,7 +518,7 @@ fn run_pair_table(
             "wgmesh-pair-records",
             &records_pipeline,
             &records_group,
-            workgroup_count(n),
+            n_grid,
         );
 
         let dedup_specs = [
@@ -552,7 +553,7 @@ fn run_pair_table(
             "wgmesh-pair-dedup",
             &dedup_pipeline,
             &dedup_group,
-            1,
+            fixed_one,
         );
 
         let lookup_specs = [
@@ -587,7 +588,7 @@ fn run_pair_table(
             "wgmesh-pair-lookup",
             &lookup_pipeline,
             &lookup_group,
-            workgroup_count(query_count),
+            query_grid,
         );
 
         submit_encoder(device, queue, encoder)?;
@@ -660,7 +661,7 @@ fn dispatch(
     label: &str,
     pipeline: &wgpu::ComputePipeline,
     group: &wgpu::BindGroup,
-    workgroups: u32,
+    grid: DispatchGrid,
 ) {
     let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
         label: Some(label),
@@ -668,7 +669,7 @@ fn dispatch(
     });
     pass.set_pipeline(pipeline);
     pass.set_bind_group(0, group, &[]);
-    pass.dispatch_workgroups(workgroups, 1, 1);
+    pass.dispatch_workgroups(grid.x, grid.y, 1);
 }
 
 #[cfg(test)]

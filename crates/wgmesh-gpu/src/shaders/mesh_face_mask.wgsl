@@ -16,8 +16,11 @@ struct MeshFaceMaskParams {
 @group(0) @binding(2) var<storage, read_write> valid_flags: array<u32>;
 
 @compute @workgroup_size(64)
-fn valid_face_mask(@builtin(global_invocation_id) global_id: vec3<u32>) {
-    let face_id = global_id.x;
+fn valid_face_mask(
+    @builtin(global_invocation_id) global_id: vec3<u32>,
+    @builtin(num_workgroups) grid: vec3<u32>,
+) {
+    let face_id = global_id.x + global_id.y * grid.x * 64u;
     if (face_id >= params.face_count) {
         return;
     }

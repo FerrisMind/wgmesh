@@ -462,8 +462,11 @@ fn signed_raystab_value(point: vec3<f32>, distance: f32, z: u32) -> f32 {
 }
 
 @compute @workgroup_size(64)
-fn signed_watertight(@builtin(global_invocation_id) global_id: vec3<u32>) {
-    let index = global_id.x;
+fn signed_watertight(
+    @builtin(global_invocation_id) global_id: vec3<u32>,
+    @builtin(num_workgroups) grid: vec3<u32>,
+) {
+    let index = global_id.x + global_id.y * grid.x * 64u;
     if (index >= params.point_count) {
         return;
     }
@@ -479,8 +482,11 @@ fn signed_watertight(@builtin(global_invocation_id) global_id: vec3<u32>) {
 }
 
 @compute @workgroup_size(64)
-fn signed_raystab(@builtin(global_invocation_id) global_id: vec3<u32>) {
-    let index = global_id.x;
+fn signed_raystab(
+    @builtin(global_invocation_id) global_id: vec3<u32>,
+    @builtin(num_workgroups) grid: vec3<u32>,
+) {
+    let index = global_id.x + global_id.y * grid.x * 64u;
     if (index >= params.point_count) {
         return;
     }

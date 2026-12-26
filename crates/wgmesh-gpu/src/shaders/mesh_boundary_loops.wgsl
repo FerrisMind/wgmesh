@@ -38,8 +38,9 @@ struct BoundaryLoopParams {
 @group(0) @binding(20) var<storage, read_write> loop_edges: array<u32>;
 
 @compute @workgroup_size(64)
-fn init_loop_state(@builtin(global_invocation_id) global_id: vec3<u32>) {
-    let index = global_id.x;
+fn init_loop_state(@builtin(global_invocation_id) global_id: vec3<u32>,
+    @builtin(num_workgroups) grid: vec3<u32>) {
+    let index = global_id.x + global_id.y * grid.x * 64u;
     if (index >= params.n) {
         return;
     }
@@ -51,8 +52,9 @@ fn init_loop_state(@builtin(global_invocation_id) global_id: vec3<u32>) {
 }
 
 @compute @workgroup_size(64)
-fn check_boundary_loops(@builtin(global_invocation_id) global_id: vec3<u32>) {
-    let ordinal = global_id.x;
+fn check_boundary_loops(@builtin(global_invocation_id) global_id: vec3<u32>,
+    @builtin(num_workgroups) grid: vec3<u32>) {
+    let ordinal = global_id.x + global_id.y * grid.x * 64u;
     if (ordinal >= params.n) {
         return;
     }
@@ -90,8 +92,9 @@ fn check_boundary_loops(@builtin(global_invocation_id) global_id: vec3<u32>) {
 }
 
 @compute @workgroup_size(64)
-fn count_boundary_component_sizes(@builtin(global_invocation_id) global_id: vec3<u32>) {
-    let ordinal = global_id.x;
+fn count_boundary_component_sizes(@builtin(global_invocation_id) global_id: vec3<u32>,
+    @builtin(num_workgroups) grid: vec3<u32>) {
+    let ordinal = global_id.x + global_id.y * grid.x * 64u;
     if (ordinal >= params.n) {
         return;
     }
@@ -102,8 +105,9 @@ fn count_boundary_component_sizes(@builtin(global_invocation_id) global_id: vec3
 }
 
 @compute @workgroup_size(64)
-fn loop_component_flags(@builtin(global_invocation_id) global_id: vec3<u32>) {
-    let component = global_id.x;
+fn loop_component_flags(@builtin(global_invocation_id) global_id: vec3<u32>,
+    @builtin(num_workgroups) grid: vec3<u32>) {
+    let component = global_id.x + global_id.y * grid.x * 64u;
     if (component >= params.n) {
         return;
     }
@@ -122,8 +126,9 @@ fn loop_component_flags(@builtin(global_invocation_id) global_id: vec3<u32>) {
 }
 
 @compute @workgroup_size(64)
-fn write_loop_offsets(@builtin(global_invocation_id) global_id: vec3<u32>) {
-    let component = global_id.x;
+fn write_loop_offsets(@builtin(global_invocation_id) global_id: vec3<u32>,
+    @builtin(num_workgroups) grid: vec3<u32>) {
+    let component = global_id.x + global_id.y * grid.x * 64u;
     if (component >= params.n) {
         return;
     }
@@ -149,8 +154,9 @@ fn write_loop_sentinel(@builtin(global_invocation_id) global_id: vec3<u32>) {
 }
 
 @compute @workgroup_size(64)
-fn loop_sort_entries(@builtin(global_invocation_id) global_id: vec3<u32>) {
-    let ordinal = global_id.x;
+fn loop_sort_entries(@builtin(global_invocation_id) global_id: vec3<u32>,
+    @builtin(num_workgroups) grid: vec3<u32>) {
+    let ordinal = global_id.x + global_id.y * grid.x * 64u;
     if (ordinal >= params.n) {
         return;
     }
@@ -164,8 +170,9 @@ fn loop_sort_entries(@builtin(global_invocation_id) global_id: vec3<u32>) {
 }
 
 @compute @workgroup_size(64)
-fn loop_sort_mask(@builtin(global_invocation_id) global_id: vec3<u32>) {
-    let index = global_id.x;
+fn loop_sort_mask(@builtin(global_invocation_id) global_id: vec3<u32>,
+    @builtin(num_workgroups) grid: vec3<u32>) {
+    let index = global_id.x + global_id.y * grid.x * 64u;
     if (index >= params.n) {
         return;
     }
@@ -178,8 +185,9 @@ fn loop_sort_mask(@builtin(global_invocation_id) global_id: vec3<u32>) {
 }
 
 @compute @workgroup_size(64)
-fn scatter_loop_edges(@builtin(global_invocation_id) global_id: vec3<u32>) {
-    let index = global_id.x;
+fn scatter_loop_edges(@builtin(global_invocation_id) global_id: vec3<u32>,
+    @builtin(num_workgroups) grid: vec3<u32>) {
+    let index = global_id.x + global_id.y * grid.x * 64u;
     if (index >= params.n) {
         return;
     }

@@ -42,8 +42,9 @@ struct EdgeParams {
 @group(0) @binding(15) var<storage, read_write> counts: array<u32>;
 
 @compute @workgroup_size(64)
-fn expand_edges(@builtin(global_invocation_id) global_id: vec3<u32>) {
-    let slot = global_id.x;
+fn expand_edges(@builtin(global_invocation_id) global_id: vec3<u32>,
+    @builtin(num_workgroups) grid: vec3<u32>) {
+    let slot = global_id.x + global_id.y * grid.x * 64u;
     if (slot >= params.n) {
         return;
     }
@@ -67,8 +68,9 @@ fn expand_edges(@builtin(global_invocation_id) global_id: vec3<u32>) {
 }
 
 @compute @workgroup_size(64)
-fn gather_by_order(@builtin(global_invocation_id) global_id: vec3<u32>) {
-    let index = global_id.x;
+fn gather_by_order(@builtin(global_invocation_id) global_id: vec3<u32>,
+    @builtin(num_workgroups) grid: vec3<u32>) {
+    let index = global_id.x + global_id.y * grid.x * 64u;
     if (index >= params.n) {
         return;
     }
@@ -76,8 +78,9 @@ fn gather_by_order(@builtin(global_invocation_id) global_id: vec3<u32>) {
 }
 
 @compute @workgroup_size(64)
-fn edge_run_flags(@builtin(global_invocation_id) global_id: vec3<u32>) {
-    let index = global_id.x;
+fn edge_run_flags(@builtin(global_invocation_id) global_id: vec3<u32>,
+    @builtin(num_workgroups) grid: vec3<u32>) {
+    let index = global_id.x + global_id.y * grid.x * 64u;
     if (index >= params.n) {
         return;
     }
@@ -97,8 +100,9 @@ fn edge_run_flags(@builtin(global_invocation_id) global_id: vec3<u32>) {
 }
 
 @compute @workgroup_size(64)
-fn edge_finalize(@builtin(global_invocation_id) global_id: vec3<u32>) {
-    let index = global_id.x;
+fn edge_finalize(@builtin(global_invocation_id) global_id: vec3<u32>,
+    @builtin(num_workgroups) grid: vec3<u32>) {
+    let index = global_id.x + global_id.y * grid.x * 64u;
     if (index >= params.n) {
         return;
     }

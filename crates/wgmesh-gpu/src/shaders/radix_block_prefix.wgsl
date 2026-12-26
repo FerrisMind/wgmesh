@@ -19,9 +19,13 @@ var<workgroup> tile: array<u32, 64>;
 
 @compute @workgroup_size(64)
 fn main(@builtin(local_invocation_id) local_id: vec3<u32>,
-        @builtin(workgroup_id) workgroup_id: vec3<u32>) {
+        @builtin(workgroup_id) workgroup_id: vec3<u32>,
+        @builtin(num_workgroups) grid: vec3<u32>) {
     let lane = local_id.x;
-    let bin = workgroup_id.x;
+    let bin = workgroup_id.x + workgroup_id.y * grid.x;
+    if (bin >= 256u) {
+        return;
+    }
     let row = bin * params.blocks;
 
     var bin_offset = 0u;

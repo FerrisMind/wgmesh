@@ -1,4 +1,5 @@
 use super::*;
+use crate::mesh::dispatch::checked_blocks;
 
 fn test_limits(max_blocks: u32) -> wgpu::Limits {
     wgpu::Limits {
@@ -14,13 +15,18 @@ fn preflight_remesh_count_accepts_boundary_and_rejects_plus_one() {
     assert_eq!(preflight_remesh_count(1, &limits).expect("one"), 1);
     assert_eq!(preflight_remesh_count(64, &limits).expect("64"), 1);
     assert_eq!(preflight_remesh_count(256, &limits).expect("256"), 4);
-    for count in [257u32, 300, 1024] {
-        let err = preflight_remesh_count(count, &limits).expect_err("over limit");
-        assert!(
-            matches!(err, WgMeshError::LimitExceeded(_)),
-            "{count}: {err}"
-        );
-    }
+    assert_eq!(preflight_remesh_count(257, &limits).expect("2D grid"), 5);
+    assert_eq!(preflight_remesh_count(300, &limits).expect("2D grid"), 5);
+    assert_eq!(
+        preflight_remesh_count(1024, &limits).expect("n * n block boundary"),
+        16
+    );
+    let err = preflight_remesh_count(1025, &limits).expect_err("over 2D capacity");
+    assert!(matches!(err, WgMeshError::LimitExceeded(_)), "{err}");
+    assert!(
+        err.to_string().contains("4x4"),
+        "error must mention the grid capacity: {err}"
+    );
 }
 
 #[test]
@@ -34,8 +40,17 @@ fn preflight_remesh_count_matches_checked_blocks_at_default_limits() {
         preflight_remesh_count(boundary, &limits).expect("boundary"),
         max_blocks
     );
-    let err = preflight_remesh_count(boundary + 1, &limits).expect_err("boundary + 1");
-    assert!(matches!(err, WgMeshError::LimitExceeded(_)), "{err}");
+    let over_one_dimension =
+        preflight_remesh_count(boundary + 1, &limits).expect("boundary + 1 fits the 2D grid");
+    assert_eq!(over_one_dimension, max_blocks + 1);
+    assert_eq!(
+        over_one_dimension,
+        checked_blocks(boundary + 1, &limits).expect("checked blocks seam")
+    );
+    assert_eq!(
+        preflight_remesh_count(6_000_000, &limits).expect("six million items"),
+        93_750
+    );
 }
 
 #[test]

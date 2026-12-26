@@ -1,6 +1,6 @@
 mod common;
 
-use common::gpu_context;
+use common::{gpu_context, gpu_context_with_max_workgroups};
 use wgmesh_core::geometry as cpu_geometry;
 use wgmesh_core::{Backend, MeshData, WgMeshError};
 use wgmesh_gpu::GpuContext;
@@ -121,8 +121,14 @@ fn assert_close(actual: f32, expected: f32, what: &str) {
 }
 
 fn assert_geometry_matches_cpu(mesh: &MeshData, label: &str) {
-    let ctx = gpu_context().expect("GPU context required for geometry comparison");
-    let mut executor = GpuExecutor::new(&ctx).expect("executor");
+    let Some(ctx) = gpu_context() else {
+        return;
+    };
+    assert_geometry_matches_cpu_with_ctx(mesh, label, &ctx);
+}
+
+fn assert_geometry_matches_cpu_with_ctx(mesh: &MeshData, label: &str, ctx: &GpuContext) {
+    let mut executor = GpuExecutor::new(ctx).expect("executor");
     let gpu_mesh = executor.upload(mesh).expect("upload");
     let gpu = executor.geometry(&gpu_mesh).expect("GPU geometry");
     let cpu = cpu_geometry::compute(mesh).expect("CPU geometry");
@@ -385,17 +391,12 @@ fn cpu_context_is_rejected() {
 
 #[test]
 fn oversized_face_dispatch_returns_limit_exceeded() {
-    let Some(ctx) = gpu_context() else {
+    let Some(ctx) = gpu_context_with_max_workgroups(1) else {
         return;
     };
-    let limit = ctx
-        .limits()
-        .expect("limits")
-        .max_compute_workgroups_per_dimension;
-    let faces = u32::try_from(u64::from(limit) * 64 / 3 + 1).expect("limit fits u32");
     let data = mesh(
         vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]],
-        vec![[0, 1, 2]; faces as usize],
+        vec![[0, 1, 2]; 65],
     );
     let mut executor = GpuExecutor::new(&ctx).expect("executor");
     let gpu_mesh = executor.upload(&data).expect("upload");
@@ -403,4 +404,17 @@ fn oversized_face_dispatch_returns_limit_exceeded() {
         .geometry(&gpu_mesh)
         .expect_err("oversized dispatch must fail");
     assert!(matches!(err, WgMeshError::LimitExceeded(_)), "{err}");
+    assert!(
+        err.to_string().contains("grid capacity"),
+        "error must mention the grid capacity: {err}"
+    );
+
+    // Positive twin: 16,600 faces need 260 workgroups, exceeding the 256
+    // per-dimension cap but fitting the 2D grid and matching CPU geometry.
+    let Some(ctx) = gpu_context_with_max_workgroups(256) else {
+        return;
+    };
+    let data = grid(100, 83, 0.0);
+    assert_eq!(data.num_faces(), 16_600);
+    assert_geometry_matches_cpu_with_ctx(&data, "2D grid 16600 faces", &ctx);
 }

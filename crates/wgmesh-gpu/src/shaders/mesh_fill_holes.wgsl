@@ -44,8 +44,11 @@ struct CleanupParams {
 var<workgroup> tile: array<vec4<f32>, 64>;
 
 @compute @workgroup_size(64)
-fn mark_valid_faces(@builtin(global_invocation_id) global_id: vec3<u32>) {
-    let index = global_id.x;
+fn mark_valid_faces(
+    @builtin(global_invocation_id) global_id: vec3<u32>,
+    @builtin(num_workgroups) grid: vec3<u32>,
+) {
+    let index = global_id.x + global_id.y * grid.x * 64u;
     if (index >= params.n) {
         return;
     }
@@ -62,8 +65,11 @@ fn mark_valid_faces(@builtin(global_invocation_id) global_id: vec3<u32>) {
 }
 
 @compute @workgroup_size(64)
-fn scatter_valid_faces(@builtin(global_invocation_id) global_id: vec3<u32>) {
-    let index = global_id.x;
+fn scatter_valid_faces(
+    @builtin(global_invocation_id) global_id: vec3<u32>,
+    @builtin(num_workgroups) grid: vec3<u32>,
+) {
+    let index = global_id.x + global_id.y * grid.x * 64u;
     if (index >= params.n) {
         return;
     }
@@ -77,8 +83,9 @@ fn scatter_valid_faces(@builtin(global_invocation_id) global_id: vec3<u32>) {
 fn loop_sums(
     @builtin(workgroup_id) workgroup_id: vec3<u32>,
     @builtin(local_invocation_id) local_id: vec3<u32>,
+    @builtin(num_workgroups) grid: vec3<u32>,
 ) {
-    let loop_index = workgroup_id.x;
+    let loop_index = workgroup_id.x + workgroup_id.y * grid.x;
     let lane = local_id.x;
     if (loop_index >= params.n) {
         return;
@@ -123,8 +130,11 @@ fn loop_sums(
 }
 
 @compute @workgroup_size(64)
-fn loop_select(@builtin(global_invocation_id) global_id: vec3<u32>) {
-    let loop_index = global_id.x;
+fn loop_select(
+    @builtin(global_invocation_id) global_id: vec3<u32>,
+    @builtin(num_workgroups) grid: vec3<u32>,
+) {
+    let loop_index = global_id.x + global_id.y * grid.x * 64u;
     if (loop_index >= params.n) {
         return;
     }
@@ -143,8 +153,11 @@ fn loop_select(@builtin(global_invocation_id) global_id: vec3<u32>) {
 }
 
 @compute @workgroup_size(64)
-fn emit_centroids(@builtin(global_invocation_id) global_id: vec3<u32>) {
-    let loop_index = global_id.x;
+fn emit_centroids(
+    @builtin(global_invocation_id) global_id: vec3<u32>,
+    @builtin(num_workgroups) grid: vec3<u32>,
+) {
+    let loop_index = global_id.x + global_id.y * grid.x * 64u;
     if (loop_index >= params.n) {
         return;
     }
@@ -167,8 +180,11 @@ fn emit_centroids(@builtin(global_invocation_id) global_id: vec3<u32>) {
 }
 
 @compute @workgroup_size(64)
-fn emit_fan_faces(@builtin(global_invocation_id) global_id: vec3<u32>) {
-    let loop_index = global_id.x;
+fn emit_fan_faces(
+    @builtin(global_invocation_id) global_id: vec3<u32>,
+    @builtin(num_workgroups) grid: vec3<u32>,
+) {
+    let loop_index = global_id.x + global_id.y * grid.x * 64u;
     if (loop_index >= params.n) {
         return;
     }

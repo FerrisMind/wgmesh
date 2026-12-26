@@ -22,9 +22,13 @@ var<workgroup> sums_carry: u32;
 
 @compute @workgroup_size(64)
 fn block_scan(@builtin(global_invocation_id) global_id: vec3<u32>,
-              @builtin(local_invocation_id) local_id: vec3<u32>) {
+              @builtin(local_invocation_id) local_id: vec3<u32>,
+              @builtin(num_workgroups) grid: vec3<u32>) {
     let lane = local_id.x;
-    let block = global_id.x / 64u;
+    let block = (global_id.x + global_id.y * grid.x * 64u) / 64u;
+    if (block >= params.blocks) {
+        return;
+    }
     let gid = block * 64u + lane;
     let in_range = gid < params.n;
 
@@ -109,8 +113,9 @@ fn scan_block_sums(@builtin(local_invocation_id) local_id: vec3<u32>) {
 }
 
 @compute @workgroup_size(64)
-fn add_offsets(@builtin(global_invocation_id) global_id: vec3<u32>) {
-    let gid = global_id.x;
+fn add_offsets(@builtin(global_invocation_id) global_id: vec3<u32>,
+    @builtin(num_workgroups) grid: vec3<u32>) {
+    let gid = global_id.x + global_id.y * grid.x * 64u;
     if (gid < params.n) {
         var extra = 0u;
         if (params.inclusive != 0u) {

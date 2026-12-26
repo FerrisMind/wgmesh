@@ -187,8 +187,11 @@ fn remesh_mark_bit(voxel: u32, active_count: u32, words: u32) {
 }
 
 @compute @workgroup_size(64)
-fn init_grid(@builtin(global_invocation_id) global_id: vec3<u32>) {
-    let index = global_id.x;
+fn init_grid(
+    @builtin(global_invocation_id) global_id: vec3<u32>,
+    @builtin(num_workgroups) grid: vec3<u32>,
+) {
+    let index = global_id.x + global_id.y * grid.x * 64u;
     if (index >= params.count) {
         return;
     }
@@ -205,8 +208,11 @@ fn init_grid(@builtin(global_invocation_id) global_id: vec3<u32>) {
 }
 
 @compute @workgroup_size(64)
-fn filter_cells(@builtin(global_invocation_id) global_id: vec3<u32>) {
-    let index = global_id.x;
+fn filter_cells(
+    @builtin(global_invocation_id) global_id: vec3<u32>,
+    @builtin(num_workgroups) grid: vec3<u32>,
+) {
+    let index = global_id.x + global_id.y * grid.x * 64u;
     if (index >= params.count) {
         return;
     }
@@ -257,8 +263,11 @@ fn filter_cells(@builtin(global_invocation_id) global_id: vec3<u32>) {
 }
 
 @compute @workgroup_size(64)
-fn compact_coords(@builtin(global_invocation_id) global_id: vec3<u32>) {
-    let index = global_id.x;
+fn compact_coords(
+    @builtin(global_invocation_id) global_id: vec3<u32>,
+    @builtin(num_workgroups) grid: vec3<u32>,
+) {
+    let index = global_id.x + global_id.y * grid.x * 64u;
     if (index >= params.count) {
         return;
     }
@@ -272,8 +281,11 @@ fn compact_coords(@builtin(global_invocation_id) global_id: vec3<u32>) {
 }
 
 @compute @workgroup_size(64)
-fn expand_children(@builtin(global_invocation_id) global_id: vec3<u32>) {
-    let index = global_id.x;
+fn expand_children(
+    @builtin(global_invocation_id) global_id: vec3<u32>,
+    @builtin(num_workgroups) grid: vec3<u32>,
+) {
+    let index = global_id.x + global_id.y * grid.x * 64u;
     if (index >= params.count) {
         return;
     }
@@ -295,8 +307,11 @@ fn expand_children(@builtin(global_invocation_id) global_id: vec3<u32>) {
 }
 
 @compute @workgroup_size(64)
-fn corner_keys(@builtin(global_invocation_id) global_id: vec3<u32>) {
-    let index = global_id.x;
+fn corner_keys(
+    @builtin(global_invocation_id) global_id: vec3<u32>,
+    @builtin(num_workgroups) grid: vec3<u32>,
+) {
+    let index = global_id.x + global_id.y * grid.x * 64u;
     if (index >= params.count) {
         return;
     }
@@ -312,8 +327,11 @@ fn corner_keys(@builtin(global_invocation_id) global_id: vec3<u32>) {
 }
 
 @compute @workgroup_size(64)
-fn corner_unique_flags(@builtin(global_invocation_id) global_id: vec3<u32>) {
-    let index = global_id.x;
+fn corner_unique_flags(
+    @builtin(global_invocation_id) global_id: vec3<u32>,
+    @builtin(num_workgroups) grid: vec3<u32>,
+) {
+    let index = global_id.x + global_id.y * grid.x * 64u;
     if (index >= params.count) {
         return;
     }
@@ -328,8 +346,11 @@ fn corner_unique_flags(@builtin(global_invocation_id) global_id: vec3<u32>) {
 }
 
 @compute @workgroup_size(64)
-fn corner_scatter_unique(@builtin(global_invocation_id) global_id: vec3<u32>) {
-    let index = global_id.x;
+fn corner_scatter_unique(
+    @builtin(global_invocation_id) global_id: vec3<u32>,
+    @builtin(num_workgroups) grid: vec3<u32>,
+) {
+    let index = global_id.x + global_id.y * grid.x * 64u;
     if (index >= params.count) {
         return;
     }
@@ -344,8 +365,11 @@ fn corner_scatter_unique(@builtin(global_invocation_id) global_id: vec3<u32>) {
 }
 
 @compute @workgroup_size(64)
-fn corner_values(@builtin(global_invocation_id) global_id: vec3<u32>) {
-    let index = global_id.x;
+fn corner_values(
+    @builtin(global_invocation_id) global_id: vec3<u32>,
+    @builtin(num_workgroups) grid: vec3<u32>,
+) {
+    let index = global_id.x + global_id.y * grid.x * 64u;
     if (index >= params.count) {
         return;
     }
@@ -390,8 +414,11 @@ fn corner_values(@builtin(global_invocation_id) global_id: vec3<u32>) {
 }
 
 @compute @workgroup_size(64)
-fn dual_contour(@builtin(global_invocation_id) global_id: vec3<u32>) {
-    let index = global_id.x;
+fn dual_contour(
+    @builtin(global_invocation_id) global_id: vec3<u32>,
+    @builtin(num_workgroups) grid: vec3<u32>,
+) {
+    let index = global_id.x + global_id.y * grid.x * 64u;
     if (index >= params.count) {
         return;
     }
@@ -507,8 +534,11 @@ fn dual_contour(@builtin(global_invocation_id) global_id: vec3<u32>) {
 }
 
 @compute @workgroup_size(64)
-fn voxel_keys(@builtin(global_invocation_id) global_id: vec3<u32>) {
-    let index = global_id.x;
+fn voxel_keys(
+    @builtin(global_invocation_id) global_id: vec3<u32>,
+    @builtin(num_workgroups) grid: vec3<u32>,
+) {
+    let index = global_id.x + global_id.y * grid.x * 64u;
     if (index >= params.count) {
         return;
     }
@@ -519,8 +549,11 @@ fn voxel_keys(@builtin(global_invocation_id) global_id: vec3<u32>) {
 }
 
 @compute @workgroup_size(64)
-fn iota(@builtin(global_invocation_id) global_id: vec3<u32>) {
-    let index = global_id.x;
+fn iota(
+    @builtin(global_invocation_id) global_id: vec3<u32>,
+    @builtin(num_workgroups) grid: vec3<u32>,
+) {
+    let index = global_id.x + global_id.y * grid.x * 64u;
     if (index >= params.count) {
         return;
     }
@@ -528,8 +561,11 @@ fn iota(@builtin(global_invocation_id) global_id: vec3<u32>) {
 }
 
 @compute @workgroup_size(64)
-fn quad_candidates(@builtin(global_invocation_id) global_id: vec3<u32>) {
-    let candidate = global_id.x;
+fn quad_candidates(
+    @builtin(global_invocation_id) global_id: vec3<u32>,
+    @builtin(num_workgroups) grid: vec3<u32>,
+) {
+    let candidate = global_id.x + global_id.y * grid.x * 64u;
     if (candidate >= params.count) {
         return;
     }
@@ -610,8 +646,11 @@ fn quad_candidates(@builtin(global_invocation_id) global_id: vec3<u32>) {
 }
 
 @compute @workgroup_size(64)
-fn quad_flags(@builtin(global_invocation_id) global_id: vec3<u32>) {
-    let index = global_id.x;
+fn quad_flags(
+    @builtin(global_invocation_id) global_id: vec3<u32>,
+    @builtin(num_workgroups) grid: vec3<u32>,
+) {
+    let index = global_id.x + global_id.y * grid.x * 64u;
     if (index >= params.count) {
         return;
     }
@@ -625,8 +664,11 @@ fn quad_flags(@builtin(global_invocation_id) global_id: vec3<u32>) {
 }
 
 @compute @workgroup_size(64)
-fn compact_quads(@builtin(global_invocation_id) global_id: vec3<u32>) {
-    let index = global_id.x;
+fn compact_quads(
+    @builtin(global_invocation_id) global_id: vec3<u32>,
+    @builtin(num_workgroups) grid: vec3<u32>,
+) {
+    let index = global_id.x + global_id.y * grid.x * 64u;
     if (index >= params.count) {
         return;
     }
@@ -641,8 +683,11 @@ fn compact_quads(@builtin(global_invocation_id) global_id: vec3<u32>) {
 }
 
 @compute @workgroup_size(64)
-fn clear_used(@builtin(global_invocation_id) global_id: vec3<u32>) {
-    let index = global_id.x;
+fn clear_used(
+    @builtin(global_invocation_id) global_id: vec3<u32>,
+    @builtin(num_workgroups) grid: vec3<u32>,
+) {
+    let index = global_id.x + global_id.y * grid.x * 64u;
     if (index >= params.count) {
         return;
     }
@@ -650,8 +695,11 @@ fn clear_used(@builtin(global_invocation_id) global_id: vec3<u32>) {
 }
 
 @compute @workgroup_size(64)
-fn mark_used(@builtin(global_invocation_id) global_id: vec3<u32>) {
-    let index = global_id.x;
+fn mark_used(
+    @builtin(global_invocation_id) global_id: vec3<u32>,
+    @builtin(num_workgroups) grid: vec3<u32>,
+) {
+    let index = global_id.x + global_id.y * grid.x * 64u;
     if (index >= params.count) {
         return;
     }
@@ -663,8 +711,11 @@ fn mark_used(@builtin(global_invocation_id) global_id: vec3<u32>) {
 }
 
 @compute @workgroup_size(64)
-fn used_to_u32(@builtin(global_invocation_id) global_id: vec3<u32>) {
-    let index = global_id.x;
+fn used_to_u32(
+    @builtin(global_invocation_id) global_id: vec3<u32>,
+    @builtin(num_workgroups) grid: vec3<u32>,
+) {
+    let index = global_id.x + global_id.y * grid.x * 64u;
     if (index >= params.count) {
         return;
     }
@@ -680,8 +731,11 @@ fn used_to_u32(@builtin(global_invocation_id) global_id: vec3<u32>) {
 }
 
 @compute @workgroup_size(64)
-fn used_positions(@builtin(global_invocation_id) global_id: vec3<u32>) {
-    let index = global_id.x;
+fn used_positions(
+    @builtin(global_invocation_id) global_id: vec3<u32>,
+    @builtin(num_workgroups) grid: vec3<u32>,
+) {
+    let index = global_id.x + global_id.y * grid.x * 64u;
     if (index >= params.count) {
         return;
     }
@@ -729,8 +783,11 @@ fn used_positions(@builtin(global_invocation_id) global_id: vec3<u32>) {
 }
 
 @compute @workgroup_size(64)
-fn triangulate(@builtin(global_invocation_id) global_id: vec3<u32>) {
-    let index = global_id.x;
+fn triangulate(
+    @builtin(global_invocation_id) global_id: vec3<u32>,
+    @builtin(num_workgroups) grid: vec3<u32>,
+) {
+    let index = global_id.x + global_id.y * grid.x * 64u;
     if (index >= params.count) {
         return;
     }
@@ -785,8 +842,11 @@ fn triangulate(@builtin(global_invocation_id) global_id: vec3<u32>) {
 }
 
 @compute @workgroup_size(64)
-fn project_back(@builtin(global_invocation_id) global_id: vec3<u32>) {
-    let index = global_id.x;
+fn project_back(
+    @builtin(global_invocation_id) global_id: vec3<u32>,
+    @builtin(num_workgroups) grid: vec3<u32>,
+) {
+    let index = global_id.x + global_id.y * grid.x * 64u;
     if (index >= params.count || index >= arrayLength(&vertices_arr)) {
         return;
     }

@@ -11,6 +11,7 @@ use wgmesh_core::{Result, WgMeshError};
 
 use super::{validate_len, workgroup_count};
 use crate::error::{capture_gpu_errors, submit_encoder};
+use crate::mesh::dispatch::{DispatchGrid, checked_grid, grid_error};
 use crate::{BindingSpec, BufferKind, BufferPool, GpuContext, PipelineCache};
 
 const RADIX_HIST_WGSL: &str = include_str!("../../shaders/radix_hist.wgsl");
@@ -186,8 +187,8 @@ impl RadixScratch {
 ///
 /// # Errors
 /// - `InvalidInput` if `keys.len() != values.len()` or length exceeds `u32::MAX`.
-/// - `LimitExceeded` if blocks exceed `max_compute_workgroups_per_dimension` or buffers exceed
-///   device limits.
+/// - `LimitExceeded` if the workgroup grid cannot be represented within
+///   `max_compute_workgroups_per_dimension` per dimension or buffers exceed device limits.
 pub fn radix_sort_pairs_u32(
     ctx: &GpuContext,
     pool: &mut BufferPool,
@@ -316,7 +317,10 @@ pub(crate) fn encode_radix_sort_pairs_in_pass_to(
     if scratch.n == 0 {
         return Ok(());
     }
-    let blocks = validate_blocks(ctx, scratch.n)?;
+    let grid = validate_blocks(ctx, scratch.n)?;
+    let limits = ctx.limits()?;
+    let bins = DispatchGrid::from_blocks(RADIX_BINS, limits.max_compute_workgroups_per_dimension)
+        .map_err(|e| grid_error("radix sort bins", e))?;
     let device = ctx.device()?;
 
     let hist_specs = [
@@ -422,29 +426,23 @@ pub(crate) fn encode_radix_sort_pairs_in_pass_to(
 
         compute.set_pipeline(&hist_pipeline);
         compute.set_bind_group(0, &hist_group, &[]);
-        compute.dispatch_workgroups(blocks, 1, 1);
+        compute.dispatch_workgroups(grid.x, grid.y, 1);
         compute.set_pipeline(&reduce_pipeline);
         compute.set_bind_group(0, &reduce_group, &[]);
-        compute.dispatch_workgroups(RADIX_BINS, 1, 1);
+        compute.dispatch_workgroups(bins.x, bins.y, 1);
         compute.set_pipeline(&prefix_pipeline);
         compute.set_bind_group(0, &prefix_group, &[]);
-        compute.dispatch_workgroups(RADIX_BINS, 1, 1);
+        compute.dispatch_workgroups(bins.x, bins.y, 1);
         compute.set_pipeline(&scatter_pipeline);
         compute.set_bind_group(0, &scatter_group, &[]);
-        compute.dispatch_workgroups(blocks, 1, 1);
+        compute.dispatch_workgroups(grid.x, grid.y, 1);
     }
     Ok(())
 }
 
-fn validate_blocks(ctx: &GpuContext, n: u32) -> Result<u32> {
-    let blocks = workgroup_count(n);
-    let max = ctx.limits()?.max_compute_workgroups_per_dimension;
-    if blocks > max {
-        return Err(WgMeshError::LimitExceeded(ErrorDetail::new(format!(
-            "radix sort requires {blocks} workgroups, exceeding max_compute_workgroups_per_dimension {max}"
-        ))));
-    }
-    Ok(blocks)
+fn validate_blocks(ctx: &GpuContext, n: u32) -> Result<DispatchGrid> {
+    let limits = ctx.limits()?;
+    checked_grid(n, limits).map_err(|e| grid_error("radix sort", e))
 }
 
 fn acquire_tracked(

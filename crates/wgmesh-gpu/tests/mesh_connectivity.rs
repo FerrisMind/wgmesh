@@ -1,6 +1,6 @@
 mod common;
 
-use common::gpu_context;
+use common::{gpu_context, gpu_context_with_max_workgroups};
 use wgmesh_core::connectivity as cpu_connectivity;
 use wgmesh_core::{MeshData, WgMeshError};
 use wgmesh_gpu::mesh::GpuExecutor;
@@ -310,17 +310,12 @@ fn invalid_triangle_index_is_rejected() {
 
 #[test]
 fn oversized_edge_dispatch_returns_limit_exceeded() {
-    let Some(ctx) = gpu_context() else {
+    let Some(ctx) = gpu_context_with_max_workgroups(1) else {
         return;
     };
-    let limit = ctx
-        .limits()
-        .expect("limits")
-        .max_compute_workgroups_per_dimension;
-    let faces = u32::try_from(u64::from(limit) * 64 / 3 + 1).expect("limit fits u32");
     let data = mesh(
         vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]],
-        vec![[0, 1, 2]; faces as usize],
+        vec![[0, 1, 2]; 65],
     );
     let mut executor = GpuExecutor::new(&ctx).expect("executor");
     let gpu_mesh = executor.upload(&data).expect("upload");
@@ -328,6 +323,24 @@ fn oversized_edge_dispatch_returns_limit_exceeded() {
         .connectivity(&gpu_mesh)
         .expect_err("oversized dispatch must fail");
     assert!(matches!(err, WgMeshError::LimitExceeded(_)), "{err}");
+    assert!(
+        err.to_string().contains("grid capacity"),
+        "error must mention the grid capacity: {err}"
+    );
+
+    // Positive twin: edge dispatch exceeds the 256-workgroup dimension but
+    // fits the 2D grid and matches the CPU reference.
+    let Some(ctx) = gpu_context_with_max_workgroups(256) else {
+        return;
+    };
+    let data = grid(40, 35, false);
+    let mut executor = GpuExecutor::new(&ctx).expect("executor");
+    let gpu_mesh = executor.upload(&data).expect("upload");
+    let gpu = executor
+        .connectivity(&gpu_mesh)
+        .expect("edge dispatch exceeding one dimension must fit the 2D grid");
+    let cpu = cpu_connectivity::compute(&data).expect("CPU connectivity");
+    assert_eq!(gpu, cpu, "2D edge dispatch connectivity mismatch");
 }
 
 #[test]

@@ -8,8 +8,9 @@ use bytemuck::{Pod, Zeroable};
 use wgmesh_core::ErrorDetail;
 use wgmesh_core::{Result, WgMeshError};
 
-use super::{validate_len, workgroup_count};
+use super::validate_len;
 use crate::error::{capture_gpu_errors, submit_encoder};
+use crate::mesh::dispatch::{DispatchGrid, checked_grid, grid_error};
 use crate::{BindingSpec, BufferKind, BufferPool, GpuContext, PipelineCache};
 
 const UNION_FIND_WGSL: &str = include_str!("../../shaders/union_find.wgsl");
@@ -49,7 +50,7 @@ pub fn union_find_u32(
     if num_edges == 0 {
         return Ok((0..n_vertices).collect());
     }
-    validate_dispatch(ctx, n_vertices, num_edges)?;
+    let (vertex_grid, edge_grid) = validate_dispatch(ctx, n_vertices, num_edges)?;
 
     let initial: Vec<u32> = (0..n_vertices).collect();
     let mut edges_flat = Vec::with_capacity(edges.len() * 2);
@@ -64,7 +65,17 @@ pub fn union_find_u32(
     };
 
     let mut owned: Vec<(BufferKind, wgpu::Buffer)> = Vec::with_capacity(5);
-    let result = run_union_find(ctx, pool, cache, &initial, &edges_flat, &params, &mut owned);
+    let result = run_union_find(
+        ctx,
+        pool,
+        cache,
+        &initial,
+        &edges_flat,
+        &params,
+        vertex_grid,
+        edge_grid,
+        &mut owned,
+    );
     for (kind, buffer) in owned {
         pool.release(kind, buffer);
     }
@@ -94,20 +105,20 @@ fn validate_edges(n_vertices: u32, edges: &[[u32; 2]]) -> Result<u32> {
     Ok(num_edges)
 }
 
-fn validate_dispatch(ctx: &GpuContext, n_vertices: u32, num_edges: u32) -> Result<()> {
-    let max = ctx.limits()?.max_compute_workgroups_per_dimension;
-    for (label, items) in [("vertices", n_vertices), ("edges", num_edges)] {
-        let blocks = workgroup_count(items);
-        if blocks > max {
-            return Err(WgMeshError::LimitExceeded(ErrorDetail::new(format!(
-                "union-find {label} require {blocks} workgroups, exceeding \
-                 max_compute_workgroups_per_dimension {max}"
-            ))));
-        }
-    }
-    Ok(())
+fn validate_dispatch(
+    ctx: &GpuContext,
+    n_vertices: u32,
+    num_edges: u32,
+) -> Result<(DispatchGrid, DispatchGrid)> {
+    let limits = ctx.limits()?;
+    let vertex_grid =
+        checked_grid(n_vertices, limits).map_err(|e| grid_error("union-find vertices", e))?;
+    let edge_grid =
+        checked_grid(num_edges, limits).map_err(|e| grid_error("union-find edges", e))?;
+    Ok((vertex_grid, edge_grid))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_union_find(
     ctx: &GpuContext,
     pool: &mut BufferPool,
@@ -115,6 +126,8 @@ fn run_union_find(
     initial: &[u32],
     edges_flat: &[u32],
     params: &UnionFindParams,
+    vertex_grid: DispatchGrid,
+    edge_grid: DispatchGrid,
     owned: &mut Vec<(BufferKind, wgpu::Buffer)>,
 ) -> Result<Vec<u32>> {
     let device = ctx.device()?;
@@ -192,7 +205,6 @@ fn run_union_find(
         })
     })?;
 
-    let edge_blocks = workgroup_count(params.num_edges);
     let mut converged = false;
     for _round in 0..params.num_vertices {
         queue.write_buffer(&changed_buf, 0, bytemuck::bytes_of(&0u32));
@@ -206,7 +218,7 @@ fn run_union_find(
             });
             pass.set_pipeline(&hook_pipeline);
             pass.set_bind_group(0, &hook_group, &[]);
-            pass.dispatch_workgroups(edge_blocks, 1, 1);
+            pass.dispatch_workgroups(edge_grid.x, edge_grid.y, 1);
         }
         submit_encoder(device, queue, encoder)?;
         let changed = pool.readback::<u32>(&changed_buf, 1)?[0];
@@ -221,7 +233,6 @@ fn run_union_find(
         )));
     }
 
-    let vertex_blocks = workgroup_count(params.num_vertices);
     let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
         label: Some("wgmesh-union-find-compress"),
     });
@@ -232,7 +243,7 @@ fn run_union_find(
         });
         pass.set_pipeline(&compress_pipeline);
         pass.set_bind_group(0, &compress_group, &[]);
-        pass.dispatch_workgroups(vertex_blocks, 1, 1);
+        pass.dispatch_workgroups(vertex_grid.x, vertex_grid.y, 1);
     }
     submit_encoder(device, queue, encoder)?;
     pool.readback::<u32>(&roots_buf, params.num_vertices as usize)

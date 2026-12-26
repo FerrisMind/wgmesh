@@ -314,3 +314,63 @@ fn from_buffers_validates_canonical_lengths() {
         assert!(matches!(err, WgMeshError::InvalidInput(_)));
     }
 }
+
+#[test]
+fn wgsl_compute_entries_that_linearize_use_num_workgroups() {
+    fn entry_name(header: &str) -> &str {
+        let Some(start) = header.find("fn ").map(|index| index + 3) else {
+            return "<unknown>";
+        };
+        let rest = &header[start..];
+        let end = rest
+            .find(|character: char| !(character.is_ascii_alphanumeric() || character == '_'))
+            .unwrap_or(rest.len());
+        if end == 0 { "<unknown>" } else { &rest[..end] }
+    }
+
+    let shader_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/shaders");
+    let mut files: Vec<_> = std::fs::read_dir(&shader_dir)
+        .unwrap_or_else(|err| panic!("read shader dir {}: {err}", shader_dir.display()))
+        .map(|entry| entry.expect("shader directory entry").path())
+        .filter(|path| path.is_file() && path.extension().is_some_and(|ext| ext == "wgsl"))
+        .collect();
+    files.sort();
+    assert!(!files.is_empty(), "no WGSL shader files found");
+    let mut entry_count = 0usize;
+    for path in files {
+        let file_name = path
+            .file_name()
+            .expect("shader file name")
+            .to_string_lossy()
+            .into_owned();
+        let source = std::fs::read_to_string(&path)
+            .unwrap_or_else(|err| panic!("read shader {file_name}: {err}"));
+        for segment in source.split("@compute").skip(1) {
+            entry_count += 1;
+            let Some(brace) = segment.find('{') else {
+                panic!("shader {file_name}: @compute entry has no body");
+            };
+            let header = &segment[..brace];
+            let body = &segment[brace..];
+            let name = entry_name(header);
+            let reads_global = body.contains("global_id.x");
+            let reads_workgroup = body.contains("workgroup_id.x");
+            if !reads_global && !reads_workgroup {
+                continue;
+            }
+            if header.contains("@builtin(num_workgroups)") {
+                continue;
+            }
+            let election = "if (global_id.x != 0u) {";
+            let election_only = body.matches(election).count() == 1
+                && body.matches("global_id.x").count() == 1
+                && !body.contains("workgroup_id.x");
+            assert!(
+                election_only,
+                "shader {file_name} entry point {name} reads global_id.x/workgroup_id.x \
+                 without @builtin(num_workgroups) in its parameter list"
+            );
+        }
+    }
+    assert!(entry_count > 0, "no @compute entry points found");
+}

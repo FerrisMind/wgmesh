@@ -42,8 +42,11 @@ fn hash_u32(x: u32) -> u32 {
 }
 
 @compute @workgroup_size(64)
-fn init(@builtin(global_invocation_id) global_id: vec3<u32>) {
-    let gid = global_id.x;
+fn init(
+    @builtin(global_invocation_id) global_id: vec3<u32>,
+    @builtin(num_workgroups) grid: vec3<u32>,
+) {
+    let gid = global_id.x + global_id.y * grid.x * 64u;
     if (gid < params.table_size) {
         atomicStore(&init_keys[gid], EMPTY_KEY);
         atomicStore(&init_values[gid], EMPTY_KEY);
@@ -51,8 +54,11 @@ fn init(@builtin(global_invocation_id) global_id: vec3<u32>) {
 }
 
 @compute @workgroup_size(64)
-fn insert(@builtin(global_invocation_id) global_id: vec3<u32>) {
-    let gid = global_id.x;
+fn insert(
+    @builtin(global_invocation_id) global_id: vec3<u32>,
+    @builtin(num_workgroups) grid: vec3<u32>,
+) {
+    let gid = global_id.x + global_id.y * grid.x * 64u;
     if (gid >= params.n) {
         return;
     }
@@ -79,8 +85,11 @@ fn insert(@builtin(global_invocation_id) global_id: vec3<u32>) {
 }
 
 @compute @workgroup_size(64)
-fn lookup(@builtin(global_invocation_id) global_id: vec3<u32>) {
-    let gid = global_id.x;
+fn lookup(
+    @builtin(global_invocation_id) global_id: vec3<u32>,
+    @builtin(num_workgroups) grid: vec3<u32>,
+) {
+    let gid = global_id.x + global_id.y * grid.x * 64u;
     if (gid >= params.n) {
         return;
     }

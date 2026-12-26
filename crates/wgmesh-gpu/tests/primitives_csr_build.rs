@@ -1,6 +1,6 @@
 mod common;
 
-use common::gpu_context;
+use common::{gpu_context, gpu_context_with_max_workgroups};
 use wgmesh_core::WgMeshError;
 use wgmesh_gpu::primitives::csr_build::{CsrResult, csr_build_u32};
 use wgmesh_gpu::{BufferPool, GpuContext, PipelineCache};
@@ -168,6 +168,41 @@ fn csr_build_large_empty_rows_within_limits_succeeds() {
     assert_eq!(result.offsets().len(), n_rows as usize + 1);
     assert!(result.offsets().iter().all(|&offset| offset == 0));
     assert!(result.data().is_empty());
+}
+
+#[test]
+fn csr_build_dispatch_limits_use_2d_grid() {
+    let Some(ctx) = gpu_context_with_max_workgroups(1) else {
+        return;
+    };
+    let (mut pool, mut cache) = setup(&ctx);
+    let err = csr_build_u32(&ctx, &mut pool, &mut cache, 65, &[0], &[7])
+        .expect_err("dispatch above the 1x1 grid capacity must fail");
+    assert!(matches!(err, WgMeshError::LimitExceeded(_)), "got {err:?}");
+    assert!(
+        err.to_string().contains("grid capacity"),
+        "error must mention the grid capacity: {err}"
+    );
+    drop(pool);
+    drop(cache);
+    drop(ctx);
+
+    // Positive twin: 16,500 rows need 258 blocks, exceeding the 256 cap but
+    // fitting the 256 x 256 grid.
+    let Some(ctx) = gpu_context_with_max_workgroups(256) else {
+        return;
+    };
+    let (mut pool, mut cache) = setup(&ctx);
+    let n_rows = 16_500u32;
+    let m = 16_500usize;
+    let rows: Vec<u32> = (0..m)
+        .map(|i| ((i * 7 + 3) % n_rows as usize) as u32)
+        .collect();
+    let values: Vec<u32> = (0..m).map(|i| (i as u32) + 1).collect();
+    let (expected_offsets, expected_data) = cpu_csr(n_rows, &rows, &values);
+    let result = build(&ctx, &mut pool, &mut cache, n_rows, &rows, &values);
+    assert_eq!(result.offsets(), expected_offsets);
+    assert_eq!(result.data(), expected_data);
 }
 
 #[test]

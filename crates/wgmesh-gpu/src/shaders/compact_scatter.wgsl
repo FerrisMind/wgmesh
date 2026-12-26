@@ -17,8 +17,11 @@ struct CompactParams {
 @group(0) @binding(4) var<storage, read_write> output: array<u32>;
 
 @compute @workgroup_size(64)
-fn main(@builtin(global_invocation_id) global_id: vec3<u32>) {
-    let gid = global_id.x;
+fn main(
+    @builtin(global_invocation_id) global_id: vec3<u32>,
+    @builtin(num_workgroups) grid: vec3<u32>,
+) {
+    let gid = global_id.x + global_id.y * grid.x * 64u;
     if (gid < params.n && mask[gid] != 0u) {
         output[prefix[gid]] = values[gid];
     }

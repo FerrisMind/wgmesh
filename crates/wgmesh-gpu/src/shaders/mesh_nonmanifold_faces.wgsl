@@ -20,8 +20,11 @@ struct NonManifoldParams {
 @group(0) @binding(4) var<storage, read_write> keep_flags: array<u32>;
 
 @compute @workgroup_size(64)
-fn non_manifold_keep(@builtin(global_invocation_id) global_id: vec3<u32>) {
-    let face_id = global_id.x;
+fn non_manifold_keep(
+    @builtin(global_invocation_id) global_id: vec3<u32>,
+    @builtin(num_workgroups) grid: vec3<u32>,
+) {
+    let face_id = global_id.x + global_id.y * grid.x * 64u;
     if (face_id >= params.face_count) {
         return;
     }

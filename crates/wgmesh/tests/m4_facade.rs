@@ -6,11 +6,12 @@ use std::sync::{Mutex, OnceLock};
 
 use parity_common::{
     assert_caches, assert_cpu_stats, assert_gpu_stats, cpu_context, create_selected_gpu_context,
-    cube, flag_enabled, grid, populate_caches, require_flag, square, tetra,
+    cube, flag_enabled, gpu_context_with_max_workgroups, grid, populate_caches, require_flag,
+    square, tetra,
 };
 use wgmesh::{
-    Backend, ChartData, ChartOptions, ComputeChartsOptions, GpuContext, Mesh, MeshData, OpStats,
-    PackOptions, UvUnwrapOptions, UvUnwrapResult, WgMeshError,
+    AdapterPreference, Backend, ChartData, ChartOptions, ComputeChartsOptions, GpuContext, Mesh,
+    MeshData, OpStats, PackOptions, UvUnwrapOptions, UvUnwrapResult, WgMeshError,
 };
 #[cfg(feature = "xatlas")]
 use wgmesh::{
@@ -153,6 +154,62 @@ fn assert_chart_invariants(charts: &ChartData, expected_faces: usize, label: &st
         assert!(charts.is_empty(), "{label}: empty charts");
     } else {
         assert!(charts.chart_count() >= 1, "{label}: chart count");
+    }
+}
+
+fn assert_geometry_parity(cpu: &wgmesh::Geometry, gpu: &wgmesh::Geometry, label: &str) {
+    assert_eq!(
+        cpu.face_areas().len(),
+        gpu.face_areas().len(),
+        "{label}: face area count"
+    );
+    assert_eq!(
+        cpu.face_normals().len(),
+        gpu.face_normals().len(),
+        "{label}: face normal count"
+    );
+    assert_eq!(
+        cpu.vertex_normals().len(),
+        gpu.vertex_normals().len(),
+        "{label}: vertex normal count"
+    );
+    let close = |actual: f32, expected: f32, what: &str| {
+        let tolerance = 1e-4_f32 + expected.abs() * 1e-4;
+        assert!(
+            (actual - expected).abs() <= tolerance,
+            "{what}: expected {expected}, got {actual} (tolerance {tolerance})"
+        );
+    };
+    for (index, (&actual, &expected)) in gpu.face_areas().iter().zip(cpu.face_areas()).enumerate() {
+        close(actual, expected, &format!("{label}: face area {index}"));
+    }
+    for (index, (actual, expected)) in gpu
+        .face_normals()
+        .iter()
+        .zip(cpu.face_normals())
+        .enumerate()
+    {
+        for axis in 0..3 {
+            close(
+                actual[axis],
+                expected[axis],
+                &format!("{label}: face normal {index} axis {axis}"),
+            );
+        }
+    }
+    for (index, (actual, expected)) in gpu
+        .vertex_normals()
+        .iter()
+        .zip(cpu.vertex_normals())
+        .enumerate()
+    {
+        for axis in 0..3 {
+            close(
+                actual[axis],
+                expected[axis],
+                &format!("{label}: vertex normal {index} axis {axis}"),
+            );
+        }
     }
 }
 
@@ -355,14 +412,6 @@ fn huge_vertex_triangle_mesh(vertex_count: usize) -> MeshData {
         Ok(data) => data,
         Err(err) => panic!("huge vertex mesh failed: {err}"),
     }
-}
-
-fn limit_plus_one_vertices(ctx: &GpuContext) -> usize {
-    let limits = match ctx.limits() {
-        Ok(limits) => limits.clone(),
-        Err(err) => panic!("limits failed: {err}"),
-    };
-    limits.max_compute_workgroups_per_dimension as usize * 64 + 1
 }
 
 #[test]
@@ -808,12 +857,22 @@ fn auto_gpu_context_compute_charts_and_cpu_auto_context() {
     );
     let (vertices, faces) = cube();
     let mut gpu_mesh = mesh_from_flat(&auto, &vertices, &faces);
+    let cap = auto
+        .limits()
+        .expect("GPU limits")
+        .max_compute_workgroups_per_dimension;
     let stats = gpu_mesh
         .compute_charts(ComputeChartsOptions::default())
         .expect("auto GPU charts");
-    assert_gpu_stats(&auto, &stats, "auto GPU charts", true);
     assert_eq!(gpu_mesh.requested_backend(), Backend::Auto);
-    assert_eq!(gpu_mesh.backend(), auto.backend());
+    if cap < 16 {
+        // Radix sort needs 256 bins (16x16); Auto falls back to CPU below it.
+        assert_cpu_stats(&stats, "auto GPU charts fallback");
+        assert_eq!(gpu_mesh.backend(), Backend::Cpu);
+    } else {
+        assert_gpu_stats(&auto, &stats, "auto GPU charts", true);
+        assert_eq!(gpu_mesh.backend(), auto.backend());
+    }
     assert_eq!(
         gpu_mesh.charts().expect("auto GPU charts cached"),
         &cpu_charts_for(&vertices, &faces, ComputeChartsOptions::default())
@@ -1185,18 +1244,14 @@ fn auto_gpu_uv_unwrap_falls_back_on_cleanup_limit() {
     let _guard = HEAVY_LOCK
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let Some(auto) = auto_gpu_context() else {
+    let Some(auto) = gpu_context_with_max_workgroups(Backend::Auto, 1) else {
         return;
     };
     assert!(
         matches!(auto.backend(), Backend::Gpu(_)),
         "auto context must resolve to GPU for fallback coverage"
     );
-    let limits = match auto.limits() {
-        Ok(limits) => limits.clone(),
-        Err(err) => panic!("limits failed: {err}"),
-    };
-    let face_count = limits.max_compute_workgroups_per_dimension as usize * 64 + 1;
+    let face_count = 65;
     let data = huge_degenerate_faces_mesh(face_count);
     let mut mesh = match Mesh::from_mesh_data(&auto, data) {
         Ok(mesh) => mesh,
@@ -1227,6 +1282,32 @@ fn auto_gpu_uv_unwrap_falls_back_on_cleanup_limit() {
         .compute_charts(ComputeChartsOptions::default())
         .expect("sticky CPU charts after fallback");
     assert_cpu_stats(&again, "charts after fallback");
+    drop(mesh);
+    drop(auto);
+
+    // Positive twin: 392 faces need 1,176 chart slots (19 blocks), exceeding
+    // the cap of 16 but fitting the 16 x 16 grid and matching the CPU
+    // reference.
+    let Some(positive_ctx) = gpu_context_with_max_workgroups(Backend::Auto, 16) else {
+        return;
+    };
+    let (vertices, faces) = grid(14);
+    assert_eq!(faces.len() / 3, 392);
+    assert_eq!((faces.len() as u32).div_ceil(64), 19);
+    let mut positive_mesh = mesh_from_flat(&positive_ctx, &vertices, &faces);
+    let positive = positive_mesh
+        .uv_unwrap(UvUnwrapOptions::default())
+        .expect("uv_unwrap dispatch exceeding one dimension must fit the 2D grid");
+    assert_uv_result_valid(&positive, false, "2D grid uv_unwrap");
+    assert_gpu_stats(&positive_ctx, positive.stats(), "2D grid uv_unwrap", true);
+    assert_eq!(positive_mesh.requested_backend(), Backend::Auto);
+    assert_eq!(positive_mesh.backend(), positive_ctx.backend());
+    assert_eq!(positive_mesh.num_faces(), 392);
+    let mut cpu_mesh = mesh_from_flat(&cpu_context(), &vertices, &faces);
+    let cpu_result = cpu_mesh
+        .uv_unwrap(UvUnwrapOptions::default())
+        .expect("CPU grid 14 uv_unwrap");
+    assert_uv_parity(&cpu_result, &positive, "2D grid uv_unwrap");
 }
 
 #[cfg(feature = "xatlas")]
@@ -1235,28 +1316,69 @@ fn gpu_uv_unwrap_explicit_limit_error_propagates() {
     let _guard = HEAVY_LOCK
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let Some(ctx) = shared_gpu_context() else {
+    let Some(ctx) = gpu_context_with_max_workgroups(Backend::Gpu(AdapterPreference::Auto), 1)
+    else {
         return;
     };
-    let limits = match ctx.limits() {
-        Ok(limits) => limits.clone(),
-        Err(err) => panic!("limits failed: {err}"),
-    };
-    let face_count = limits.max_compute_workgroups_per_dimension as usize * 64 + 1;
+    let face_count = 65;
     let data = huge_degenerate_faces_mesh(face_count);
     let mut mesh = match Mesh::from_mesh_data(&ctx, data) {
         Ok(mesh) => mesh,
         Err(err) => panic!("explicit huge degenerate mesh failed: {err}"),
     };
     let result = mesh.uv_unwrap(UvUnwrapOptions::default());
+    let err = match result {
+        Err(err) => err,
+        Ok(_) => panic!("expected explicit GPU LimitExceeded, got Ok"),
+    };
     assert!(
-        matches!(result, Err(WgMeshError::LimitExceeded(_))),
-        "expected explicit GPU LimitExceeded, got {result:?}"
+        matches!(err, WgMeshError::LimitExceeded(_)),
+        "expected explicit GPU LimitExceeded, got {err:?}"
+    );
+    assert!(
+        err.to_string().contains("grid capacity"),
+        "error must mention the grid capacity: {err}"
     );
     assert_eq!(mesh.backend(), ctx.backend());
     assert_eq!(mesh.requested_backend(), ctx.requested_backend());
     assert_eq!(mesh.num_faces(), face_count);
     assert!(matches!(mesh.charts(), Err(WgMeshError::InvalidInput(_))));
+    drop(mesh);
+    drop(ctx);
+
+    // Positive twin: 392 faces need 1,176 chart slots (19 blocks), exceeding
+    // the cap of 16 but fitting the 16 x 16 grid and matching the CPU
+    // reference.
+    let Some(positive_ctx) =
+        gpu_context_with_max_workgroups(Backend::Gpu(AdapterPreference::Auto), 16)
+    else {
+        return;
+    };
+    let (vertices, faces) = grid(14);
+    assert_eq!(faces.len() / 3, 392);
+    assert_eq!((faces.len() as u32).div_ceil(64), 19);
+    let mut positive_mesh = mesh_from_flat(&positive_ctx, &vertices, &faces);
+    let positive = positive_mesh
+        .uv_unwrap(UvUnwrapOptions::default())
+        .expect("explicit uv_unwrap dispatch exceeding one dimension must fit the 2D grid");
+    assert_uv_result_valid(&positive, false, "explicit 2D grid uv_unwrap");
+    assert_gpu_stats(
+        &positive_ctx,
+        positive.stats(),
+        "explicit 2D grid uv_unwrap",
+        true,
+    );
+    assert_eq!(
+        positive_mesh.requested_backend(),
+        positive_ctx.requested_backend()
+    );
+    assert_eq!(positive_mesh.backend(), positive_ctx.backend());
+    assert_eq!(positive_mesh.num_faces(), 392);
+    let mut cpu_mesh = mesh_from_flat(&cpu_context(), &vertices, &faces);
+    let cpu_result = cpu_mesh
+        .uv_unwrap(UvUnwrapOptions::default())
+        .expect("CPU grid 14 uv_unwrap");
+    assert_uv_parity(&cpu_result, &positive, "explicit 2D grid uv_unwrap");
 }
 
 #[test]
@@ -1264,14 +1386,14 @@ fn auto_gpu_connectivity_falls_back_on_limit() {
     let _guard = HEAVY_LOCK
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let Some(auto) = auto_gpu_context() else {
+    let Some(auto) = gpu_context_with_max_workgroups(Backend::Auto, 1) else {
         return;
     };
     assert!(
         matches!(auto.backend(), Backend::Gpu(_)),
         "auto context must resolve to GPU for fallback coverage"
     );
-    let vertex_count = limit_plus_one_vertices(&auto);
+    let vertex_count = 65;
     let data = huge_vertex_triangle_mesh(vertex_count);
     let mut mesh = match Mesh::from_mesh_data(&auto, data) {
         Ok(mesh) => mesh,
@@ -1330,6 +1452,25 @@ fn auto_gpu_connectivity_falls_back_on_limit() {
     assert_cpu_stats(empty.stats(), "empty query after connectivity fallback");
     assert_eq!(mesh.backend(), Backend::Cpu);
     assert_eq!(mesh.requested_backend(), Backend::Auto);
+    drop(mesh);
+    drop(auto);
+
+    // Positive twin: 3,200 faces need 6 * 3,200 = 19,200 connectivity
+    // entries (300 blocks), exceeding the 256 cap but fitting the 2D grid.
+    let Some(positive_ctx) = gpu_context_with_max_workgroups(Backend::Auto, 256) else {
+        return;
+    };
+    let (vertices, faces) = grid(40);
+    let mut positive_mesh = mesh_from_flat(&positive_ctx, &vertices, &faces);
+    let positive = positive_mesh
+        .connectivity()
+        .expect("connectivity dispatch exceeding one dimension must fit the 2D grid")
+        .clone();
+    assert_eq!(positive_mesh.requested_backend(), Backend::Auto);
+    assert_eq!(positive_mesh.backend(), positive_ctx.backend());
+    let mut cpu_mesh = mesh_from_flat(&cpu_context(), &vertices, &faces);
+    let cpu = cpu_mesh.connectivity().expect("CPU connectivity").clone();
+    assert_eq!(positive, cpu, "2D grid connectivity mismatch");
 }
 
 #[test]
@@ -1337,10 +1478,10 @@ fn auto_gpu_geometry_falls_back_on_limit() {
     let _guard = HEAVY_LOCK
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let Some(auto) = auto_gpu_context() else {
+    let Some(auto) = gpu_context_with_max_workgroups(Backend::Auto, 1) else {
         return;
     };
-    let vertex_count = limit_plus_one_vertices(&auto);
+    let vertex_count = 65;
     let data = huge_vertex_triangle_mesh(vertex_count);
     let mut mesh = match Mesh::from_mesh_data(&auto, data) {
         Ok(mesh) => mesh,
@@ -1376,6 +1517,26 @@ fn auto_gpu_geometry_falls_back_on_limit() {
         .ray_trace(&[], &[])
         .expect("empty CPU query after geometry fallback");
     assert_cpu_stats(empty.stats(), "empty query after geometry fallback");
+    drop(mesh);
+    drop(auto);
+
+    // Positive twin: 16,562 faces need 259 blocks, exceeding the 256 cap but
+    // fitting the 2D grid.
+    let Some(positive_ctx) = gpu_context_with_max_workgroups(Backend::Auto, 256) else {
+        return;
+    };
+    let (vertices, faces) = grid(91);
+    assert_eq!(faces.len() / 3, 16_562);
+    let mut positive_mesh = mesh_from_flat(&positive_ctx, &vertices, &faces);
+    let positive = positive_mesh
+        .geometry()
+        .expect("geometry dispatch exceeding one dimension must fit the 2D grid")
+        .clone();
+    assert_eq!(positive_mesh.requested_backend(), Backend::Auto);
+    assert_eq!(positive_mesh.backend(), positive_ctx.backend());
+    let mut cpu_mesh = mesh_from_flat(&cpu_context(), &vertices, &faces);
+    let cpu = cpu_mesh.geometry().expect("CPU geometry").clone();
+    assert_geometry_parity(&cpu, &positive, "2D grid geometry");
 }
 
 #[test]
@@ -1383,19 +1544,28 @@ fn gpu_geometry_and_connectivity_explicit_limit_errors_propagate() {
     let _guard = HEAVY_LOCK
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let Some(ctx) = shared_gpu_context() else {
+    let Some(ctx) = gpu_context_with_max_workgroups(Backend::Gpu(AdapterPreference::Auto), 1)
+    else {
         return;
     };
-    let vertex_count = limit_plus_one_vertices(&ctx);
+    let vertex_count = 65;
     let data = huge_vertex_triangle_mesh(vertex_count);
     let mut geometry_mesh = match Mesh::from_mesh_data(&ctx, data.clone()) {
         Ok(mesh) => mesh,
         Err(err) => panic!("explicit huge vertex mesh failed: {err}"),
     };
     let result = geometry_mesh.geometry();
+    let err = match result {
+        Err(err) => err,
+        Ok(_) => panic!("explicit geometry expected LimitExceeded, got Ok"),
+    };
     assert!(
-        matches!(result, Err(WgMeshError::LimitExceeded(_))),
-        "explicit geometry expected LimitExceeded, got {result:?}"
+        matches!(err, WgMeshError::LimitExceeded(_)),
+        "explicit geometry expected LimitExceeded, got {err:?}"
+    );
+    assert!(
+        err.to_string().contains("grid capacity"),
+        "geometry error must mention the grid capacity: {err}"
     );
     assert_eq!(geometry_mesh.backend(), ctx.backend());
     assert_eq!(geometry_mesh.requested_backend(), ctx.requested_backend());
@@ -1407,9 +1577,17 @@ fn gpu_geometry_and_connectivity_explicit_limit_errors_propagate() {
         Err(err) => panic!("explicit huge vertex mesh failed: {err}"),
     };
     let result = connectivity_mesh.connectivity();
+    let err = match result {
+        Err(err) => err,
+        Ok(_) => panic!("explicit connectivity expected LimitExceeded, got Ok"),
+    };
     assert!(
-        matches!(result, Err(WgMeshError::LimitExceeded(_))),
-        "explicit connectivity expected LimitExceeded, got {result:?}"
+        matches!(err, WgMeshError::LimitExceeded(_)),
+        "explicit connectivity expected LimitExceeded, got {err:?}"
+    );
+    assert!(
+        err.to_string().contains("grid capacity"),
+        "connectivity error must mention the grid capacity: {err}"
     );
     assert_eq!(connectivity_mesh.backend(), ctx.backend());
     assert_eq!(
@@ -1418,6 +1596,53 @@ fn gpu_geometry_and_connectivity_explicit_limit_errors_propagate() {
     );
     assert_eq!(connectivity_mesh.num_vertices(), vertex_count);
     assert_caches(&connectivity_mesh, false, false);
+    drop(geometry_mesh);
+    drop(connectivity_mesh);
+    drop(ctx);
+
+    // Positive twins on an explicit GPU context with a 256 cap.
+    let Some(positive_ctx) =
+        gpu_context_with_max_workgroups(Backend::Gpu(AdapterPreference::Auto), 256)
+    else {
+        return;
+    };
+    let (geometry_vertices, geometry_faces) = grid(91);
+    let mut geometry_mesh = mesh_from_flat(&positive_ctx, &geometry_vertices, &geometry_faces);
+    let positive_geometry = geometry_mesh
+        .geometry()
+        .expect("explicit geometry dispatch exceeding one dimension must fit the 2D grid")
+        .clone();
+    assert_eq!(
+        geometry_mesh.requested_backend(),
+        positive_ctx.requested_backend()
+    );
+    assert_eq!(geometry_mesh.backend(), positive_ctx.backend());
+    let mut cpu_mesh = mesh_from_flat(&cpu_context(), &geometry_vertices, &geometry_faces);
+    let cpu_geometry = cpu_mesh.geometry().expect("CPU geometry").clone();
+    assert_geometry_parity(
+        &cpu_geometry,
+        &positive_geometry,
+        "explicit 2D grid geometry",
+    );
+
+    let (connectivity_vertices, connectivity_faces) = grid(40);
+    let mut connectivity_mesh =
+        mesh_from_flat(&positive_ctx, &connectivity_vertices, &connectivity_faces);
+    let positive_connectivity = connectivity_mesh
+        .connectivity()
+        .expect("explicit connectivity dispatch exceeding one dimension must fit the 2D grid")
+        .clone();
+    assert_eq!(
+        connectivity_mesh.requested_backend(),
+        positive_ctx.requested_backend()
+    );
+    assert_eq!(connectivity_mesh.backend(), positive_ctx.backend());
+    let mut cpu_mesh = mesh_from_flat(&cpu_context(), &connectivity_vertices, &connectivity_faces);
+    let cpu_connectivity = cpu_mesh.connectivity().expect("CPU connectivity").clone();
+    assert_eq!(
+        positive_connectivity, cpu_connectivity,
+        "explicit 2D grid connectivity mismatch"
+    );
 }
 
 #[cfg(feature = "xatlas")]

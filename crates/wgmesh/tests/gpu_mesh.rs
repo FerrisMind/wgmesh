@@ -619,11 +619,22 @@ fn auto_context_with_gpu_resolves_gpu_and_executes() {
     assert_eq!(mesh.backend(), auto_ctx.backend());
     assert!(matches!(mesh.backend(), Backend::Gpu(_)));
     populate_caches(&mut mesh);
+    let cap = auto_ctx
+        .limits()
+        .expect("GPU limits")
+        .max_compute_workgroups_per_dimension;
     let stats = match mesh.remove_duplicate_faces() {
         Ok(stats) => stats,
         Err(err) => panic!("auto GPU operation failed: {err}"),
     };
-    assert_gpu_stats(&auto_ctx, &stats, "auto", true);
+    if cap < 16 {
+        // Radix sort needs 256 bins (16x16); Auto falls back to CPU below it.
+        assert_cpu_stats(&stats, "auto radix fallback");
+        assert_eq!(mesh.requested_backend(), Backend::Auto);
+        assert_eq!(mesh.backend(), Backend::Cpu);
+    } else {
+        assert_gpu_stats(&auto_ctx, &stats, "auto", true);
+    }
     assert_caches(&mesh, false, false);
     let data = match mesh.to_cpu() {
         Ok(data) => data,

@@ -24,8 +24,8 @@ mod common;
 
 #[allow(unused_imports)]
 pub use common::{
-    assert_caches, assert_valid_mesh, cpu_ctx, create_selected_gpu_context, cube, grid, mesh_from,
-    populate_caches, square, tetra, torus,
+    assert_caches, assert_valid_mesh, cpu_ctx, create_selected_gpu_context, cube,
+    gpu_context_with_max_workgroups, grid, mesh_from, populate_caches, square, tetra, torus,
 };
 
 /// Returns `true` when the test matrix selector explicitly disables adapters.

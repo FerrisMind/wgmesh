@@ -2,6 +2,14 @@
 //!
 //! This crate is an internal implementation detail. Use the `wgmesh` facade
 //! for the supported public API.
+//!
+//! Environment variables:
+//! - [`TEST_BACKEND_ENV`] (`WGMESH_TEST_BACKEND`): wgpu backend mask
+//!   (`vulkan`, `dx12`, `metal`, `primary`, `none`, or a comma-separated list).
+//! - [`TEST_ADAPTER_ENV`] (`WGMESH_TEST_ADAPTER`): adapter-name substring filter.
+//! - [`TEST_MAX_WORKGROUPS_ENV`] (`WGMESH_TEST_MAX_WORKGROUPS`): optional decimal
+//!   `u32` lowering `max_compute_workgroups_per_dimension` (unset or empty keeps
+//!   the device default; invalid values are a selection error).
 
 #![forbid(unsafe_code)]
 
@@ -11,6 +19,12 @@ use wgmesh_core::{ErrorDetail, Result, WgMeshError};
 pub const TEST_BACKEND_ENV: &str = "WGMESH_TEST_BACKEND";
 /// Environment variable selecting an adapter-name substring.
 pub const TEST_ADAPTER_ENV: &str = "WGMESH_TEST_ADAPTER";
+/// Environment variable lowering the test device's
+/// `max_compute_workgroups_per_dimension` limit.
+///
+/// Value is a decimal `u32`; unset or empty keeps the default. Tests set a small
+/// value to exercise the 2D dispatch grid on small meshes.
+pub const TEST_MAX_WORKGROUPS_ENV: &str = "WGMESH_TEST_MAX_WORKGROUPS";
 
 /// Parsed GPU test selector from the test matrix environment.
 ///
@@ -50,16 +64,62 @@ impl TestSelection {
         Ok(Self::new(backends, adapter_filter))
     }
 
-    /// Reads the selector from [`TEST_BACKEND_ENV`] and [`TEST_ADAPTER_ENV`].
+    /// Reads the selector from [`TEST_BACKEND_ENV`] and [`TEST_ADAPTER_ENV`],
+    /// and validates [`TEST_MAX_WORKGROUPS_ENV`] when set.
     ///
     /// # Errors
-    /// Returns `InvalidInput` when either variable is not valid UTF-8 or
-    /// `WGMESH_TEST_BACKEND` contains an unknown backend name.
+    /// Returns `InvalidInput` when any variable is not valid UTF-8,
+    /// `WGMESH_TEST_BACKEND` contains an unknown backend name, or
+    /// `WGMESH_TEST_MAX_WORKGROUPS` is not a decimal `u32`.
     pub fn from_env() -> Result<Self> {
         let backend_spec = read_env(TEST_BACKEND_ENV)?;
         let adapter_filter = read_env(TEST_ADAPTER_ENV)?;
+        let _ = test_max_workgroups_from_env()?;
         Self::from_parts(backend_spec.as_deref(), adapter_filter.as_deref())
     }
+
+    /// Reads the optional lowered workgroup limit from
+    /// [`TEST_MAX_WORKGROUPS_ENV`].
+    ///
+    /// Returns `None` when the variable is unset, empty or blank; otherwise the
+    /// parsed decimal `u32`.
+    ///
+    /// # Errors
+    /// Returns `InvalidInput` when the variable is not valid UTF-8 or is not a
+    /// decimal `u32`.
+    pub fn max_workgroups_per_dimension(&self) -> Result<Option<u32>> {
+        test_max_workgroups_from_env()
+    }
+}
+
+/// Parse a [`TEST_MAX_WORKGROUPS_ENV`] value.
+///
+/// Unset or blank values mean `None` (unchanged device limits).
+///
+/// # Errors
+/// Returns `InvalidInput` when the trimmed value is not a decimal `u32`.
+pub fn parse_test_max_workgroups(spec: &str) -> Result<Option<u32>> {
+    let trimmed = spec.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    trimmed.parse::<u32>().map(Some).map_err(|_| {
+        WgMeshError::InvalidInput(ErrorDetail::new(format!(
+            "{TEST_MAX_WORKGROUPS_ENV} value {spec:?} is not a decimal u32"
+        )))
+    })
+}
+
+/// Read [`TEST_MAX_WORKGROUPS_ENV`] from the environment.
+///
+/// # Errors
+/// Returns `InvalidInput` when the variable is not valid UTF-8 or is not a
+/// decimal `u32`.
+pub fn test_max_workgroups_from_env() -> Result<Option<u32>> {
+    let Some(value) = read_env(TEST_MAX_WORKGROUPS_ENV)? else {
+        return Ok(None);
+    };
+    parse_test_max_workgroups(&value)
 }
 
 /// Parses `WGMESH_TEST_BACKEND` syntax: `vulkan`, `dx12`, `metal`, `primary`,
@@ -236,8 +296,13 @@ impl TestGpu {
         }
 
         let adapter_info = adapter.get_info();
+        let mut required_limits = wgpu::Limits::defaults();
+        if let Some(max) = selection.max_workgroups_per_dimension()? {
+            required_limits.max_compute_workgroups_per_dimension = max;
+        }
         let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
             label: Some("wgmesh-gpu-testkit"),
+            required_limits,
             ..Default::default()
         }))
         .map_err(|err| WgMeshError::DeviceLost(ErrorDetail::with_source(err.to_string(), err)))?;

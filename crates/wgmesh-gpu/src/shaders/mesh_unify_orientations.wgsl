@@ -54,8 +54,11 @@ fn mesh_winds_lo_to_hi(face: vec4<u32>, lo: u32, hi: u32) -> bool {
 }
 
 @compute @workgroup_size(64)
-fn mark_valid_faces(@builtin(global_invocation_id) global_id: vec3<u32>) {
-    let index = global_id.x;
+fn mark_valid_faces(
+    @builtin(global_invocation_id) global_id: vec3<u32>,
+    @builtin(num_workgroups) grid: vec3<u32>,
+) {
+    let index = global_id.x + global_id.y * grid.x * 64u;
     if (index >= params.n) {
         return;
     }
@@ -72,8 +75,11 @@ fn mark_valid_faces(@builtin(global_invocation_id) global_id: vec3<u32>) {
 }
 
 @compute @workgroup_size(64)
-fn scatter_valid_faces(@builtin(global_invocation_id) global_id: vec3<u32>) {
-    let index = global_id.x;
+fn scatter_valid_faces(
+    @builtin(global_invocation_id) global_id: vec3<u32>,
+    @builtin(num_workgroups) grid: vec3<u32>,
+) {
+    let index = global_id.x + global_id.y * grid.x * 64u;
     if (index >= params.n) {
         return;
     }
@@ -85,8 +91,11 @@ fn scatter_valid_faces(@builtin(global_invocation_id) global_id: vec3<u32>) {
 
 // Compute the traversal-agreement flag of every manifold edge pair.
 @compute @workgroup_size(64)
-fn compute_same_dir(@builtin(global_invocation_id) global_id: vec3<u32>) {
-    let edge_id = global_id.x;
+fn compute_same_dir(
+    @builtin(global_invocation_id) global_id: vec3<u32>,
+    @builtin(num_workgroups) grid: vec3<u32>,
+) {
+    let edge_id = global_id.x + global_id.y * grid.x * 64u;
     if (edge_id >= params.n) {
         return;
     }
@@ -110,8 +119,11 @@ fn compute_same_dir(@builtin(global_invocation_id) global_id: vec3<u32>) {
 }
 
 @compute @workgroup_size(64)
-fn init_state(@builtin(global_invocation_id) global_id: vec3<u32>) {
-    let index = global_id.x;
+fn init_state(
+    @builtin(global_invocation_id) global_id: vec3<u32>,
+    @builtin(num_workgroups) grid: vec3<u32>,
+) {
+    let index = global_id.x + global_id.y * grid.x * 64u;
     if (index >= params.n) {
         return;
     }
@@ -120,8 +132,11 @@ fn init_state(@builtin(global_invocation_id) global_id: vec3<u32>) {
 }
 
 @compute @workgroup_size(64)
-fn init_work(@builtin(global_invocation_id) global_id: vec3<u32>) {
-    let index = global_id.x;
+fn init_work(
+    @builtin(global_invocation_id) global_id: vec3<u32>,
+    @builtin(num_workgroups) grid: vec3<u32>,
+) {
+    let index = global_id.x + global_id.y * grid.x * 64u;
     if (index >= params.n) {
         return;
     }
@@ -129,8 +144,11 @@ fn init_work(@builtin(global_invocation_id) global_id: vec3<u32>) {
 }
 
 @compute @workgroup_size(64)
-fn hook_roots(@builtin(global_invocation_id) global_id: vec3<u32>) {
-    let pair_index = global_id.x;
+fn hook_roots(
+    @builtin(global_invocation_id) global_id: vec3<u32>,
+    @builtin(num_workgroups) grid: vec3<u32>,
+) {
+    let pair_index = global_id.x + global_id.y * grid.x * 64u;
     if (pair_index >= params.n) {
         return;
     }
@@ -153,8 +171,11 @@ fn hook_roots(@builtin(global_invocation_id) global_id: vec3<u32>) {
 }
 
 @compute @workgroup_size(64)
-fn compress_roots(@builtin(global_invocation_id) global_id: vec3<u32>) {
-    let face = global_id.x;
+fn compress_roots(
+    @builtin(global_invocation_id) global_id: vec3<u32>,
+    @builtin(num_workgroups) grid: vec3<u32>,
+) {
+    let face = global_id.x + global_id.y * grid.x * 64u;
     if (face >= params.n) {
         return;
     }
@@ -174,8 +195,11 @@ fn compress_roots(@builtin(global_invocation_id) global_id: vec3<u32>) {
 }
 
 @compute @workgroup_size(64)
-fn flip_faces(@builtin(global_invocation_id) global_id: vec3<u32>) {
-    let face_index = global_id.x;
+fn flip_faces(
+    @builtin(global_invocation_id) global_id: vec3<u32>,
+    @builtin(num_workgroups) grid: vec3<u32>,
+) {
+    let face_index = global_id.x + global_id.y * grid.x * 64u;
     if (face_index >= params.n) {
         return;
     }

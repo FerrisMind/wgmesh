@@ -46,6 +46,7 @@ use wgmesh_core::ErrorDetail;
 use wgmesh_core::{Result, SimplifyOptions, WgMeshError};
 
 use super::connectivity::{build_edges, build_vert2face, read_counts};
+use super::dispatch::{DispatchGrid, checked_grid, grid_error};
 use super::exact_math::exact_math_source;
 use super::storage::{GpuMeshData, GpuOpResult, PassStats};
 use super::wgsl::{MESH_WORKGROUP_SIZE, concatenate_sources};
@@ -193,15 +194,9 @@ fn blocks_for(n: u32) -> u32 {
     n.div_ceil(MESH_WORKGROUP_SIZE)
 }
 
-fn validate_blocks(ctx: &GpuContext, n: u32, what: &str) -> Result<u32> {
-    let blocks = blocks_for(n);
-    let max = ctx.limits()?.max_compute_workgroups_per_dimension;
-    if blocks > max {
-        return Err(WgMeshError::LimitExceeded(ErrorDetail::new(format!(
-            "simplify {what} requires {blocks} workgroups, exceeding max_compute_workgroups_per_dimension {max}"
-        ))));
-    }
-    Ok(blocks)
+fn validate_blocks(ctx: &GpuContext, n: u32, what: &str) -> Result<DispatchGrid> {
+    let limits = ctx.limits()?;
+    checked_grid(n, limits).map_err(|e| grid_error(&format!("simplify {what}"), e))
 }
 
 struct PoolKeep {
@@ -285,9 +280,11 @@ fn encode_kernel(
     let layout = cache.bind_group_layout(specs)?;
     let pipeline = cache.compute_pipeline(source, entry, specs)?;
     let group = create_group(device, &layout, entries)?;
+    let max = ctx.limits()?.max_compute_workgroups_per_dimension;
+    let grid = DispatchGrid::from_blocks(blocks, max)?;
     pass.set_pipeline(&pipeline);
     pass.set_bind_group(0, &group, &[]);
-    pass.dispatch_workgroups(blocks, 1, 1);
+    pass.dispatch_workgroups(grid.x, grid.y, 1);
     passes.record(1);
     Ok(())
 }

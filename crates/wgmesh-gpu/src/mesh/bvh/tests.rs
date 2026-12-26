@@ -86,8 +86,17 @@ fn checked_blocks_boundaries_and_zero() {
     assert_eq!(checked_blocks(64, &limits).expect("64"), 1);
     assert_eq!(checked_blocks(65, &limits).expect("65"), 2);
     assert_eq!(checked_blocks(192, &limits).expect("exact limit"), 3);
-    let over = checked_blocks(193, &limits).expect_err("over limit");
+    assert_eq!(checked_blocks(193, &limits).expect("2D grid"), 4);
+    assert_eq!(
+        checked_blocks(576, &limits).expect("n * n block boundary"),
+        9
+    );
+    let over = checked_blocks(577, &limits).expect_err("over 2D capacity");
     assert!(matches!(over, WgMeshError::LimitExceeded(_)), "{over}");
+    assert!(
+        over.to_string().contains("3x3"),
+        "error must mention the grid capacity: {over}"
+    );
 
     let defaults = wgpu::Limits::default();
     let default_max = defaults.max_compute_workgroups_per_dimension;
@@ -97,10 +106,16 @@ fn checked_blocks_boundaries_and_zero() {
             default_max
         );
         if let Some(over_count) = count.checked_add(1) {
-            let over = checked_blocks(over_count, &defaults).expect_err("max+1 work");
-            assert!(matches!(over, WgMeshError::LimitExceeded(_)), "{over}");
+            assert_eq!(
+                checked_blocks(over_count, &defaults).expect("2D row after max work"),
+                default_max + 1
+            );
         }
     }
+    assert_eq!(
+        checked_blocks(6_000_000, &defaults).expect("six million items"),
+        93_750
+    );
 }
 
 #[test]
@@ -112,9 +127,18 @@ fn preflight_query_count_matches_checked_blocks() {
     assert_eq!(preflight_query_count(0, &limits).expect("zero"), 0);
     assert_eq!(preflight_query_count(64, &limits).expect("64"), 1);
     assert_eq!(preflight_query_count(128, &limits).expect("128"), 2);
-    let over = preflight_query_count(129, &limits).expect_err("129");
+    assert_eq!(preflight_query_count(129, &limits).expect("129"), 3);
+    assert_eq!(
+        preflight_query_count(256, &limits).expect("n * n blocks"),
+        4
+    );
+    let over = preflight_query_count(257, &limits).expect_err("257");
     assert!(matches!(over, WgMeshError::LimitExceeded(_)), "{over}");
-    for count in [0u32, 1, 63, 64, 65, 129, 1000] {
+    assert!(
+        over.to_string().contains("2x2"),
+        "error must mention the grid capacity: {over}"
+    );
+    for count in [0u32, 1, 63, 64, 65, 129, 256, 257, 1000] {
         assert_eq!(
             preflight_query_count(count, &limits).is_ok(),
             checked_blocks(count, &limits).is_ok(),

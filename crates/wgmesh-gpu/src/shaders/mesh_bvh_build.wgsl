@@ -108,9 +108,18 @@ fn aabb_init(
     @builtin(global_invocation_id) global_id: vec3<u32>,
     @builtin(local_invocation_id) local_id: vec3<u32>,
     @builtin(workgroup_id) workgroup_id: vec3<u32>,
+    @builtin(num_workgroups) grid: vec3<u32>,
 ) {
     let lane = local_id.x;
-    let vertex = global_id.x;
+    let block = workgroup_id.x + workgroup_id.y * grid.x;
+    if (aabb_init_params.vertex_count == 0u) {
+        return;
+    }
+    let blocks = (aabb_init_params.vertex_count - 1u) / 64u + 1u;
+    if (block >= blocks) {
+        return;
+    }
+    let vertex = global_id.x + global_id.y * grid.x * 64u;
     let inf = bitcast<f32>(0x7f800000u);
     var mn = vec3<f32>(inf, inf, inf);
     var mx = vec3<f32>(-inf, -inf, -inf);
@@ -137,7 +146,6 @@ fn aabb_init(
     }
 
     if (lane == 0u) {
-        let block = workgroup_id.x;
         partials[block * 2u] = vec4<f32>(bvh_wg_min[0], 0.0);
         partials[block * 2u + 1u] = vec4<f32>(bvh_wg_max[0], 0.0);
     }
@@ -185,8 +193,11 @@ fn aabb_reduce(@builtin(local_invocation_id) local_id: vec3<u32>) {
 }
 
 @compute @workgroup_size(64)
-fn triangle_bounds(@builtin(global_invocation_id) global_id: vec3<u32>) {
-    let face_index = global_id.x;
+fn triangle_bounds(
+    @builtin(global_invocation_id) global_id: vec3<u32>,
+    @builtin(num_workgroups) grid: vec3<u32>,
+) {
+    let face_index = global_id.x + global_id.y * grid.x * 64u;
     if (face_index >= triangle_bounds_params.face_count) {
         return;
     }
@@ -236,8 +247,11 @@ fn bvh_morton3(x: u32, y: u32, z: u32) -> u32 {
 }
 
 @compute @workgroup_size(64)
-fn morton_codes(@builtin(global_invocation_id) global_id: vec3<u32>) {
-    let face_index = global_id.x;
+fn morton_codes(
+    @builtin(global_invocation_id) global_id: vec3<u32>,
+    @builtin(num_workgroups) grid: vec3<u32>,
+) {
+    let face_index = global_id.x + global_id.y * grid.x * 64u;
     if (face_index >= morton_params.face_count) {
         return;
     }
@@ -256,8 +270,11 @@ fn morton_codes(@builtin(global_invocation_id) global_id: vec3<u32>) {
 }
 
 @compute @workgroup_size(64)
-fn gather_triangles(@builtin(global_invocation_id) global_id: vec3<u32>) {
-    let slot = global_id.x;
+fn gather_triangles(
+    @builtin(global_invocation_id) global_id: vec3<u32>,
+    @builtin(num_workgroups) grid: vec3<u32>,
+) {
+    let slot = global_id.x + global_id.y * grid.x * 64u;
     if (slot >= gather_params.face_count) {
         return;
     }
@@ -275,8 +292,11 @@ fn gather_triangles(@builtin(global_invocation_id) global_id: vec3<u32>) {
 }
 
 @compute @workgroup_size(64)
-fn leaf_nodes(@builtin(global_invocation_id) global_id: vec3<u32>) {
-    let slot = global_id.x;
+fn leaf_nodes(
+    @builtin(global_invocation_id) global_id: vec3<u32>,
+    @builtin(num_workgroups) grid: vec3<u32>,
+) {
+    let slot = global_id.x + global_id.y * grid.x * 64u;
     if (slot >= leaf_params.leaf_count) {
         return;
     }
@@ -318,8 +338,11 @@ fn leaf_nodes(@builtin(global_invocation_id) global_id: vec3<u32>) {
 }
 
 @compute @workgroup_size(64)
-fn internal_level(@builtin(global_invocation_id) global_id: vec3<u32>) {
-    let offset = global_id.x;
+fn internal_level(
+    @builtin(global_invocation_id) global_id: vec3<u32>,
+    @builtin(num_workgroups) grid: vec3<u32>,
+) {
+    let offset = global_id.x + global_id.y * grid.x * 64u;
     if (offset >= internal_params.node_count) {
         return;
     }

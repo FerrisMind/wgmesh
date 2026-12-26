@@ -18,9 +18,10 @@ use bytemuck::{Pod, Zeroable};
 use wgmesh_core::{Geometry, Result, WgMeshError};
 
 use super::connectivity::{GpuCsr, build_vert2face};
+use super::dispatch::{DispatchGrid, checked_grid, grid_error};
 use super::exact_math::exact_math_source;
 use super::storage::PassStats;
-use super::wgsl::{MESH_WORKGROUP_SIZE, concatenate_sources};
+use super::wgsl::concatenate_sources;
 use crate::error::{capture_gpu_errors, submit_encoder_labeled};
 use crate::{BindingSpec, BufferKind, BufferPool, GpuContext, PipelineCache};
 
@@ -66,10 +67,6 @@ pub(crate) struct GpuGeometry {
     pub(crate) passes: PassStats,
 }
 
-fn blocks_for(n: u32) -> u32 {
-    n.div_ceil(MESH_WORKGROUP_SIZE)
-}
-
 fn zero_vec4_buffer(pool: &mut BufferPool) -> Result<wgpu::Buffer> {
     // A single zero `vec4<f32>` keeps empty outputs bindable as
     // `array<vec4<f32>>`, whose minimum binding size is 16 bytes.
@@ -90,15 +87,9 @@ fn validate_geometry_mesh(mesh: &super::GpuMeshData) -> Result<()> {
     Ok(())
 }
 
-fn validate_dispatch(ctx: &GpuContext, n: u32, what: &str) -> Result<u32> {
-    let blocks = blocks_for(n);
-    let max = ctx.limits()?.max_compute_workgroups_per_dimension;
-    if blocks > max {
-        return Err(WgMeshError::LimitExceeded(ErrorDetail::new(format!(
-            "geometry {what} requires {blocks} workgroups, exceeding max_compute_workgroups_per_dimension {max}"
-        ))));
-    }
-    Ok(blocks)
+fn validate_dispatch(ctx: &GpuContext, n: u32, what: &str) -> Result<DispatchGrid> {
+    let limits = ctx.limits()?;
+    checked_grid(n, limits).map_err(|e| grid_error(&format!("geometry {what}"), e))
 }
 
 fn create_group(
@@ -130,12 +121,15 @@ fn encode_kernel(
     entry: &str,
     specs: &[BindingSpec],
     entries: &[(u32, &wgpu::Buffer)],
-    blocks: u32,
+    grid: DispatchGrid,
 ) -> Result<()> {
     let device = ctx.device()?;
     let layout = cache.bind_group_layout(specs)?;
     let pipeline = cache.compute_pipeline(geometry_source(), entry, specs)?;
     let group = create_group(device, &layout, entries)?;
+    if grid.blocks == 0 {
+        return Ok(());
+    }
     {
         let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
             label: Some("wgmesh-mesh-geometry-pass"),
@@ -143,7 +137,7 @@ fn encode_kernel(
         });
         pass.set_pipeline(&pipeline);
         pass.set_bind_group(0, &group, &[]);
-        pass.dispatch_workgroups(blocks, 1, 1);
+        pass.dispatch_workgroups(grid.x, grid.y, 1);
     }
     Ok(())
 }

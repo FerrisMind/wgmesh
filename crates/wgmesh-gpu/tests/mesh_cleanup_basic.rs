@@ -2,7 +2,7 @@ mod common;
 
 use std::collections::BTreeMap;
 
-use common::{gpu_context, gpu_elapsed_limit};
+use common::{gpu_context, gpu_context_with_max_workgroups, gpu_elapsed_limit};
 use rustc_hash::FxHashSet;
 use wgmesh_core::{MeshData, RemoveDegenerateOptions, RemoveSmallComponentsOptions, WgMeshError};
 use wgmesh_gpu::mesh::GpuExecutor;
@@ -966,17 +966,12 @@ fn all_ops_handle_empty_and_single_triangle_boundaries() {
 
 #[test]
 fn oversized_non_manifold_dispatch_returns_limit_exceeded() {
-    let Some(ctx) = gpu_context() else {
+    let Some(ctx) = gpu_context_with_max_workgroups(1) else {
         return;
     };
-    let limit = ctx
-        .limits()
-        .expect("limits")
-        .max_compute_workgroups_per_dimension;
-    let faces = u32::try_from(u64::from(limit) * 64 / 3 + 1).expect("limit fits u32");
     let data = mesh(
         vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]],
-        vec![[0, 1, 2]; faces as usize],
+        vec![[0, 1, 2]; 65],
     );
     let mut executor = GpuExecutor::new(&ctx).expect("executor");
     let gpu_mesh = executor.upload(&data).expect("upload");
@@ -984,6 +979,24 @@ fn oversized_non_manifold_dispatch_returns_limit_exceeded() {
         .remove_non_manifold_faces(&gpu_mesh)
         .expect_err("oversized dispatch must fail");
     assert!(matches!(err, WgMeshError::LimitExceeded(_)), "{err}");
+    assert!(
+        err.to_string().contains("grid capacity"),
+        "error must mention the grid capacity: {err}"
+    );
+
+    // Positive twin: a dispatch exceeding one dimension fits the 2D grid and
+    // matches the CPU reference.
+    let Some(ctx) = gpu_context_with_max_workgroups(256) else {
+        return;
+    };
+    let data = grid(50, 55);
+    let mut executor = GpuExecutor::new(&ctx).expect("executor");
+    let gpu_mesh = executor.upload(&data).expect("upload");
+    let result = executor
+        .remove_non_manifold_faces(&gpu_mesh)
+        .expect("dispatch exceeding one dimension must fit the 2D grid");
+    let expected = cpu_remove_non_manifold_faces(&data);
+    assert_matches(&result, &expected, &ctx);
 }
 
 fn repeated_index_only() -> MeshData {
@@ -1238,17 +1251,12 @@ fn remove_small_components_large_grid_matches_cpu_and_is_fast() {
 
 #[test]
 fn oversized_degenerate_and_small_component_dispatch_fail_before_allocating() {
-    let Some(ctx) = gpu_context() else {
+    let Some(ctx) = gpu_context_with_max_workgroups(1) else {
         return;
     };
-    let limit = ctx
-        .limits()
-        .expect("limits")
-        .max_compute_workgroups_per_dimension;
-    let faces = u32::try_from(u64::from(limit) * 64 + 1).expect("limit fits u32");
     let data = mesh(
         vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]],
-        vec![[0, 1, 2]; faces as usize],
+        vec![[0, 1, 2]; 65],
     );
     let mut executor = GpuExecutor::new(&ctx).expect("executor");
     let gpu_mesh = executor.upload(&data).expect("upload");
@@ -1258,9 +1266,48 @@ fn oversized_degenerate_and_small_component_dispatch_fail_before_allocating() {
             .remove_degenerate_faces(&gpu_mesh, &options)
             .expect_err("oversized degenerate dispatch must fail");
         assert!(matches!(err, WgMeshError::LimitExceeded(_)), "{err}");
+        assert!(
+            err.to_string().contains("grid capacity"),
+            "error must mention the grid capacity: {err}"
+        );
         let err = executor
             .remove_small_connected_components(&gpu_mesh, &RemoveSmallComponentsOptions::default())
             .expect_err("oversized small-component dispatch must fail");
         assert!(matches!(err, WgMeshError::LimitExceeded(_)), "{err}");
+        assert!(
+            err.to_string().contains("grid capacity"),
+            "error must mention the grid capacity: {err}"
+        );
     }
+
+    // Positive twin for degenerate removal: 130 faces fit a 2 x 2 grid.
+    let Some(ctx2) = gpu_context_with_max_workgroups(2) else {
+        return;
+    };
+    let degenerate_data = mesh(
+        vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]],
+        vec![[0, 1, 2]; 130],
+    );
+    let mut executor2 = GpuExecutor::new(&ctx2).expect("executor");
+    let gpu_mesh2 = executor2.upload(&degenerate_data).expect("upload");
+    let result = executor2
+        .remove_degenerate_faces(&gpu_mesh2, &options)
+        .expect("degenerate dispatch exceeding one dimension must fit the 2D grid");
+    let expected = cpu_remove_degenerate_faces(&degenerate_data, &options);
+    assert_matches(&result, &expected, &ctx2);
+
+    // Positive twin for small components: 2,800 faces need 6 * 2,800 entries,
+    // which exceeds 256 blocks but fits the 256 x 256 grid.
+    let Some(ctx3) = gpu_context_with_max_workgroups(256) else {
+        return;
+    };
+    let small_data = grid(40, 35);
+    let mut executor3 = GpuExecutor::new(&ctx3).expect("executor");
+    let gpu_mesh3 = executor3.upload(&small_data).expect("upload");
+    let small_options = RemoveSmallComponentsOptions::default();
+    let result = executor3
+        .remove_small_connected_components(&gpu_mesh3, &small_options)
+        .expect("small-component dispatch exceeding one dimension must fit the 2D grid");
+    let expected = cpu_remove_small_components(&small_data, &small_options);
+    assert_matches(&result, &expected, &ctx3);
 }

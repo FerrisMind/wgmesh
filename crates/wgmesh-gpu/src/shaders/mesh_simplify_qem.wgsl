@@ -153,8 +153,11 @@ fn simpl_incident_triangle(
 }
 
 @compute @workgroup_size(64)
-fn clear_u32(@builtin(global_invocation_id) global_id: vec3<u32>) {
-    let index = global_id.x;
+fn clear_u32(
+    @builtin(global_invocation_id) global_id: vec3<u32>,
+    @builtin(num_workgroups) grid: vec3<u32>,
+) {
+    let index = global_id.x + global_id.y * grid.x * 64u;
     if (index >= params.n) {
         return;
     }
@@ -165,8 +168,11 @@ fn clear_u32(@builtin(global_invocation_id) global_id: vec3<u32>) {
 // separate dispatch so the exact sqrt/reciprocal/component scaling below
 // matches the CPU reference bit-for-bit.
 @compute @workgroup_size(64)
-fn build_face_planes(@builtin(global_invocation_id) global_id: vec3<u32>) {
-    let face_id = global_id.x;
+fn build_face_planes(
+    @builtin(global_invocation_id) global_id: vec3<u32>,
+    @builtin(num_workgroups) grid: vec3<u32>,
+) {
+    let face_id = global_id.x + global_id.y * grid.x * 64u;
     if (face_id >= params.face_count) {
         return;
     }
@@ -190,8 +196,11 @@ fn build_face_planes(@builtin(global_invocation_id) global_id: vec3<u32>) {
 }
 
 @compute @workgroup_size(64)
-fn normalize_face_planes(@builtin(global_invocation_id) global_id: vec3<u32>) {
-    let face_id = global_id.x;
+fn normalize_face_planes(
+    @builtin(global_invocation_id) global_id: vec3<u32>,
+    @builtin(num_workgroups) grid: vec3<u32>,
+) {
+    let face_id = global_id.x + global_id.y * grid.x * 64u;
     if (face_id >= params.face_count) {
         return;
     }
@@ -214,8 +223,11 @@ fn normalize_face_planes(@builtin(global_invocation_id) global_id: vec3<u32>) {
 }
 
 @compute @workgroup_size(64)
-fn vertex_quadrics(@builtin(global_invocation_id) global_id: vec3<u32>) {
-    let vertex = global_id.x;
+fn vertex_quadrics(
+    @builtin(global_invocation_id) global_id: vec3<u32>,
+    @builtin(num_workgroups) grid: vec3<u32>,
+) {
+    let vertex = global_id.x + global_id.y * grid.x * 64u;
     if (vertex >= params.vertex_count) {
         return;
     }
@@ -269,8 +281,11 @@ fn vertex_quadrics(@builtin(global_invocation_id) global_id: vec3<u32>) {
 }
 
 @compute @workgroup_size(64)
-fn count_edge_faces(@builtin(global_invocation_id) global_id: vec3<u32>) {
-    let slot = global_id.x;
+fn count_edge_faces(
+    @builtin(global_invocation_id) global_id: vec3<u32>,
+    @builtin(num_workgroups) grid: vec3<u32>,
+) {
+    let slot = global_id.x + global_id.y * grid.x * 64u;
     if (slot >= params.n) {
         return;
     }
@@ -283,8 +298,11 @@ fn count_edge_faces(@builtin(global_invocation_id) global_id: vec3<u32>) {
 // three edge slots of each incident face, keeping only edges touching the
 // vertex.
 @compute @workgroup_size(64)
-fn vertex_boundary_flags(@builtin(global_invocation_id) global_id: vec3<u32>) {
-    let vertex = global_id.x;
+fn vertex_boundary_flags(
+    @builtin(global_invocation_id) global_id: vec3<u32>,
+    @builtin(num_workgroups) grid: vec3<u32>,
+) {
+    let vertex = global_id.x + global_id.y * grid.x * 64u;
     if (vertex >= params.vertex_count) {
         return;
     }
@@ -321,8 +339,11 @@ fn vertex_boundary_flags(@builtin(global_invocation_id) global_id: vec3<u32>) {
 // `edge_skinny[2 * id + 1]` holds the average count as f32 bits, or
 // `0xffffffff` when an incident triangle flipped its normal.
 @compute @workgroup_size(64)
-fn edge_incident(@builtin(global_invocation_id) global_id: vec3<u32>) {
-    let edge_id = global_id.x;
+fn edge_incident(
+    @builtin(global_invocation_id) global_id: vec3<u32>,
+    @builtin(num_workgroups) grid: vec3<u32>,
+) {
+    let edge_id = global_id.x + global_id.y * grid.x * 64u;
     if (edge_id >= params.n) {
         return;
     }
@@ -382,8 +403,11 @@ fn edge_incident(@builtin(global_invocation_id) global_id: vec3<u32>) {
 }
 
 @compute @workgroup_size(64)
-fn edge_cost(@builtin(global_invocation_id) global_id: vec3<u32>) {
-    let edge_id = global_id.x;
+fn edge_cost(
+    @builtin(global_invocation_id) global_id: vec3<u32>,
+    @builtin(num_workgroups) grid: vec3<u32>,
+) {
+    let edge_id = global_id.x + global_id.y * grid.x * 64u;
     if (edge_id >= params.n) {
         return;
     }

@@ -235,3 +235,31 @@ fn testkit_initializes_with_environment_selection_or_reports_skip() {
         Err(other) => panic!("unexpected selected GPU testkit error: {other}"),
     }
 }
+
+#[test]
+fn max_workgroups_parser_maps_decimal_and_blank() {
+    assert_eq!(parse_test_max_workgroups("").expect("empty"), None);
+    assert_eq!(parse_test_max_workgroups("   ").expect("blank"), None);
+    assert_eq!(parse_test_max_workgroups("1").expect("one"), Some(1));
+    assert_eq!(
+        parse_test_max_workgroups(" 256 ").expect("trimmed"),
+        Some(256)
+    );
+    assert_eq!(parse_test_max_workgroups("0").expect("zero"), Some(0));
+    assert_eq!(
+        parse_test_max_workgroups(&u32::MAX.to_string()).expect("max"),
+        Some(u32::MAX)
+    );
+}
+
+#[test]
+fn max_workgroups_parser_rejects_invalid_values() {
+    for spec in ["abc", "-1", "1.5", "4294967296", "3x"] {
+        let err = parse_test_max_workgroups(spec).expect_err(spec);
+        assert!(matches!(err, WgMeshError::InvalidInput(_)), "{spec}: {err}");
+        assert!(
+            err.to_string().contains(TEST_MAX_WORKGROUPS_ENV),
+            "{spec}: {err}"
+        );
+    }
+}

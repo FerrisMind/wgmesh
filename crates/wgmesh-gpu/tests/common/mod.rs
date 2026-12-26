@@ -50,10 +50,31 @@ pub fn gpu_context() -> Option<GpuContext> {
 fn create_gpu_context() -> Option<GpuContext> {
     let selection =
         TestSelection::from_env().unwrap_or_else(|err| panic!("invalid GPU test selection: {err}"));
-    match GpuContext::with_adapter(
+    let max_workgroups = selection
+        .max_workgroups_per_dimension()
+        .unwrap_or_else(|err| panic!("invalid GPU test selection: {err}"));
+    create_gpu_context_with_limit(selection, max_workgroups)
+}
+
+/// Return a context with an explicit lowered
+/// `max_compute_workgroups_per_dimension`, or print an explicit skip when no
+/// adapter is available. Used by tests that force a small 2D grid on a tiny
+/// mesh.
+pub fn gpu_context_with_max_workgroups(max_workgroups: u32) -> Option<GpuContext> {
+    let selection =
+        TestSelection::from_env().unwrap_or_else(|err| panic!("invalid GPU test selection: {err}"));
+    create_gpu_context_with_limit(selection, Some(max_workgroups))
+}
+
+fn create_gpu_context_with_limit(
+    selection: TestSelection,
+    max_workgroups: Option<u32>,
+) -> Option<GpuContext> {
+    match GpuContext::with_adapter_max_workgroups(
         Backend::Auto,
         selection.backends,
         selection.adapter_filter.as_deref(),
+        max_workgroups,
     ) {
         Ok(ctx) if ctx.supports_compute() => {
             if let Ok(info) = ctx.adapter_info() {

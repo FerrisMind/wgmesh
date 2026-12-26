@@ -3,7 +3,8 @@ mod common;
 use std::sync::Mutex;
 
 use common::{
-    assert_caches, auto_gpu_context, cpu_ctx, cube, gpu_context, mesh_from, populate_caches,
+    assert_caches, auto_gpu_context, cpu_ctx, cube, gpu_context, gpu_context_with_max_workgroups,
+    mesh_from, populate_caches,
 };
 use wgmesh::{
     AdapterPreference, Backend, DistanceOptions, GpuContext, Mesh, MeshData, OpStats,
@@ -729,13 +730,23 @@ fn gpu_auto_remesh_uses_gpu_when_available() {
         matches!(mesh.backend(), Backend::Gpu(_)),
         "auto mesh must use GPU storage"
     );
+    let cap = ctx
+        .limits()
+        .expect("GPU limits")
+        .max_compute_workgroups_per_dimension;
     let stats = mesh.remesh(options).expect("auto gpu remesh");
-    assert_gpu_stats(&ctx, &stats, "auto gpu remesh");
     assert_eq!(mesh.requested_backend(), Backend::Auto);
-    assert!(
-        matches!(mesh.backend(), Backend::Gpu(_)),
-        "auto GPU remesh must stay on GPU"
-    );
+    if cap < 16 {
+        // Radix sort needs 256 bins (16x16); Auto falls back to CPU below it.
+        assert_cpu_stats(&stats, "auto gpu remesh fallback");
+        assert_eq!(mesh.backend(), Backend::Cpu);
+    } else {
+        assert_gpu_stats(&ctx, &stats, "auto gpu remesh");
+        assert!(
+            matches!(mesh.backend(), Backend::Gpu(_)),
+            "auto GPU remesh must stay on GPU"
+        );
+    }
     let gpu_output = mesh.to_cpu().expect("auto gpu to_cpu");
     assert_remesh_parity(&gpu_output, &cpu_output, "auto gpu cube res8", true);
 }
@@ -745,52 +756,22 @@ fn gpu_remesh_limit_preflight_boundary_and_auto_fallback() {
     let _guard = HEAVY_LOCK
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let Some(auto) = auto_gpu_context() else {
+    let Some(auto) = gpu_context_with_max_workgroups(Backend::Auto, 1) else {
         return;
     };
     assert!(
         matches!(auto.backend(), Backend::Gpu(_)),
         "auto context must resolve to GPU for fallback coverage"
     );
-    let limits = match auto.limits() {
-        Ok(limits) => limits.clone(),
-        Err(err) => panic!("limits failed: {err}"),
-    };
-    let max_blocks = limits.max_compute_workgroups_per_dimension as usize;
-    let accepted_vertices = max_blocks * 64;
-    let rejected_vertices = accepted_vertices + 1;
+    let vertex_count = 65;
     let options = base_options(4, 1.0, 0.0).with_grid([0.5, 0.5, 0.5], 2.0);
     let small = small_triangle();
     let (expected, _) = cpu_remesh_data(&small, options);
 
-    // Exactly max_workgroups * 64 vertices fits the preflight and runs on GPU.
-    let accepted_data = huge_triangle_mesh(accepted_vertices);
-    let mut accepted_mesh = match Mesh::from_mesh_data(&auto, accepted_data) {
-        Ok(mesh) => mesh,
-        Err(err) => panic!("boundary huge mesh creation failed: {err}"),
-    };
-    assert!(matches!(accepted_mesh.backend(), Backend::Gpu(_)));
-    let accepted_stats = accepted_mesh
-        .remesh(options)
-        .expect("boundary max_blocks*64 remesh must succeed on GPU");
-    assert_gpu_stats(&auto, &accepted_stats, "boundary max_blocks*64");
-    assert!(
-        matches!(accepted_mesh.backend(), Backend::Gpu(_)),
-        "boundary remesh must stay on GPU"
-    );
-    let accepted_output = accepted_mesh.to_cpu().expect("boundary to_cpu");
-    assert_remesh_parity(
-        &accepted_output,
-        &expected,
-        "boundary max_blocks*64 output",
-        false,
-    );
-    drop(accepted_mesh);
-
-    // One vertex over the block boundary fails GPU build preflight; Auto falls
-    // back stickily to CPU and reports CPU stats.
-    let rejected_data = huge_triangle_mesh(rejected_vertices);
-    let mut fallback_mesh = match Mesh::from_mesh_data(&auto, rejected_data) {
+    // A 65-vertex mesh needs two workgroups, exceeding the cap of one: GPU
+    // remesh preflight fails and Auto falls back stickily to CPU.
+    let fallback_data = huge_triangle_mesh(vertex_count);
+    let mut fallback_mesh = match Mesh::from_mesh_data(&auto, fallback_data) {
         Ok(mesh) => mesh,
         Err(err) => panic!("fallback huge mesh creation failed: {err}"),
     };
@@ -810,7 +791,7 @@ fn gpu_remesh_limit_preflight_boundary_and_auto_fallback() {
     );
     assert!(
         fallback_mesh.num_vertices() <= 1024,
-        "fallback must replace the huge mesh with the remeshed output"
+        "fallback must replace the oversized input with the remeshed output"
     );
 
     // Sticky CPU path: a non-empty query works without a GPU BVH build.
@@ -821,6 +802,37 @@ fn gpu_remesh_limit_preflight_boundary_and_auto_fallback() {
         assert_cpu_stats(ray.stats(), "query after remesh fallback");
         assert_eq!(fallback_mesh.backend(), Backend::Cpu);
     }
+    drop(fallback_mesh);
+    drop(auto);
+
+    // Positive twin: resolution 32 needs 32,768 cells (512 blocks), exceeding
+    // the 256 cap but fitting the 256 x 256 grid and matching CPU remesh.
+    let Some(positive_ctx) = gpu_context_with_max_workgroups(Backend::Auto, 256) else {
+        return;
+    };
+    let positive_options = base_options(32, 1.0, 0.0).with_grid([0.5, 0.5, 0.5], 2.0);
+    let (positive_expected, _) = cpu_remesh_data(&small, positive_options);
+    let mut positive_mesh = match Mesh::from_mesh_data(&positive_ctx, small.clone()) {
+        Ok(mesh) => mesh,
+        Err(err) => panic!("positive remesh mesh creation failed: {err}"),
+    };
+    assert!(matches!(positive_mesh.backend(), Backend::Gpu(_)));
+    let positive_stats = positive_mesh
+        .remesh(positive_options)
+        .expect("remesh dispatch exceeding one dimension must fit the 2D grid");
+    assert_gpu_stats(&positive_ctx, &positive_stats, "auto 2D grid remesh");
+    assert_eq!(positive_mesh.requested_backend(), Backend::Auto);
+    assert!(
+        matches!(positive_mesh.backend(), Backend::Gpu(_)),
+        "positive remesh must stay on GPU"
+    );
+    let positive_output = positive_mesh.to_cpu().expect("positive to_cpu");
+    assert_remesh_parity(
+        &positive_output,
+        &positive_expected,
+        "auto 2D grid remesh output",
+        false,
+    );
 }
 
 #[test]
@@ -828,14 +840,11 @@ fn gpu_explicit_limit_preflight_returns_error_without_fallback() {
     let _guard = HEAVY_LOCK
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let Some(ctx) = gpu_context() else {
+    let Some(ctx) = gpu_context_with_max_workgroups(Backend::Gpu(AdapterPreference::Auto), 1)
+    else {
         return;
     };
-    let limits = match ctx.limits() {
-        Ok(limits) => limits.clone(),
-        Err(err) => panic!("limits failed: {err}"),
-    };
-    let vertex_count = limits.max_compute_workgroups_per_dimension as usize * 64 + 1;
+    let vertex_count = 65;
     let data = huge_triangle_mesh(vertex_count);
     let options = base_options(4, 1.0, 0.0).with_grid([0.5, 0.5, 0.5], 2.0);
     let mut mesh = match Mesh::from_mesh_data(&ctx, data) {
@@ -847,9 +856,17 @@ fn gpu_explicit_limit_preflight_returns_error_without_fallback() {
     assert_eq!(mesh.num_vertices(), vertex_count);
 
     let result = mesh.remesh(options);
+    let err = match result {
+        Err(err) => err,
+        Ok(_) => panic!("expected explicit GPU LimitExceeded, got Ok"),
+    };
     assert!(
-        matches!(result, Err(WgMeshError::LimitExceeded(_))),
-        "expected explicit GPU LimitExceeded, got {result:?}"
+        matches!(err, WgMeshError::LimitExceeded(_)),
+        "expected explicit GPU LimitExceeded, got {err:?}"
+    );
+    assert!(
+        err.to_string().contains("grid capacity"),
+        "error must mention the grid capacity: {err}"
     );
     assert_eq!(mesh.requested_backend(), ctx.requested_backend());
     assert_eq!(mesh.backend(), ctx.backend());
@@ -864,6 +881,40 @@ fn gpu_explicit_limit_preflight_returns_error_without_fallback() {
     assert!(empty.is_empty());
     assert_eq!(empty.stats().stages(), 0);
     assert_eq!(empty.stats().backend(), ctx.backend());
+    drop(mesh);
+    drop(ctx);
+
+    // Positive twin: resolution 32 needs 512 blocks, exceeding the 256 cap but
+    // fitting the 256 x 256 grid and matching CPU remesh.
+    let Some(positive_ctx) =
+        gpu_context_with_max_workgroups(Backend::Gpu(AdapterPreference::Auto), 256)
+    else {
+        return;
+    };
+    let positive_options = base_options(32, 1.0, 0.0).with_grid([0.5, 0.5, 0.5], 2.0);
+    let small = small_triangle();
+    let (positive_expected, _) = cpu_remesh_data(&small, positive_options);
+    let mut positive_mesh = match Mesh::from_mesh_data(&positive_ctx, small) {
+        Ok(mesh) => mesh,
+        Err(err) => panic!("positive explicit remesh mesh creation failed: {err}"),
+    };
+    assert_eq!(positive_mesh.backend(), positive_ctx.backend());
+    let positive_stats = positive_mesh
+        .remesh(positive_options)
+        .expect("explicit remesh dispatch exceeding one dimension must fit the 2D grid");
+    assert_gpu_stats(&positive_ctx, &positive_stats, "explicit 2D grid remesh");
+    assert_eq!(
+        positive_mesh.requested_backend(),
+        positive_ctx.requested_backend()
+    );
+    assert_eq!(positive_mesh.backend(), positive_ctx.backend());
+    let positive_output = positive_mesh.to_cpu().expect("positive to_cpu");
+    assert_remesh_parity(
+        &positive_output,
+        &positive_expected,
+        "explicit 2D grid remesh output",
+        false,
+    );
 }
 
 #[test]

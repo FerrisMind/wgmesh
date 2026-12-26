@@ -69,8 +69,11 @@ fn simpl_pair_min(a: PackedEdge, b: PackedEdge) -> PackedEdge {
 }
 
 @compute @workgroup_size(64)
-fn vertex_min_pack(@builtin(global_invocation_id) global_id: vec3<u32>) {
-    let vertex = global_id.x;
+fn vertex_min_pack(
+    @builtin(global_invocation_id) global_id: vec3<u32>,
+    @builtin(num_workgroups) grid: vec3<u32>,
+) {
+    let vertex = global_id.x + global_id.y * grid.x * 64u;
     if (vertex >= params.n) {
         return;
     }
@@ -106,8 +109,11 @@ fn vertex_min_pack(@builtin(global_invocation_id) global_id: vec3<u32>) {
 }
 
 @compute @workgroup_size(64)
-fn propagate_face_min(@builtin(global_invocation_id) global_id: vec3<u32>) {
-    let face_id = global_id.x;
+fn propagate_face_min(
+    @builtin(global_invocation_id) global_id: vec3<u32>,
+    @builtin(num_workgroups) grid: vec3<u32>,
+) {
+    let face_id = global_id.x + global_id.y * grid.x * 64u;
     if (face_id == 0u) {
         atomicStore(&fallback_state[0], 0u);
     }
@@ -133,8 +139,11 @@ fn propagate_face_min(@builtin(global_invocation_id) global_id: vec3<u32>) {
 }
 
 @compute @workgroup_size(64)
-fn edge_select(@builtin(global_invocation_id) global_id: vec3<u32>) {
-    let edge_id = global_id.x;
+fn edge_select(
+    @builtin(global_invocation_id) global_id: vec3<u32>,
+    @builtin(num_workgroups) grid: vec3<u32>,
+) {
+    let edge_id = global_id.x + global_id.y * grid.x * 64u;
     if (edge_id >= params.n) {
         return;
     }
@@ -242,8 +251,11 @@ fn edge_fallback(@builtin(global_invocation_id) global_id: vec3<u32>) {
 }
 
 @compute @workgroup_size(64)
-fn apply_collapse(@builtin(global_invocation_id) global_id: vec3<u32>) {
-    let edge_id = global_id.x;
+fn apply_collapse(
+    @builtin(global_invocation_id) global_id: vec3<u32>,
+    @builtin(num_workgroups) grid: vec3<u32>,
+) {
+    let edge_id = global_id.x + global_id.y * grid.x * 64u;
     if (edge_id >= params.n) {
         return;
     }

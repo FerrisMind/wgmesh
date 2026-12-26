@@ -132,7 +132,33 @@ pub fn test_selection() -> Result<(wgpu::Backends, Option<String>), String> {
 pub fn create_selected_gpu_context(backend: Backend) -> Result<GpuContext, WgMeshError> {
     let (backends, adapter_filter) =
         test_selection().unwrap_or_else(|err| panic!("invalid GPU test selection: {err}"));
-    let ctx = GpuContext::with_adapter(backend, backends, adapter_filter.as_deref())?;
+    let max_workgroups = wgmesh_gpu_testkit::test_max_workgroups_from_env()
+        .unwrap_or_else(|err| panic!("invalid GPU test selection: {err}"));
+    let ctx = GpuContext::with_adapter_max_workgroups(
+        backend,
+        backends,
+        adapter_filter.as_deref(),
+        max_workgroups,
+    )?;
+    log_selected_adapter(&ctx);
+    Ok(ctx)
+}
+
+/// Creates a GPU context with an explicit lowered
+/// `max_compute_workgroups_per_dimension`, ignoring
+/// `WGMESH_TEST_MAX_WORKGROUPS`.
+pub fn create_gpu_context_with_max_workgroups(
+    backend: Backend,
+    max_workgroups: u32,
+) -> Result<GpuContext, WgMeshError> {
+    let (backends, adapter_filter) =
+        test_selection().unwrap_or_else(|err| panic!("invalid GPU test selection: {err}"));
+    let ctx = GpuContext::with_adapter_max_workgroups(
+        backend,
+        backends,
+        adapter_filter.as_deref(),
+        Some(max_workgroups),
+    )?;
     log_selected_adapter(&ctx);
     Ok(ctx)
 }
@@ -168,7 +194,11 @@ fn shared_gpu_context(
 }
 
 fn create_gpu_context(backend: Backend) -> Option<GpuContext> {
-    match create_selected_gpu_context(backend) {
+    handle_gpu_context(create_selected_gpu_context(backend))
+}
+
+fn handle_gpu_context(result: Result<GpuContext, WgMeshError>) -> Option<GpuContext> {
+    match result {
         Ok(ctx) if ctx.supports_compute() => Some(ctx),
         Ok(_) if require_flag("WGMESH_REQUIRE_GPU") => {
             panic!("GPU required but no adapter is available (Auto fell back to CPU)");
@@ -206,6 +236,18 @@ pub fn gpu_context() -> Option<GpuContext> {
 /// skip when no GPU adapter is available.
 pub fn auto_gpu_context() -> Option<GpuContext> {
     shared_gpu_context(&SHARED_AUTO_GPU_CONTEXT, Backend::Auto)
+}
+
+/// Returns a context with an explicit lowered workgroup cap, or `None` with
+/// the standard explicit skip/require handling when no adapter is available.
+pub fn gpu_context_with_max_workgroups(
+    backend: Backend,
+    max_workgroups: u32,
+) -> Option<GpuContext> {
+    handle_gpu_context(create_gpu_context_with_max_workgroups(
+        backend,
+        max_workgroups,
+    ))
 }
 
 /// Builds a CPU-backed [`Mesh`] from flat buffers, panicking on error.
