@@ -182,6 +182,7 @@ flags use truthy semantics: any value other than `0` or `false`
 | `WGMESH_REQUIRE_CLI` | When truthy, CLI-dependent tests fail instead of skipping when the `wgmesh` binary cannot be found. The CI CPU/GPU matrix scripts export this. |
 | `WGMESH_BUNNY_PATH` | Explicit path to `bun_zipper.ply`; takes precedence over the test cache. |
 | `WGMESH_TEST_CACHE` | Test cache root; defaults to `target/test-cache`. The bunny fixture cache path is `<cache>/bunny/bun_zipper.ply`. |
+| `WGMESH_TEST_MAX_WORKGROUPS` | Optional decimal `u32` lowering the test device's `max_compute_workgroups_per_dimension` so small meshes exercise the 2D workgroup grid. Unset or blank keeps the device default; invalid values are a selection error. |
 | `WGMESH_XATLAS_STRICT_GAZEBO` | When truthy, the xatlas gazebo protocol test asserts exact `332` charts. By default the test prints the observed count, accepts `{332, 333}`, and fails on any other count. Used on local Windows MSVC reference runs. |
 
 `WGMESH_CLI_BIN` is also honored by CLI-dependent tests: an explicit binary
@@ -289,11 +290,15 @@ is not measured, and the timed code is unchanged. When a trial fails at the
 requested mesh size with a GPU device limit (`WgMeshError::LimitExceeded`),
 the stage is skipped for that size and backend with an explicit stderr line
 such as `skipping gpu/preprocess/1000000: GPU limit exceeded: ...`, and the
-run continues; any other failure still aborts the run. On an RTX 3060
-(Vulkan), GPU `preprocess` at `1000000` faces is skipped because the
-vertex-edge builder needs 93,750 workgroups against the limit of 65,535 per
-dimension; every other stage runs at that size. `--list` still prints the
-skipped ID, because listing does not try the stage.
+run continues; any other failure still aborts the run. Count-derived
+dispatches use a 2D workgroup grid when one dimension would exceed
+`max_compute_workgroups_per_dimension`: up to the cap they stay `(blocks, 1)`,
+and larger counts use `(cap, ceil(blocks / cap), 1)`. GPU `preprocess` at
+`1000000` faces needs 93,750 workgroups and dispatches `(65535, 2, 1)` on an
+RTX 3060 (Vulkan), so every stage runs at that size; `LimitExceeded` is
+reserved for grids that cannot be represented (`cap == 0`, more than `cap^2`
+workgroups, or a launched span above `u32::MAX + 1` items). `--list` still
+prints an ID that a trial would skip, because listing does not try the stage.
 
 Size controls:
 
