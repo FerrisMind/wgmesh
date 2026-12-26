@@ -66,7 +66,7 @@ if [ "$mode" = "record" ]; then
     exit 0
 fi
 
-cargo bench --workspace --all-features --locked --bench primitives --bench stages -- --noplot --baseline "$baseline" --baseline-lenient
+cargo bench --workspace --all-features --locked --bench primitives --bench stages -- --noplot --baseline-lenient "$baseline"
 
 if [ ! -d "$criterion_root" ]; then
     printf 'perf_gate: criterion output directory not found: %s\n' "$criterion_root" >&2
