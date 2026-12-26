@@ -27,7 +27,7 @@ fn reference_fibonacci(index: u32, offset: [f32; 2]) -> [f32; 3] {
         value - value.floor()
     };
     let py = {
-        let value = index as f32 / std::f32::consts::GOLDEN_RATIO + offset[1];
+        let value = index as f32 / STAB_GOLDEN_RATIO + offset[1];
         value - value.floor()
     };
     let cos_theta = -2.0 * px + 1.0;

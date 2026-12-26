@@ -32,7 +32,7 @@ All workspace crates use `#![forbid(unsafe_code)]`; `wgmesh-cpu` and
 
 ## Requirements and build
 
-- **Rust 1.100.0** (edition 2024, `rust-version = "1.100"`). The repository
+- **Rust 1.100.0** (edition 2024, `rust-version = "1.88"`). The repository
   pins this toolchain in `rust-toolchain.toml` with `clippy`, `rustfmt` and
   `llvm-tools-preview`; `rustup` selects it automatically inside the
   repository.
@@ -509,8 +509,8 @@ workspace metadata.
   Releases are internal-only source/artifact releases.
 - The `wgmesh` facade is the only supported public API; the other crates are
   implementation details and may change without compatibility guarantees.
-- Workspace metadata: version `0.1.0`, edition 2024, `rust-version = "1.100"`,
-  authors `WgMesh contributors`, repository
+- Workspace metadata: version `0.1.0`, edition 2024, `rust-version = "1.88"`,
+  authors `FerrisMind`, repository
   `https://github.com/FerrisMind/wgmesh`.
 - The manual public API checklist review is recorded in the external M5
   review artifact rather than in this repository.

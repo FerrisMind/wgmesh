@@ -63,7 +63,7 @@ const STAB_LATTICE_EPSILON: f32 = 1.33;
 
 /// Golden ratio used by the Fibonacci lattice (the reference golden ratio,
 /// whose `f32` value is `1.618_034`).
-const STAB_GOLDEN_RATIO: f32 = std::f32::consts::GOLDEN_RATIO;
+const STAB_GOLDEN_RATIO: f32 = 1.618_034;
 
 /// Result of an unsigned or signed distance query against a [`MeshBvh`].
 #[derive(Debug, Clone, Copy, PartialEq)]
