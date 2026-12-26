@@ -408,6 +408,7 @@ impl super::GpuExecutor {
                 0,
             )?;
             pool.release(BufferKind::Storage, valid.faces);
+            pool.release_memory()?;
             return Ok(GpuOpResult::new(out, passes));
         }
 
@@ -659,7 +660,11 @@ impl super::GpuExecutor {
         if let Some(conn) = connectivity.take() {
             release_connectivity(temps.pool(), conn);
         }
-        result
+        drop(valid);
+        drop(temps);
+        let result = result?;
+        self.pool.release_memory()?;
+        Ok(result)
     }
 
     /// Splits corner vertices by manifold fans to repair non-manifold edges.
@@ -694,6 +699,7 @@ impl super::GpuExecutor {
             let out =
                 GpuMeshData::from_buffers(mesh.positions().clone(), mesh.faces().clone(), 0, 0)?;
             pool.release(BufferKind::Storage, valid.faces);
+            pool.release_memory()?;
             return Ok(GpuOpResult::new(out, passes));
         }
         let mut temps = Temps::new(pool);
@@ -889,7 +895,11 @@ impl super::GpuExecutor {
         if let Some(conn) = connectivity.take() {
             release_connectivity(temps.pool(), conn);
         }
-        result
+        drop(valid);
+        drop(temps);
+        let result = result?;
+        self.pool.release_memory()?;
+        Ok(result)
     }
 
     /// Propagates orientation parity over manifold face adjacency and flips
@@ -940,6 +950,7 @@ impl super::GpuExecutor {
                 0,
             )?;
             pool.release(BufferKind::Storage, valid.faces);
+            pool.release_memory()?;
             return Ok(GpuOpResult::new(out, passes));
         }
         let mut temps = Temps::new(pool);
@@ -1168,6 +1179,10 @@ impl super::GpuExecutor {
         if let Some(conn) = connectivity.take() {
             release_connectivity(temps.pool(), conn);
         }
-        result
+        drop(valid);
+        drop(temps);
+        let result = result?;
+        self.pool.release_memory()?;
+        Ok(result)
     }
 }

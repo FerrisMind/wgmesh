@@ -3245,7 +3245,10 @@ impl super::GpuExecutor {
         let gpu = build_connectivity(&ctx, &mut self.pool, &mut self.cache, mesh)?;
         let result = read_connectivity(&mut self.pool, &gpu);
         release_gpu_connectivity(&mut self.pool, &gpu);
-        result
+        drop(gpu);
+        let connectivity = result?;
+        self.pool.release_memory()?;
+        Ok(connectivity)
     }
 }
 

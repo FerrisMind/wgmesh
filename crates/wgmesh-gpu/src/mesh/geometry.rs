@@ -514,7 +514,10 @@ impl super::GpuExecutor {
         let gpu = build_geometry(&ctx, &mut self.pool, &mut self.cache, mesh)?;
         let result = read_geometry(&mut self.pool, &gpu, mesh.face_count());
         release_gpu_geometry(&mut self.pool, &gpu);
-        result
+        drop(gpu);
+        let geometry = result?;
+        self.pool.release_memory()?;
+        Ok(geometry)
     }
 }
 

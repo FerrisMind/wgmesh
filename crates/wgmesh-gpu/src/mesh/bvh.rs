@@ -616,17 +616,20 @@ impl GpuBvh {
 
         temps.release(&mut pool);
         match build_result {
-            Ok(aabb) => Ok(Self {
-                context: ctx.clone(),
-                pool,
-                cache,
-                nodes,
-                triangles,
-                aabb,
-                triangle_count: face_count,
-                node_count: layout.node_count,
-                build_stats: stats,
-            }),
+            Ok(aabb) => {
+                pool.release_memory()?;
+                Ok(Self {
+                    context: ctx.clone(),
+                    pool,
+                    cache,
+                    nodes,
+                    triangles,
+                    aabb,
+                    triangle_count: face_count,
+                    node_count: layout.node_count,
+                    build_stats: stats,
+                })
+            }
             Err(err) => {
                 pool.release(BufferKind::Storage, nodes);
                 pool.release(BufferKind::Storage, triangles);
@@ -665,11 +668,27 @@ impl GpuBvh {
         &self.triangles
     }
 
+    /// Drops parked scratch buffers and flushes their deferred destruction.
+    pub fn release_memory(&mut self) -> Result<()> {
+        self.pool.release_memory()
+    }
+
+    /// Number of buffers currently parked in the BVH pool.
+    pub fn free_buffer_count(&self) -> usize {
+        self.pool.free_buffer_count()
+    }
+
+    /// Total bytes held by buffers currently parked in the BVH pool.
+    pub fn free_buffer_bytes(&self) -> u64 {
+        self.pool.free_buffer_bytes()
+    }
+
     /// Computes unbounded unsigned distances and optional barycentric UVW.
     ///
     /// Empty queries return empty results with zero stages/dispatches and no
     /// GPU work. Non-empty queries issue one compute dispatch and read back
-    /// the three output buffers once.
+    /// the three output buffers once. Scratch buffers stay pooled between
+    /// calls; [`GpuBvh::release_memory`] returns them.
     ///
     /// # Errors
     ///
@@ -828,7 +847,8 @@ impl GpuBvh {
     /// lower original face id. Misses return the reference BVH sentinel: face id
     /// `None`, depth `1000.0`, position `origin + 1000.0 * direction`.
     /// Empty input returns an empty result with zero stages/dispatches and no
-    /// GPU work.
+    /// GPU work. Scratch buffers stay pooled between calls;
+    /// [`GpuBvh::release_memory`] returns them.
     ///
     /// # Errors
     ///
@@ -993,7 +1013,8 @@ impl GpuBvh {
     ///
     /// Empty queries return empty results with zero stages/dispatches and no
     /// GPU work. Non-empty queries issue one compute dispatch and read back
-    /// the three output buffers once.
+    /// the three output buffers once. Scratch buffers stay pooled between
+    /// calls; [`GpuBvh::release_memory`] returns them.
     ///
     /// # Errors
     ///

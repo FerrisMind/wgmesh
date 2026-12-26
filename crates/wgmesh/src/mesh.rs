@@ -240,6 +240,27 @@ impl Mesh {
         }
     }
 
+    /// Drops buffers parked in GPU buffer pools and flushes their deferred
+    /// destruction.
+    ///
+    /// Releases the executor pool and any cached BVH pool for GPU-backed
+    /// meshes. Live mesh and cached BVH buffers are untouched. No-op for CPU
+    /// storage.
+    ///
+    /// # Errors
+    ///
+    /// Propagates device poll errors from `GpuExecutor::release_memory` and
+    /// `GpuBvh::release_memory`.
+    pub fn release_gpu_memory(&mut self) -> Result<()> {
+        if let MeshStorage::Gpu { executor, bvh, .. } = &mut self.storage {
+            executor.release_memory()?;
+            if let Some(bvh) = bvh {
+                bvh.release_memory()?;
+            }
+        }
+        Ok(())
+    }
+
     /// Returns cached face/vertex geometry, computing it if necessary.
     ///
     /// Face areas use squared length units, face normals are unit vectors in
@@ -1067,6 +1088,7 @@ impl Mesh {
                     }
                 }
                 self.clear_cache();
+                self.release_gpu_memory()?;
                 Ok(OpStats::new(
                     self.effective_backend,
                     adapter,

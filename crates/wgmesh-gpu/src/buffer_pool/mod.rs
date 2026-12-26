@@ -7,7 +7,9 @@ use bytemuck::Pod;
 use wgmesh_core::{Result, WgMeshError};
 
 use crate::context::GpuContext;
-use crate::error::{capture_gpu_errors, submit_encoder_labeled, with_mapped_read_after};
+use crate::error::{
+    capture_gpu_errors, poll_device_bounded, submit_encoder_labeled, with_mapped_read_after,
+};
 
 /// Minimum alignment/size unit for pooled buffers (wgpu `COPY_BUFFER_ALIGNMENT`).
 ///
@@ -128,7 +130,9 @@ fn check_size(kind: BufferKind, aligned: u64, limits: &wgpu::Limits) -> Result<(
 /// the same kind whose size is at least the aligned request. The returned buffer may therefore be
 /// larger than requested; callers must use logical counts/slice lengths rather than assuming
 /// `buffer.size()` equals the request. Cached free buffers are bounded by count and bytes so long
-/// running workloads with changing sizes do not retain unbounded peak device memory.
+/// running workloads with changing sizes do not retain unbounded peak device memory. Mesh
+/// operations drop the parked buffers when they end successfully, returning device memory between
+/// calls.
 #[derive(Debug)]
 pub struct BufferPool {
     device: wgpu::Device,
@@ -690,6 +694,16 @@ impl BufferPool {
         }
         self.free_count = 0;
         self.free_bytes = 0;
+    }
+
+    /// Drops every parked buffer and flushes deferred destruction through a bounded device poll.
+    ///
+    /// # Errors
+    /// Returns an error when the device poll times out or fails.
+    pub fn release_memory(&mut self) -> Result<()> {
+        self.clear();
+        poll_device_bounded(&self.device, None)?;
+        Ok(())
     }
 }
 

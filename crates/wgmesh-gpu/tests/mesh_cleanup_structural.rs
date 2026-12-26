@@ -1122,8 +1122,11 @@ fn cleanup_operations_release_and_reuse_pooled_buffers() {
         .expect("fill after rejected options");
     let first_passes = first.passes();
     let first_data = to_mesh_data(&ctx, &first);
-    let free_after_first = executor.buffer_pool().free_buffer_count();
-    assert!(free_after_first > 0, "successful fill returns pool buffers");
+    assert_eq!(
+        executor.buffer_pool().free_buffer_count(),
+        0,
+        "successful fill drops the parked pool buffers"
+    );
 
     let second = executor
         .fill_holes(&gpu_mesh, &options)
@@ -1134,8 +1137,8 @@ fn cleanup_operations_release_and_reuse_pooled_buffers() {
     assert_eq!(first_data.positions(), second_data.positions());
     assert_eq!(
         executor.buffer_pool().free_buffer_count(),
-        free_after_first,
-        "repeated fill reuses the same pooled buffer set"
+        0,
+        "repeated fill drops the parked pool buffers again"
     );
 
     let repair_first = executor
@@ -1143,7 +1146,11 @@ fn cleanup_operations_release_and_reuse_pooled_buffers() {
         .expect("first repair");
     let repair_passes = repair_first.passes();
     let repair_data = to_mesh_data(&ctx, &repair_first);
-    let free_after_repair = executor.buffer_pool().free_buffer_count();
+    assert_eq!(
+        executor.buffer_pool().free_buffer_count(),
+        0,
+        "successful repair drops the parked pool buffers"
+    );
     let repair_second = executor
         .repair_non_manifold_edges(&gpu_mesh)
         .expect("second repair");
@@ -1151,7 +1158,8 @@ fn cleanup_operations_release_and_reuse_pooled_buffers() {
     assert_eq!(repair_data, to_mesh_data(&ctx, &repair_second));
     assert_eq!(
         executor.buffer_pool().free_buffer_count(),
-        free_after_repair
+        0,
+        "repeated repair drops the parked pool buffers again"
     );
 
     let unify_first = executor
@@ -1159,13 +1167,21 @@ fn cleanup_operations_release_and_reuse_pooled_buffers() {
         .expect("first unify");
     let unify_passes = unify_first.passes();
     let unify_data = to_mesh_data(&ctx, &unify_first);
-    let free_after_unify = executor.buffer_pool().free_buffer_count();
+    assert_eq!(
+        executor.buffer_pool().free_buffer_count(),
+        0,
+        "successful unify drops the parked pool buffers"
+    );
     let unify_second = executor
         .unify_face_orientations(&gpu_mesh)
         .expect("second unify");
     assert_eq!(unify_passes, unify_second.passes());
     assert_eq!(unify_data, to_mesh_data(&ctx, &unify_second));
-    assert_eq!(executor.buffer_pool().free_buffer_count(), free_after_unify);
+    assert_eq!(
+        executor.buffer_pool().free_buffer_count(),
+        0,
+        "repeated unify drops the parked pool buffers again"
+    );
 
     executor.buffer_pool_mut().clear();
     assert_eq!(executor.buffer_pool().free_buffer_count(), 0);
@@ -1173,7 +1189,11 @@ fn cleanup_operations_release_and_reuse_pooled_buffers() {
         .fill_holes(&gpu_mesh, &options)
         .expect("fill after pool clear");
     assert_eq!(first_passes, after_clear.passes());
-    assert!(executor.buffer_pool().free_buffer_count() > 0);
+    assert_eq!(
+        executor.buffer_pool().free_buffer_count(),
+        0,
+        "fill after clear also drops the parked pool buffers"
+    );
 }
 
 #[test]

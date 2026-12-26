@@ -10,7 +10,9 @@ use wgmesh_core::{ErrorDetail, MeshData, Result, WgMeshError};
 
 use super::wgsl::{FACE_COMPONENTS, VERTEX_COMPONENTS};
 use crate::GpuContext;
-use crate::error::{capture_gpu_errors, submit_encoder_labeled, with_mapped_read_after};
+use crate::error::{
+    capture_gpu_errors, poll_device_bounded, submit_encoder_labeled, with_mapped_read_after,
+};
 
 /// Bytes per canonical GPU vertex (`[f32; 4]`).
 const VERTEX_BYTES_USIZE: usize = VERTEX_COMPONENTS as usize * 4;
@@ -318,16 +320,20 @@ impl GpuMeshData {
         })?;
         let submission = submit_encoder_labeled(device, queue, encoder, "mesh readback")?;
 
-        with_mapped_read_after(device, &staging, total_bytes, Some(submission), |bytes| {
-            let vertex_len = usize::try_from(vertex_bytes).map_err(|_| {
-                WgMeshError::LimitExceeded(ErrorDetail::new(
-                    "vertex readback byte length overflows usize",
-                ))
-            })?;
-            let positions = decode_positions(&bytes[..vertex_len]);
-            let faces = decode_faces(&bytes[vertex_len..]);
-            MeshData::new(positions, faces)
-        })
+        let result =
+            with_mapped_read_after(device, &staging, total_bytes, Some(submission), |bytes| {
+                let vertex_len = usize::try_from(vertex_bytes).map_err(|_| {
+                    WgMeshError::LimitExceeded(ErrorDetail::new(
+                        "vertex readback byte length overflows usize",
+                    ))
+                })?;
+                let positions = decode_positions(&bytes[..vertex_len]);
+                let faces = decode_faces(&bytes[vertex_len..]);
+                MeshData::new(positions, faces)
+            });
+        drop(staging);
+        poll_device_bounded(device, None)?;
+        result
     }
 
     /// Number of canonical vertices stored.

@@ -1576,6 +1576,8 @@ impl super::GpuExecutor {
         options.validate()?;
         let ctx = self.context.clone();
         let _ = ctx.limits()?;
-        simplify_impl(&ctx, &mut self.pool, &mut self.cache, mesh, options)
+        let result = simplify_impl(&ctx, &mut self.pool, &mut self.cache, mesh, options)?;
+        self.pool.release_memory()?;
+        Ok(result)
     }
 }

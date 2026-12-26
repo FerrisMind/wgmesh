@@ -489,7 +489,8 @@ impl super::GpuExecutor {
     ///
     /// The mesh is not mutated. Options and mesh shape are validated first; an
     /// empty face list returns the empty chart representation with zero passes
-    /// and no dispatch. All scratch buffers are released on success and error.
+    /// and no dispatch. Scratch buffers are returned to the pool on success and
+    /// error; on success the parked buffers are dropped before returning.
     ///
     /// # Errors
     ///
@@ -530,7 +531,9 @@ impl super::GpuExecutor {
             &mut temps,
         );
         temps.release(&mut self.pool);
-        result.map(|(charts, passes)| GpuChartsResult { charts, passes })
+        let (charts, passes) = result?;
+        self.pool.release_memory()?;
+        Ok(GpuChartsResult { charts, passes })
     }
 }
 

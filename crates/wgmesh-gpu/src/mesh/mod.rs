@@ -75,6 +75,14 @@ impl GpuExecutor {
         &mut self.pool
     }
 
+    /// Drops every buffer parked in this executor's pool and flushes their deferred destruction.
+    ///
+    /// # Errors
+    /// Propagates [`BufferPool::release_memory`] poll errors.
+    pub fn release_memory(&mut self) -> Result<()> {
+        self.pool.release_memory()
+    }
+
     /// Returns the pipeline cache.
     pub fn pipeline_cache(&self) -> &PipelineCache {
         &self.cache

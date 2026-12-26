@@ -451,6 +451,7 @@ impl super::GpuExecutor {
         );
         self.pool.release(BufferKind::Storage, keep_buf);
         let compacted = result?;
+        self.pool.release_memory()?;
         Ok(GpuOpResult::new(compacted, passes))
     }
 
@@ -480,6 +481,7 @@ impl super::GpuExecutor {
         );
         self.pool.release(BufferKind::Storage, keep_buf);
         let compacted = result?;
+        self.pool.release_memory()?;
         Ok(GpuOpResult::new(compacted, passes))
     }
 
@@ -507,7 +509,9 @@ impl super::GpuExecutor {
                 &mut passes,
             );
             self.pool.release(BufferKind::Storage, empty);
-            return Ok(GpuOpResult::new(result?, passes));
+            let output = result?;
+            self.pool.release_memory()?;
+            return Ok(GpuOpResult::new(output, passes));
         }
         validate_blocks(&ctx, face_count, "duplicate faces")?;
 
@@ -715,7 +719,9 @@ impl super::GpuExecutor {
         scratch.release(&mut self.pool);
         temps.release(&mut self.pool);
         self.pool.release(BufferKind::Storage, keep_buf);
-        result
+        let compacted = result?;
+        self.pool.release_memory()?;
+        Ok(compacted)
     }
 
     /// Removes repeated-index faces and faces below the degeneracy area
@@ -755,7 +761,9 @@ impl super::GpuExecutor {
                 &mut passes,
             );
             self.pool.release(BufferKind::Storage, keep_buf);
-            return Ok(GpuOpResult::new(result?, passes));
+            let compacted = result?;
+            self.pool.release_memory()?;
+            return Ok(GpuOpResult::new(compacted, passes));
         }
         validate_blocks(&ctx, face_count, "degenerate faces")?;
         let keep_buf = self
@@ -809,7 +817,9 @@ impl super::GpuExecutor {
         })();
         temps.release(&mut self.pool);
         self.pool.release(BufferKind::Storage, keep_buf);
-        result
+        let output = result?;
+        self.pool.release_memory()?;
+        Ok(output)
     }
 
     /// Removes faces beyond the first two incident faces on any edge, then
@@ -838,7 +848,9 @@ impl super::GpuExecutor {
                 &mut passes,
             );
             self.pool.release(BufferKind::Storage, empty);
-            return Ok(GpuOpResult::new(result?, passes));
+            let output = result?;
+            self.pool.release_memory()?;
+            return Ok(GpuOpResult::new(output, passes));
         }
 
         // Step 1: drop repeated-index faces and compact vertices for the
@@ -893,6 +905,7 @@ impl super::GpuExecutor {
         self.pool.release(BufferKind::Storage, valid_buf);
         let temp = temp_result?;
         if temp.face_count() == 0 {
+            self.pool.release_memory()?;
             return Ok(GpuOpResult::new(temp, passes));
         }
 
@@ -968,6 +981,10 @@ impl super::GpuExecutor {
         })();
         self.pool.release(BufferKind::Storage, keep_buf);
         let final_mesh = final_result?;
+        drop(edges);
+        drop(adjacency);
+        drop(temp);
+        self.pool.release_memory()?;
         Ok(GpuOpResult::new(final_mesh, passes))
     }
 
@@ -1003,7 +1020,9 @@ impl super::GpuExecutor {
                 &mut passes,
             );
             self.pool.release(BufferKind::Storage, empty);
-            return Ok(GpuOpResult::new(result?, passes));
+            let output = result?;
+            self.pool.release_memory()?;
+            return Ok(GpuOpResult::new(output, passes));
         }
 
         // Step 1: drop repeated-index faces for valid-face connectivity.
@@ -1063,6 +1082,7 @@ impl super::GpuExecutor {
         let temp = temp_result?;
         let temp_face_count = temp.face_count();
         if temp_face_count == 0 {
+            self.pool.release_memory()?;
             return Ok(GpuOpResult::new(temp, passes));
         }
 
@@ -1204,6 +1224,10 @@ impl super::GpuExecutor {
         temps.release(&mut self.pool);
         self.pool.release(BufferKind::Storage, keep_buf);
         let final_mesh = final_result?;
+        drop(geometry);
+        drop(connectivity);
+        drop(temp);
+        self.pool.release_memory()?;
         Ok(GpuOpResult::new(final_mesh, passes))
     }
 }

@@ -456,7 +456,10 @@ impl super::GpuExecutor {
             &mut self.pool,
             &mut self.cache,
             &mut passes,
-        )?;
+        );
+        drop(bvh);
+        let mesh = mesh?;
+        self.pool.release_memory()?;
         Ok(GpuOpResult::new(mesh, passes))
     }
 }
