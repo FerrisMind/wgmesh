@@ -1,20 +1,39 @@
 //! Criterion stage benchmarks for the `wgmesh` facade.
 //!
-//! Synthetic triangle-grid meshes at 5000, 50000 and 500000 faces (overridable
-//! with `WGMESH_BENCH_SIZES`) run through the locked stage IDs on the CPU
-//! backend and, when a compute adapter is available, on the GPU backend
+//! Synthetic triangle-grid meshes at 5000, 50000, 500000 and 1000000 faces
+//! (overridable with `WGMESH_BENCH_SIZES`) run through the locked stage IDs on
+//! the CPU backend and, when a compute adapter is available, on the GPU backend
 //! (`Backend::Gpu(AdapterPreference::Auto)`). Only public facade APIs are used.
 //!
 //! `WGMESH_BENCH_SMOKE=1` restricts sizes to 5000 and sets the Criterion
-//! sample size to 10. The GPU benchmark selects its adapter through
+//! sample size to 10. `WGMESH_BENCH_SKIP_PROBE=1` skips the probe phase (the
+//! `op_stats` metadata map stays empty). The metadata field `probe_skipped` is
+//! `true` whenever the probe did not run, either because of
+//! `WGMESH_BENCH_SKIP_PROBE=1` or because `--list` was requested. The GPU
+//! benchmark selects its adapter through
 //! `wgmesh_gpu_testkit::TestSelection` (`WGMESH_TEST_BACKEND`,
 //! `WGMESH_TEST_ADAPTER`) and honours `WGMESH_REQUIRE_GPU`.
+//!
+//! Before Criterion registers a backend stage, the bench tries the stage
+//! once; `--list` and `--ignored` run no trials because neither runs a
+//! benchmark. The trial is the stage itself on a fresh throwaway mesh for
+//! `upload`, `preprocess`, `charts`, `xatlas_total`, `simplify` and
+//! `remesh`, one `to_cpu()` on the prepared mesh for `readback`, and the
+//! warm-up call on the prepared mesh for `bvh_ray`, `bvh_unsigned` and
+//! `bvh_signed`; `xatlas_only` and the optional bunny stage have no trial.
+//! Trials run only for benchmarks Criterion's filter may select: no FILTER
+//! means all, `--exact` means that one ID, a plain-literal FILTER (after one
+//! leading `^` and one trailing `$` are stripped) means the IDs containing
+//! it, and anything else means all. A trial that fails with a device limit
+//! skips the stage with an explicit message instead of aborting the
+//! remaining benchmarks; any other failure aborts the run.
 
 #![forbid(unsafe_code)]
 
 use std::fs;
 use std::hint::black_box;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
 use criterion::measurement::WallTime;
 use criterion::{BatchSize, BenchmarkGroup, Criterion, Throughput};
@@ -96,7 +115,7 @@ fn bench_sizes() -> Vec<usize> {
     if require_flag("WGMESH_BENCH_SMOKE") {
         return vec![5000];
     }
-    vec![5000, 50_000, 500_000]
+    vec![5000, 50_000, 500_000, 1_000_000]
 }
 
 fn profile_name() -> &'static str {
@@ -295,10 +314,199 @@ fn cpu_charts(cpu_ctx: &GpuContext, data: &MeshData) -> ChartData {
         .clone()
 }
 
+/// Passes a device-limit error up as `Err`; any other failure panics with `what`.
+fn limit_or_panic<T>(result: Result<T, WgMeshError>, what: &str) -> Result<T, WgMeshError> {
+    match result {
+        Err(err @ WgMeshError::LimitExceeded(_)) => Err(err),
+        other => Ok(other.unwrap_or_else(|err| panic!("{what} failed: {err}"))),
+    }
+}
+
+/// Conservative check whether Criterion's command line may run `id`: `false`
+/// when `--ignored` is present, when an exact FILTER differs from `id`, or
+/// when a plain-literal FILTER cannot occur in `id`. `--list` is handled by
+/// `supported`; unrecognised option shapes and regular expressions return
+/// `true`, so an unsupported stage fails as it did before trials existed.
+fn filter_may_run(id: &str) -> bool {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    filter_may_run_with_args(id, &args)
+}
+
+/// Long options that consume a value in Criterion 0.8.2's command line.
+fn long_option_takes_value(option: &str) -> bool {
+    matches!(
+        option,
+        "color"
+            | "colour"
+            | "save-baseline"
+            | "baseline"
+            | "baseline-lenient"
+            | "format"
+            | "profile-time"
+            | "load-baseline"
+            | "sample-size"
+            | "warm-up-time"
+            | "measurement-time"
+            | "nresamples"
+            | "noise-threshold"
+            | "confidence-level"
+            | "significance-level"
+            | "plotting-backend"
+            | "output-format"
+    )
+}
+
+/// Long flags without a value in Criterion 0.8.2's command line.
+fn long_flag_is_known(flag: &str) -> bool {
+    matches!(
+        flag,
+        "verbose"
+            | "quiet"
+            | "noplot"
+            | "discard-baseline"
+            | "list"
+            | "ignored"
+            | "exact"
+            | "quick"
+            | "test"
+            | "bench"
+            | "nocapture"
+            | "show-output"
+            | "include-ignored"
+            | "version"
+    )
+}
+
+/// Argument-slice form of `filter_may_run`, so the walk can be checked without
+/// touching the process arguments.
+/// Options that take a value consume either an attached `=value` or the next
+/// token; `--` makes the next token the positional FILTER. `--ignored` returns
+/// `false` for every ID whatever the other arguments are; otherwise an
+/// unrecognised option shape returns `true` because Criterion may run every
+/// benchmark.
+fn filter_may_run_with_args(id: &str, args: &[String]) -> bool {
+    // `--ignored` overrides every filter: Criterion runs no benchmark then.
+    if args.iter().any(|arg| arg == "--ignored") {
+        return false;
+    }
+    let mut filter: Option<&str> = None;
+    let mut exact = false;
+    let mut index = 0;
+    while index < args.len() {
+        let arg = args[index].as_str();
+        if arg == "--" {
+            if filter.is_none() && index + 1 < args.len() {
+                filter = Some(args[index + 1].as_str());
+            }
+            break;
+        }
+        if let Some(option) = arg.strip_prefix("--") {
+            let (name, has_attached) = match option.split_once('=') {
+                Some((name, _)) => (name, true),
+                None => (option, false),
+            };
+            if long_option_takes_value(name) {
+                index += if has_attached { 1 } else { 2 };
+                continue;
+            }
+            if has_attached || !long_flag_is_known(name) {
+                return true;
+            }
+            if name == "exact" {
+                exact = true;
+            }
+            index += 1;
+            continue;
+        }
+        if arg.starts_with('-') && arg != "-" {
+            if !matches!(arg, "-v" | "-n" | "-V") {
+                return true;
+            }
+            index += 1;
+            continue;
+        }
+        if filter.is_none() {
+            filter = Some(arg);
+        }
+        index += 1;
+    }
+    let Some(filter) = filter else {
+        return true;
+    };
+    if exact {
+        return id == filter;
+    }
+    let body = filter.strip_prefix('^').unwrap_or(filter);
+    let body = body.strip_suffix('$').unwrap_or(body);
+    // A real regular expression may match in ways a substring test cannot see.
+    if body.is_empty() || body.contains(|ch: char| "\\.+*?()[]{}|^$".contains(ch)) {
+        return true;
+    }
+    id.contains(body)
+}
+
+/// Runs a stage once before it is registered. A device limit at this mesh size
+/// makes the stage unsupported on the backend; the run then skips the stage
+/// with an explicit message instead of aborting every remaining benchmark.
+fn supported<T>(
+    label: &str,
+    stage: &str,
+    size: usize,
+    run: impl FnOnce() -> Result<T, WgMeshError>,
+) -> bool {
+    if is_list_request() {
+        return true;
+    }
+    let full_id = format!("stages/{label}/{stage}/{size}");
+    if !filter_may_run(&full_id) {
+        return true;
+    }
+    match run() {
+        Ok(_) => true,
+        Err(err @ WgMeshError::LimitExceeded(_)) => {
+            eprintln!("skipping {label}/{stage}/{size}: {err}");
+            false
+        }
+        Err(err) => panic!("{label}/{stage}/{size} failed: {err}"),
+    }
+}
+
 fn bench_upload(group: &mut BenchmarkGroup<'_, WallTime>, cfg: &BackendConfig, mesh: &BenchMesh) {
     let size = mesh.faces.len() / 3;
     let vertices = &mesh.vertices;
     let faces = &mesh.faces;
+    let run = |verts: &[f32], fc: &[u32]| -> Result<Mesh, WgMeshError> {
+        let mesh = limit_or_panic(Mesh::from_cpu(&cfg.ctx, verts, fc), "upload stage")?;
+        if cfg.is_gpu {
+            // `Mesh::from_cpu` stages its buffer writes on the wgpu queue
+            // (`queue.write_buffer`). Without a submit, pending staging
+            // memory and deferred buffer destruction grow unboundedly
+            // across benchmark iterations. An empty submit flushes the
+            // staged writes and maintains the device; its cost is part of
+            // the measured GPU upload stage.
+            let queue = match cfg.ctx.queue() {
+                Ok(queue) => queue,
+                Err(err @ WgMeshError::LimitExceeded(_)) => return Err(err),
+                Err(err) => panic!("upload stage queue unavailable: {err}"),
+            };
+            if queue
+                .submit(std::iter::empty::<wgpu::CommandBuffer>())
+                .is_none()
+            {
+                panic!("upload stage queue flush failed");
+            }
+        }
+        Ok(mesh)
+    };
+    if !supported(cfg.label, "upload", size, || {
+        let verts = vertices.clone();
+        let fc = faces.clone();
+        let mesh = run(&verts, &fc)?;
+        drop(mesh);
+        Ok(())
+    }) {
+        return;
+    }
     group.bench_function(format!("{}/upload/{size}", cfg.label), |b| {
         b.iter_batched(
             || (vertices.clone(), faces.clone()),
@@ -337,6 +545,19 @@ fn bench_preprocess(
     size: usize,
 ) {
     let data = &mesh.data;
+    if !supported(cfg.label, "preprocess", size, || {
+        let mut trial = limit_or_panic(
+            Mesh::from_mesh_data(&cfg.ctx, data.clone()),
+            "preprocess setup",
+        )?;
+        let connectivity = limit_or_panic(trial.connectivity(), "preprocess connectivity")?;
+        black_box(connectivity.num_edges());
+        let geometry = limit_or_panic(trial.geometry(), "preprocess geometry")?;
+        black_box(geometry.face_areas().len());
+        Ok(())
+    }) {
+        return;
+    }
     group.bench_function(format!("{}/preprocess/{size}", cfg.label), |b| {
         b.iter_batched(
             || {
@@ -370,6 +591,22 @@ fn bench_charts(
 ) {
     let mut prepared = Mesh::from_mesh_data(&cfg.ctx, mesh.data.clone())
         .unwrap_or_else(|err| panic!("charts setup failed: {err}"));
+    let run = |mesh: &mut Mesh| {
+        limit_or_panic(
+            mesh.compute_charts(ComputeChartsOptions::default()),
+            "charts stage",
+        )
+    };
+    if !supported(cfg.label, "charts", size, || {
+        let mut trial = limit_or_panic(
+            Mesh::from_mesh_data(&cfg.ctx, mesh.data.clone()),
+            "charts setup",
+        )?;
+        run(&mut trial)?;
+        Ok(())
+    }) {
+        return;
+    }
     group.bench_function(format!("{}/charts/{size}", cfg.label), |b| {
         b.iter(|| {
             let stats = prepared
@@ -388,6 +625,10 @@ fn bench_readback(
 ) {
     let prepared = Mesh::from_mesh_data(&cfg.ctx, mesh.data.clone())
         .unwrap_or_else(|err| panic!("readback setup failed: {err}"));
+    let run = |mesh: &Mesh| limit_or_panic(mesh.to_cpu(), "readback stage");
+    if !supported(cfg.label, "readback", size, || run(&prepared)) {
+        return;
+    }
     group.bench_function(format!("{}/readback/{size}", cfg.label), |b| {
         b.iter_batched(
             || (),
@@ -410,6 +651,22 @@ fn bench_xatlas_total(
     size: usize,
 ) {
     let data = &mesh.data;
+    let run = |mesh: &mut Mesh| {
+        limit_or_panic(
+            mesh.uv_unwrap(UvUnwrapOptions::default()),
+            "xatlas_total stage",
+        )
+    };
+    if !supported(cfg.label, "xatlas_total", size, || {
+        let mut trial = limit_or_panic(
+            Mesh::from_mesh_data(&cfg.ctx, data.clone()),
+            "xatlas_total setup",
+        )?;
+        run(&mut trial)?;
+        Ok(())
+    }) {
+        return;
+    }
     group.bench_function(format!("{}/xatlas_total/{size}", cfg.label), |b| {
         b.iter_batched(
             || {
@@ -432,12 +689,17 @@ fn bench_xatlas_only(
     label: &str,
     mesh: &BenchMesh,
     size: usize,
-    charts: &ChartData,
+    cpu_ctx: &GpuContext,
+    charts: &OnceLock<ChartData>,
 ) {
     let positions = mesh.data.positions();
     let faces = mesh.data.faces();
     let options = UvUnwrapOptions::default();
     group.bench_function(format!("{label}/xatlas_only/{size}"), |b| {
+        let charts = charts.get_or_init(|| {
+            eprintln!("stages: computing CPU charts for xatlas_only ({size} faces)");
+            cpu_charts(cpu_ctx, &mesh.data)
+        });
         b.iter(|| {
             let output = uv_unwrap_with_charts(positions, faces, charts, &options)
                 .unwrap_or_else(|err| panic!("xatlas_only stage failed: {err}"));
@@ -454,6 +716,17 @@ fn bench_simplify(
 ) {
     let data = &mesh.data;
     let options = simplify_options(size);
+    let run = |mesh: &mut Mesh| limit_or_panic(mesh.simplify(options), "simplify stage");
+    if !supported(cfg.label, "simplify", size, || {
+        let mut trial = limit_or_panic(
+            Mesh::from_mesh_data(&cfg.ctx, data.clone()),
+            "simplify setup",
+        )?;
+        run(&mut trial)?;
+        Ok(())
+    }) {
+        return;
+    }
     group.bench_function(format!("{}/simplify/{size}", cfg.label), |b| {
         b.iter_batched(
             || {
@@ -479,6 +752,15 @@ fn bench_remesh(
 ) {
     let data = &mesh.data;
     let options = remesh_options();
+    let run = |mesh: &mut Mesh| limit_or_panic(mesh.remesh(options), "remesh stage");
+    if !supported(cfg.label, "remesh", size, || {
+        let mut trial =
+            limit_or_panic(Mesh::from_mesh_data(&cfg.ctx, data.clone()), "remesh setup")?;
+        run(&mut trial)?;
+        Ok(())
+    }) {
+        return;
+    }
     group.bench_function(format!("{}/remesh/{size}", cfg.label), |b| {
         b.iter_batched(
             || {
@@ -506,9 +788,13 @@ fn bench_bvh_ray(
 ) {
     let mut prepared = Mesh::from_mesh_data(&cfg.ctx, mesh.data.clone())
         .unwrap_or_else(|err| panic!("bvh_ray setup failed: {err}"));
-    let _ = prepared
-        .ray_trace(origins, directions)
-        .unwrap_or_else(|err| panic!("bvh_ray warmup failed: {err}"));
+    let run =
+        |mesh: &mut Mesh, what: &str| limit_or_panic(mesh.ray_trace(origins, directions), what);
+    if !supported(cfg.label, "bvh_ray", size, || {
+        run(&mut prepared, "bvh_ray warmup")
+    }) {
+        return;
+    }
     group.bench_function(format!("{}/bvh_ray/{size}", cfg.label), |b| {
         b.iter(|| {
             black_box(
@@ -529,9 +815,17 @@ fn bench_bvh_unsigned(
 ) {
     let mut prepared = Mesh::from_mesh_data(&cfg.ctx, mesh.data.clone())
         .unwrap_or_else(|err| panic!("bvh_unsigned setup failed: {err}"));
-    let _ = prepared
-        .unsigned_distance(points, DistanceOptions::default())
-        .unwrap_or_else(|err| panic!("bvh_unsigned warmup failed: {err}"));
+    let run = |mesh: &mut Mesh, what: &str| {
+        limit_or_panic(
+            mesh.unsigned_distance(points, DistanceOptions::default()),
+            what,
+        )
+    };
+    if !supported(cfg.label, "bvh_unsigned", size, || {
+        run(&mut prepared, "bvh_unsigned warmup")
+    }) {
+        return;
+    }
     group.bench_function(format!("{}/bvh_unsigned/{size}", cfg.label), |b| {
         b.iter(|| {
             black_box(
@@ -552,9 +846,17 @@ fn bench_bvh_signed(
 ) {
     let mut prepared = Mesh::from_mesh_data(&cfg.ctx, mesh.data.clone())
         .unwrap_or_else(|err| panic!("bvh_signed setup failed: {err}"));
-    let _ = prepared
-        .signed_distance(points, SignedDistanceOptions::default())
-        .unwrap_or_else(|err| panic!("bvh_signed warmup failed: {err}"));
+    let run = |mesh: &mut Mesh, what: &str| {
+        limit_or_panic(
+            mesh.signed_distance(points, SignedDistanceOptions::default()),
+            what,
+        )
+    };
+    if !supported(cfg.label, "bvh_signed", size, || {
+        run(&mut prepared, "bvh_signed warmup")
+    }) {
+        return;
+    }
     group.bench_function(format!("{}/bvh_signed/{size}", cfg.label), |b| {
         b.iter(|| {
             black_box(
@@ -570,7 +872,8 @@ fn bench_config_groups(
     group: &mut BenchmarkGroup<'_, WallTime>,
     cfg: &BackendConfig,
     mesh: &BenchMesh,
-    charts: &ChartData,
+    cpu_ctx: &GpuContext,
+    charts: &OnceLock<ChartData>,
     rays: &(Vec<[f32; 3]>, Vec<[f32; 3]>),
     points: &[[f32; 3]],
 ) {
@@ -581,7 +884,7 @@ fn bench_config_groups(
     bench_charts(group, cfg, mesh, size);
     bench_readback(group, cfg, mesh, size);
     bench_xatlas_total(group, cfg, mesh, size);
-    bench_xatlas_only(group, cfg.label, mesh, size, charts);
+    bench_xatlas_only(group, cfg.label, mesh, size, cpu_ctx, charts);
     bench_simplify(group, cfg, mesh, size);
     bench_remesh(group, cfg, mesh, size);
     let (origins, directions) = rays;
@@ -756,6 +1059,7 @@ fn is_list_request() -> bool {
 
 fn main() {
     let smoke = require_flag("WGMESH_BENCH_SMOKE");
+    let skip_probe = require_flag("WGMESH_BENCH_SKIP_PROBE");
     let sizes = bench_sizes();
     let selection = TestSelection::from_env()
         .unwrap_or_else(|err| panic!("invalid benchmark GPU test selection: {err}"));
@@ -817,7 +1121,8 @@ fn main() {
     };
 
     let mut op_stats = Map::new();
-    if !is_list_request() {
+    let probe_skipped = skip_probe || is_list_request();
+    if !probe_skipped {
         for &size in &sizes {
             let mesh = grid_mesh(size);
             for cfg in &configs {
@@ -890,6 +1195,7 @@ fn main() {
         "features": compile_time_features(),
         "sizes": sizes,
         "smoke": smoke,
+        "probe_skipped": probe_skipped,
         "sample_size": if smoke { 10 } else { 100 },
         "selection": {
             "WGMESH_TEST_BACKEND": env_string("WGMESH_TEST_BACKEND"),
@@ -951,9 +1257,9 @@ fn main() {
     let mut group = criterion.benchmark_group("stages");
     for &size in &sizes {
         let mesh = grid_mesh(size);
-        let charts = cpu_charts(&cpu_ctx, &mesh.data);
+        let charts: OnceLock<ChartData> = OnceLock::new();
         for cfg in &configs {
-            bench_config_groups(&mut group, cfg, &mesh, &charts, &rays, &points);
+            bench_config_groups(&mut group, cfg, &mesh, &cpu_ctx, &charts, &rays, &points);
         }
     }
     if let Some((_, bunny_data)) = &bunny {

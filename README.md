@@ -265,7 +265,7 @@ the facade/testkit selection environment and never download fixtures.
 | Target | Location | Coverage |
 |---|---|---|
 | `wgmesh-gpu::primitives` | `crates/wgmesh-gpu/benches/primitives.rs` | GPU primitives `scan_exclusive_u32`, `scan_inclusive_u32`, `compact_u32`, `radix_sort_pairs_u32`, `segmented_reduce_u32`, `segmented_reduce_f32`, `hash_table_u32`, `pair_table_u32`, `csr_build_u32`, `union_find_u32` at `5000`, `50000`, `500000` elements with `Throughput::Elements`. Reuses one context/pool/pipeline cache; backend selected by `WGMESH_TEST_BACKEND`/`WGMESH_TEST_ADAPTER`; explicit skip when no adapter exists unless `WGMESH_REQUIRE_GPU=1`, which fails. |
-| `wgmesh::stages` | `crates/wgmesh/benches/stages.rs` (requires `xatlas`) | Synthetic grid meshes at `5000`, `50000`, `500000` faces; CPU (`Backend::Cpu`) and GPU (`Backend::Gpu(AdapterPreference::Auto)`) baselines through the facade public API. Stage IDs: `upload`, `preprocess`, `charts`, `readback`, `xatlas_total`, `xatlas_only`, `simplify`, `remesh`, `bvh_ray`, `bvh_unsigned`, `bvh_signed`. Optional real-bunny stage only when `WGMESH_BUNNY_PATH` or the cache file exists; otherwise it prints an explicit skip. |
+| `wgmesh::stages` | `crates/wgmesh/benches/stages.rs` (requires `xatlas`) | Synthetic grid meshes at `5000`, `50000`, `500000`, `1000000` faces; CPU (`Backend::Cpu`) and GPU (`Backend::Gpu(AdapterPreference::Auto)`) baselines through the facade public API. Stage IDs: `upload`, `preprocess`, `charts`, `readback`, `xatlas_total`, `xatlas_only`, `simplify`, `remesh`, `bvh_ray`, `bvh_unsigned`, `bvh_signed`. Optional real-bunny stage only when `WGMESH_BUNNY_PATH` or the cache file exists; otherwise it prints an explicit skip. |
 
 Stage accounting: `xatlas_total` includes cleanup, charts, xatlas
 compute/pack and assembly; `xatlas_only` measures `uv_unwrap_with_charts` on
@@ -273,12 +273,50 @@ CPU charts. The xatlas compute and pack phases are not exposed separately.
 The stages metadata also records `OpStats` stage and dispatch counts per
 configuration.
 
+Before a backend stage is registered, the bench tries it once, only for
+benchmarks that Criterion's filter can select: no positional `FILTER` means
+all of them, `--exact` means only that benchmark ID, a `FILTER` that is a
+plain literal (after one leading `^` and one trailing `$` are stripped)
+means the IDs containing it, and any other `FILTER` (a regular expression)
+means all of them; `--list` and `--ignored` try nothing, because neither
+runs a benchmark. For `upload`,
+`preprocess`, `charts`, `xatlas_total`, `simplify` and `remesh` the trial
+runs the stage on a fresh throwaway mesh; `readback` runs one `to_cpu()` on
+the prepared mesh; `bvh_ray`, `bvh_unsigned` and `bvh_signed` use the
+warm-up call on the prepared mesh that the bench already made before this
+change; `xatlas_only` and the optional bunny stage have no trial. The trial
+is not measured, and the timed code is unchanged. When a trial fails at the
+requested mesh size with a GPU device limit (`WgMeshError::LimitExceeded`),
+the stage is skipped for that size and backend with an explicit stderr line
+such as `skipping gpu/preprocess/1000000: GPU limit exceeded: ...`, and the
+run continues; any other failure still aborts the run. On an RTX 3060
+(Vulkan), GPU `preprocess` at `1000000` faces is skipped because the
+vertex-edge builder needs 93,750 workgroups against the limit of 65,535 per
+dimension; every other stage runs at that size. `--list` still prints the
+skipped ID, because listing does not try the stage.
+
 Size controls:
 
 - `WGMESH_BENCH_SMOKE=1` restricts sizes to `5000` and sets the Criterion
   sample size to 10.
 - `WGMESH_BENCH_SIZES` overrides the comma-separated size list; default
-  `5000,50000,500000`.
+  `5000,50000,500000,1000000` for `wgmesh::stages` and
+  `5000,50000,500000` for `wgmesh-gpu::primitives`.
+- `WGMESH_BENCH_SKIP_PROBE=1` skips the stages probe pass that runs the
+  stages whose facade API returns `OpStats` (`charts`, `xatlas_total`,
+  `simplify`, `remesh`, `bvh_ray`, `bvh_unsigned`, `bvh_signed`; each BVH
+  query stage once cold and once warm) once per size and backend to fill
+  `op_stats` in `wgmesh-stages-metadata.json`. It does not probe `upload`,
+  `preprocess`, `readback` or `xatlas_only`; the metadata lists those under
+  `op_stats_unavailable_stages`. With `WGMESH_BENCH_SKIP_PROBE=1`, `op_stats`
+  in that file is empty. `probe_skipped` is `true` whenever the probe did not
+  run, i.e. with `WGMESH_BENCH_SKIP_PROBE=1` or with `--list`. Use it for
+  filtered runs (for example one stage at a large size), which are otherwise
+  much slower.
+
+The `1000000`-face size is by far the slowest part of a full
+`cargo bench --bench stages` run; set `WGMESH_BENCH_SIZES` to a smaller list
+to leave it out.
 
 ```bash
 # Compile all benchmark targets without running them
@@ -302,10 +340,13 @@ target directory (`target/criterion/` by default):
   name/driver/driver_info/vendor/device/type, wgpu backend, OS, architecture,
   package version, `rust-version`, profile and features.
 - `target/criterion/wgmesh-stages-metadata.json`: the same environment fields
-  plus `OpStats` stage/dispatch counts for each configuration.
+  plus `op_stats` stage/dispatch counts for each configuration (empty when
+  the probe did not run) and a `probe_skipped` flag.
 
 Performance regression gate: `scripts/ci/perf_gate.sh` supports `record` and
-`compare`. `record` saves a Criterion baseline (default name
+`compare`. Both modes default `WGMESH_BENCH_SIZES` to `5000,50000,500000`,
+so the gate does not run the `1000000`-face size; the variable can override
+the list for the gate. `record` saves a Criterion baseline (default name
 `perf-baseline`, override with `PERF_BASELINE`); `compare` runs against that
 baseline with `--baseline-lenient` and fails if no comparison estimates are
 produced, so a missing baseline cannot pass green. Criterion itself does not

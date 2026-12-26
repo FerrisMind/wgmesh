@@ -20,6 +20,9 @@
 # Criterion writes and this script reads the same tree.
 #
 # No Python, CUDA or downloads are used; cargo commands use --locked.
+# Benchmark sizes are pinned to 5000,50000,500000 by default (override with
+# WGMESH_BENCH_SIZES); the stage bench defaults also include 1000000 faces,
+# which is outside the gate's time budget.
 
 set -euo pipefail
 
@@ -48,6 +51,9 @@ cd "$REPO_ROOT"
 baseline="${PERF_BASELINE:-perf-baseline}"
 criterion_root="${PERF_CRITERION_ROOT:-${CRITERION_HOME:-target/criterion}}"
 threshold="${PERF_THRESHOLD:-0.10}"
+# The stage bench's default sizes now include 1,000,000 faces, which is outside
+# the gate's time budget; pin the sizes but let a caller override them.
+export WGMESH_BENCH_SIZES="${WGMESH_BENCH_SIZES:-5000,50000,500000}"
 
 if ! awk -v t="$threshold" 'BEGIN { exit !(t ~ /^-?[0-9]+([.][0-9]+)?([eE][+-]?[0-9]+)?$/) }'; then
     printf 'perf_gate: PERF_THRESHOLD must be a decimal number, got %q\n' "$threshold" >&2
