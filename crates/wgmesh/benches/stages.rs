@@ -933,7 +933,7 @@ fn main() {
         "notes": [
             "xatlas_total includes cleanup+charts+xatlas compute/pack+assembly and xatlas_only measures uv_unwrap_with_charts on CPU charts; xatlas compute vs pack are not separately exposed",
             "query OpStats are recorded after one warm call; first_call entries record the cold BVH build call",
-            "CPU-backed meshes rebuild the CPU BVH on every query call; GPU-backed meshes lazily build and cache the GPU BVH after the first call",
+            "CPU-backed meshes build the CPU BVH on the first query call and reuse it until clear_cache or a mutating operation; GPU-backed meshes lazily build and cache the GPU BVH after the first call",
             "preprocess and query stages include facade readback of results on GPU; upload/readback CPU baselines measure validation/clone",
             "GPU upload iterations include an empty queue submit flush so pending write_buffer staging memory stays bounded; CPU upload is unchanged",
             "xatlas_only is CPU-only and runs on CPU-precomputed charts for both backend configurations",
