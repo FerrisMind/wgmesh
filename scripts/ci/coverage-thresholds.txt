@@ -1,7 +1,7 @@
 # Coverage thresholds in percent of lines (cargo-llvm-cov, tests excluded).
 #
-# Calibrated from an observed local cargo-llvm-cov 0.9.4 run (Rust 1.100.0,
-# Windows MSVC, workspace --all-features, WGMESH_TEST_BACKEND=vulkan,
+# Calibrated from an observed local cargo-llvm-cov 0.9.4 run (Windows MSVC,
+# workspace --all-features, WGMESH_TEST_BACKEND=vulkan,
 # WGMESH_REQUIRE_GPU=1). Measured baseline:
 #   overall 92.39 (22700/24570)
 #   wgmesh-core 95.93, wgmesh-cpu 94.87, wgmesh-gpu 93.82, wgmesh-uv 81.53,

@@ -4,10 +4,13 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
+license-file.workspace = true
 authors.workspace = true
 repository.workspace = true
-publish = false
 description = "Headless wgpu test harness for WgMesh"
+readme = "../../README.md"
+keywords = ["mesh", "wgpu", "testing", "test-harness", "gpu"]
+categories = ["development-tools::testing", "graphics", "rendering"]
 
 [lints]
 workspace = true

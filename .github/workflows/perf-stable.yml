@@ -47,5 +47,8 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - uses: actions-rust-lang/setup-rust-toolchain@v2
+        with:
+          toolchain: stable
+          components: clippy, rustfmt
       - name: Run stable perf gate
         run: bash scripts/ci/perf_gate.sh ${{ inputs.mode }}

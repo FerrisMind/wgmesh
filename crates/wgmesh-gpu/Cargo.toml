@@ -4,10 +4,13 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
+license-file.workspace = true
 authors.workspace = true
 repository.workspace = true
-publish = false
 description = "wgpu context, buffer pool, pipeline cache and WGSL primitives for WgMesh"
+readme = "../../README.md"
+keywords = ["mesh", "wgpu", "gpu", "rendering", "wgsl"]
+categories = ["graphics", "rendering", "game-development"]
 
 [lints]
 workspace = true

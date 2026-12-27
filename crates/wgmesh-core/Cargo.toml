@@ -4,10 +4,13 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
+license-file.workspace = true
 authors.workspace = true
 repository.workspace = true
-publish = false
 description = "Core types, errors and contracts for WgMesh"
+readme = "../../README.md"
+keywords = ["mesh", "geometry", "types", "contracts", "game-development"]
+categories = ["data-structures", "game-development"]
 
 [lints]
 workspace = true

@@ -4,10 +4,14 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
+license-file.workspace = true
 authors.workspace = true
 repository.workspace = true
-description = "WgMesh public facade: backend policy, mesh handle and caches"
-publish = false
+description = "Mesh processing, cleanup, simplification, BVH queries, remeshing and UV unwrapping with CPU and wgpu backends"
+readme = "../../README.md"
+documentation = "https://docs.rs/wgmesh"
+keywords = ["mesh", "geometry", "graphics", "wgpu", "mesh-processing"]
+categories = ["graphics", "rendering", "game-development"]
 
 [lints]
 workspace = true

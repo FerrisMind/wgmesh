@@ -16,17 +16,18 @@ version = "0.1.0"
 edition = "2024"
 rust-version = "1.88"
 license = "Apache-2.0"
+license-file = "LICENSE"
 authors = ["FerrisMind"]
 repository = "https://github.com/FerrisMind/wgmesh"
 
 [workspace.dependencies]
-wgmesh-core = { path = "crates/wgmesh-core" }
-wgmesh-gpu = { path = "crates/wgmesh-gpu" }
-wgmesh-cpu = { path = "crates/wgmesh-cpu" }
-wgmesh-uv = { path = "crates/wgmesh-uv", default-features = false }
-wgmesh-io = { path = "crates/wgmesh-io" }
-wgmesh-gpu-testkit = { path = "crates/wgmesh-gpu-testkit" }
-wgmesh = { path = "crates/wgmesh", default-features = false }
+wgmesh-core = { version = "0.1.0", path = "crates/wgmesh-core" }
+wgmesh-gpu = { version = "0.1.0", path = "crates/wgmesh-gpu" }
+wgmesh-cpu = { version = "0.1.0", path = "crates/wgmesh-cpu" }
+wgmesh-uv = { version = "0.1.0", path = "crates/wgmesh-uv", default-features = false }
+wgmesh-io = { version = "0.1.0", path = "crates/wgmesh-io" }
+wgmesh-gpu-testkit = { version = "0.1.0", path = "crates/wgmesh-gpu-testkit" }
+wgmesh = { version = "0.1.0", path = "crates/wgmesh", default-features = false }
 
 wgpu = { version = "31.0.1", default-features = false, features = ["std", "dx12", "metal", "vulkan", "wgsl"] }
 rayon = "1.12"

@@ -4,10 +4,13 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
+license-file.workspace = true
 authors.workspace = true
 repository.workspace = true
-publish = false
 description = "WgMesh command line interface"
+readme = "../../README.md"
+keywords = ["mesh", "cli", "geometry", "wgpu", "3d"]
+categories = ["command-line-utilities", "graphics", "game-development"]
 
 [[bin]]
 name = "wgmesh"

@@ -4,10 +4,13 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
+license-file.workspace = true
 authors.workspace = true
 repository.workspace = true
-publish = false
 description = "WgMesh mesh file I/O for OBJ, PLY and STL"
+readme = "../../README.md"
+keywords = ["mesh", "obj", "ply", "stl", "file-format"]
+categories = ["parser-implementations", "graphics", "game-development"]
 
 [lints]
 workspace = true

@@ -4,10 +4,13 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
+license-file.workspace = true
 authors.workspace = true
 repository.workspace = true
-publish = false
 description = "Charts and UV unwrap for WgMesh"
+readme = "../../README.md"
+keywords = ["mesh", "uv", "texture-mapping", "unwrap", "xatlas"]
+categories = ["algorithms", "graphics", "rendering"]
 
 [lints]
 workspace = true
